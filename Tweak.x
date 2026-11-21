@@ -1,5 +1,5 @@
-// ObjEditor v10 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
-// v10: speed/jump are 0.1x-100x multipliers, speed uses the controller's walk/trot/run speeds, lobby rename via il2cpp reflection.
+// ObjEditor v11 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// v11: infinite ammo fills every weapon at 50 Hz, ammo snapshot/diff finder, lobby rename uses an "old name" field + clearer errors, static string dump.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <ctype.h>
@@ -224,11 +224,16 @@ static void GodTick(void) {
     if (SafeRead((char *)p + OFF_MAXARMOR, &ma, 4) && ma > 0 && ma < 1000000 && SafeRead((char *)p + OFF_ARMOR, &t, 4)) *(int *)((char *)p + OFF_ARMOR) = ma;
 }
 
-// ---- infinite ammo: keeps the selected weapon's magazine and reserve full ----
-static void *SelectedWeapon(void) {
-    void *p = MyPlayer(), *wm = NULL, *dict = NULL, *vals = NULL; int n = 0;
+// ---- weapons / infinite ammo: fills EVERY weapon in EVERY slot (runs at 50 Hz from its own timer) ----
+// Returns the slot count (0 if the chain isn't readable); *vals = array of WeaponSlot, *dictOut = the slots Dictionary.
+static int WeaponSlots(void **vals, void **dictOut) {
+    void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
     if (!p || !SafeRead((char *)p + OFF_WM, &wm, 8) || !wm || !SafeRead((char *)wm + OFF_WM_SLOTS, &dict, 8) || !dict ||
-        !SafeRead((char *)dict + 40, &vals, 8) || !vals || !SafeRead((char *)dict + 56, &n, 4) || n <= 0 || n > 16) return NULL;
+        !SafeRead((char *)dict + 40, &v, 8) || !v || !SafeRead((char *)dict + 56, &n, 4) || n <= 0 || n > 16) return 0;
+    *vals = v; if (dictOut) *dictOut = dict; return n;
+}
+static void *SelectedWeapon(void) {
+    void *vals = NULL; int n = WeaponSlots(&vals, NULL);
     for (int i = 0; i < n; i++) {
         void *slot = ArrAt(vals, i), *w = NULL; unsigned char sel = 0;
         if (!slot) continue;
@@ -237,11 +242,56 @@ static void *SelectedWeapon(void) {
     }
     return NULL;
 }
-static void AmmoTick(void) {
-    void *w = SelectedWeapon(); if (!w) return;
+static void AmmoFill(void *w) {
     int mc = 0, ma = 0, t = 0;
     if (SafeRead((char *)w + OFF_MAXCHARGER, &mc, 4) && mc > 0 && mc < 100000 && SafeRead((char *)w + OFF_CHARGER, &t, 4)) *(int *)((char *)w + OFF_CHARGER) = mc;
     if (SafeRead((char *)w + OFF_MAXAMMO, &ma, 4) && ma > 0 && ma < 100000 && SafeRead((char *)w + OFF_AMMO, &t, 4)) *(int *)((char *)w + OFF_AMMO) = ma;
+}
+static void AmmoTick(void) {
+    void *vals = NULL; int n = WeaponSlots(&vals, NULL);
+    for (int i = 0; i < n; i++) {
+        void *slot = ArrAt(vals, i), *w = NULL;
+        if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoFill(w);
+    }
+}
+
+// ---- snapshot / diff: finds where the game really keeps a value (e.g. ammo). Snap, fire a few shots, Diff. ----
+static NSMutableArray *gSnapA;
+static void SnapAdd(NSMutableArray *a, NSString *name, void *base, int size) {
+    if (!base) return;
+    NSMutableData *d = [NSMutableData dataWithLength:size];
+    if (!SafeRead(base, d.mutableBytes, size)) return;
+    [a addObject:@{ @"n": name, @"p": @((unsigned long long)base), @"d": d }];
+}
+static NSMutableArray *SnapTake(void) {
+    NSMutableArray *a = [NSMutableArray array]; void *p = MyPlayer(); if (!p) return a;
+    void *wm = NULL, *dict = NULL, *vals = NULL; int n = 0;
+    SnapAdd(a, @"player", p, 1100);
+    if (SafeRead((char *)p + OFF_WM, &wm, 8) && wm) SnapAdd(a, @"weaponManager", wm, 320);
+    n = WeaponSlots(&vals, &dict);
+    if (n > 0) {
+        SnapAdd(a, @"slotsDict", dict, 96);
+        for (int i = 0; i < n; i++) {
+            void *slot = ArrAt(vals, i), *w = NULL; if (!slot) continue;
+            SnapAdd(a, [NSString stringWithFormat:@"slot%d", i], slot, 128);
+            if (SafeRead((char *)slot + 40, &w, 8) && w) SnapAdd(a, [NSString stringWithFormat:@"weapon%d", i], w, 512);
+        }
+    }
+    return a;
+}
+static NSString *SnapDiff(NSArray *a) {
+    NSMutableString *s = [NSMutableString string];
+    for (NSDictionary *r in a) {
+        NSData *old = r[@"d"]; void *base = (void *)[r[@"p"] unsignedLongLongValue];
+        NSMutableData *cur = [NSMutableData dataWithLength:old.length];
+        if (!SafeRead(base, cur.mutableBytes, old.length)) { [s appendFormat:@"[%@] unreadable now\n", r[@"n"]]; continue; }
+        const int *o = (const int *)old.bytes, *c = (const int *)cur.bytes; int lines = 0;
+        for (NSUInteger i = 0; i < old.length / 4 && lines < 60; i++) if (o[i] != c[i]) {
+            float of, cf; memcpy(&of, &o[i], 4); memcpy(&cf, &c[i], 4);
+            [s appendFormat:@"%@+%d: %d -> %d   (float %.3f -> %.3f)\n", r[@"n"], (int)(i * 4), o[i], c[i], of, cf]; lines++;
+        }
+    }
+    return s.length ? s : @"(nothing changed in the watched objects)\n";
 }
 
 // ---- managed strings (UTF-16): length int @0x10, chars @0x14 ----
@@ -311,11 +361,17 @@ static struct {
     void *(*type_get_object)(void *);
     void *(*string_new)(const char *);
     void *(*resolve_icall)(const char *);
+    // optional (only used by the static strings dump)
+    const char *(*image_get_name)(void *);
+    size_t (*image_get_class_count)(void *);
+    void *(*image_get_class)(void *, size_t);
+    void (*field_static_get_value)(void *, void *);
     BOOL ok;
 } IL;
+static NSString *gILErr, *gLiveErr;
 static BOOL ILInit(void) {
     if (IL.ok) return YES;
-#define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) return NO;
+#define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) { gILErr = @"il2cpp symbol missing: il2cpp_" #s; return NO; }
     L(domain_get, domain_get) L(domain_get_assemblies, domain_get_assemblies) L(assembly_get_image, assembly_get_image)
     L(class_from_name, class_from_name) L(class_get_fields, class_get_fields) L(class_get_parent, class_get_parent)
     L(class_get_type, class_get_type) L(class_get_method_from_name, class_get_method_from_name) L(class_get_name, class_get_name)
@@ -323,6 +379,10 @@ static BOOL ILInit(void) {
     L(field_get_offset, field_get_offset) L(type_get_type, type_get_type) L(type_get_object, type_get_object)
     L(string_new, string_new) L(resolve_icall, resolve_icall)
 #undef L
+    *(void **)&IL.image_get_name = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
+    *(void **)&IL.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+    *(void **)&IL.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+    *(void **)&IL.field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
     IL.ok = YES; return YES;
 }
 static void *FindClass(const char *ns, const char *name) {
@@ -334,18 +394,24 @@ static void *FindClass(const char *ns, const char *name) {
     }
     return NULL;
 }
-// All live (active) MonoBehaviours as a managed array; *n = count.
+// All live MonoBehaviours as a managed array; *n = count. On failure returns NULL and sets gLiveErr.
 static void *LiveBehaviours(long long *n) {
-    *n = 0; if (!ILInit()) return NULL;
-    static void *mb; static void *(*find)(void *);
+    *n = 0; gLiveErr = nil;
+    if (!ILInit()) { gLiveErr = gILErr; return NULL; }
+    static void *mb; static void *(*find)(void *); static void *(*findAll)(void *);
     if (!mb) mb = FindClass("UnityEngine", "MonoBehaviour");
-    if (!mb) return NULL;
+    if (!mb) { gLiveErr = @"MonoBehaviour class not found"; return NULL; }
     if (!find) *(void **)&find = IL.resolve_icall("UnityEngine.Object::FindObjectsOfType");
-    if (!find) return NULL;
-    void *t = IL.type_get_object(IL.class_get_type(mb)); if (!t) return NULL;
-    void *arr = find(t); long long len = 0;
-    if (!arr || !SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 20000) return NULL;
-    *n = len; return arr;
+    if (!findAll) *(void **)&findAll = IL.resolve_icall("UnityEngine.Resources::FindObjectsOfTypeAll");
+    if (!find && !findAll) { gLiveErr = @"FindObjectsOfType icall not found"; return NULL; }
+    void *t = IL.type_get_object(IL.class_get_type(mb));
+    if (!t) { gLiveErr = @"couldn't get the MonoBehaviour type object"; return NULL; }
+    for (int pass = 0; pass < 2; pass++) {
+        void *(*fn)(void *) = pass == 0 ? find : findAll; if (!fn) continue;
+        void *arr = fn(t); long long len = 0;
+        if (arr && SafeRead((char *)arr + 0x18, &len, 8) && len > 0 && len <= 20000) { *n = len; return arr; }
+    }
+    gLiveErr = @"no live scripts returned"; return NULL;
 }
 typedef void (^StrFieldCB)(void *obj, void *klass, const char *fname, size_t off, void *strPtr);
 static void EachStringField(void *obj, StrFieldCB cb) {
@@ -362,10 +428,10 @@ static void EachStringField(void *obj, StrFieldCB cb) {
     }
 }
 // Replaces every string field equal to one of `olds` (on any live MonoBehaviour) with newName, then calls
-// set_text / set_value so labels and inputs redraw. Returns the number of fields changed, or -1 if il2cpp reflection isn't available.
+// set_text / set_value so labels and inputs redraw. Returns the number of fields changed, or -1 on failure (see gLiveErr).
 static int LobbyRename(NSSet *olds, NSString *newName, int *objs) {
     *objs = 0; long long n = 0; void *arr = LiveBehaviours(&n); if (!arr) return -1;
-    void *ns = IL.string_new(newName.UTF8String); if (!ns) return -1;
+    void *ns = IL.string_new(newName.UTF8String); if (!ns) { gLiveErr = @"il2cpp_string_new failed"; return -1; }
     __block int hits = 0;
     for (long long i = 0; i < n; i++) {
         void *o = ArrAt(arr, i); if (!o) continue;
@@ -400,13 +466,39 @@ static NSString *LobbyDump(void) {
     }
     return s.length ? s : @"(no string fields found)\n";
 }
+// Lists STATIC string fields of the game's own classes (Assembly-CSharp), e.g. where a name or the keyName key might be kept.
+// Reading a static can run that class's static constructor, so this only runs when you tap the button.
+static NSString *StaticDump(void) {
+    if (!ILInit()) return nil;
+    if (!IL.image_get_name || !IL.image_get_class_count || !IL.image_get_class || !IL.field_static_get_value) return nil;
+    size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt); if (!as) return nil;
+    NSMutableString *s = [NSMutableString string]; int lines = 0;
+    for (size_t i = 0; i < cnt && lines < 400; i++) {
+        void *img = IL.assembly_get_image(as[i]); const char *nm = img ? IL.image_get_name(img) : NULL;
+        if (!nm || !strstr(nm, "Assembly-CSharp")) continue;
+        size_t cc = IL.image_get_class_count(img);
+        for (size_t j = 0; j < cc && lines < 400; j++) {
+            void *k = IL.image_get_class(img, j); if (!k) continue;
+            void *iter = NULL, *fi;
+            while ((fi = IL.class_get_fields(k, &iter))) {
+                int fl = IL.field_get_flags(fi);
+                if (!(fl & 0x10) || (fl & 0x40)) continue;                // static, not a literal const
+                void *ty = IL.field_get_type(fi); if (!ty || IL.type_get_type(ty) != 14) continue;
+                void *sp = NULL; IL.field_static_get_value(fi, &sp); if (!sp) continue;
+                NSString *v = ReadMStr(sp); if (!v.length) continue;
+                [s appendFormat:@"%s.%s = '%@'\n", IL.class_get_name(k), IL.field_get_name(fi), v]; lines++;
+                if (lines >= 400) break;
+            }
+        }
+    }
+    return s.length ? s : @"(no static string fields found)\n";
+}
 
-// Runs ~10x per second so the game can't quietly put the values back.
+// Runs ~10x per second so the game can't quietly put the values back (ammo has its own faster timer).
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 2; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
     if (gGod) GodTick();
-    if (gAmmo) AmmoTick();
     if (++tick % 10 == 0) NameTick();
 }
 
@@ -542,7 +634,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 @interface OEPanel : UIView <UITextFieldDelegate> {
     void *_sel; float _step; int _page;
     NSMutableArray *_pages, *_colSliders, *_hSl, *_hFl, *_fields, *_btns, *_labels, *_tabs, *_mSl, *_mTf;
-    UITextField *_nameTf; OEBtn *_godB, *_ammoB;
+    UITextField *_nameTf, *_oldTf; OEBtn *_godB, *_ammoB;
     UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -585,7 +677,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     tf.borderStyle = UITextBorderStyleNone; tf.layer.cornerRadius = 7; tf.font = [UIFont systemFontOfSize:12];
     tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)]; tf.leftViewMode = UITextFieldViewModeAlways;
     tf.placeholder = ph; tf.returnKeyType = UIReturnKeyDone;
-    tf.keyboardType = (tag == 12) ? UIKeyboardTypeDefault : UIKeyboardTypeNumbersAndPunctuation;
+    tf.keyboardType = (tag == 12 || tag == 13) ? UIKeyboardTypeDefault : UIKeyboardTypeNumbersAndPunctuation;
     tf.autocorrectionType = UITextAutocorrectionTypeNo; tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
     tf.delegate = self; tf.tag = tag; [self add:tf pg:pg]; [_fields addObject:tf]; return tf;
 }
@@ -675,9 +767,13 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
         [self btn:[NSString stringWithFormat:@"Save %d", i + 1] pg:3 c:i r:0 span:1 act:^{ [me saveSlot:i]; }];
         [self btn:[NSString stringWithFormat:@"Load %d", i + 1] pg:3 c:i r:1 span:1 act:^{ [me loadSlot:i]; }];
     }
-    // ---- Page 4: Settings ----
+    // ---- Page 4: Settings (+ finders) ----
     [self btn:@"Dark theme" pg:4 c:0 r:0 span:2 act:^{ gDark = !gDark; [me applyTheme]; }];
     [self btn:@"Close menu" pg:4 c:2 r:0 span:2 act:^{ [me closeMenu]; }];
+    [self btn:@"Snap A" pg:4 c:0 r:1 span:2 act:^{ [me snapA]; }];
+    [self btn:@"Diff A -> now" pg:4 c:2 r:1 span:2 act:^{ [me diffA]; }];
+    _oldTf = [self field:@"old name (as shown in lobby)" pg:4 c:0 r:2 span:2 tag:13];
+    [self btn:@"Static strings" pg:4 c:2 r:2 span:2 act:^{ [me copyStatics]; }];
     // ---- Pages 5 (Head) and 6 (Body): typed values, sliders, Apply / Reset / Auto ----
     for (int g = 0; g < 2; g++) {
         int pg = 5 + g; NSMutableArray *sl = [NSMutableArray array], *fl = [NSMutableArray array];
@@ -755,7 +851,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     if (pg == 1) [self loadCol];
     else if (pg == 2) _info.text = @"World: time scale, fog, ambient light, free-cam (moves the main camera; the game may override it), FPS/Pos overlay.";
     else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
-    else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
+    else if (pg == 4) _info.text = @"Settings. Snap A, fire a few shots, Diff = finds where ammo lives. Old name = the name the lobby shows now (used by Set name).";
     else if (pg == 5 || pg == 6) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
     else if (pg == 7) _info.text = @"Sky: a preset sets the sky background and fog color together. Raise Fog (World tab) to see fog. Reset restores the originals.";
     else if (pg == 8) _info.text = @"General: speed/jump are multipliers (0.1x-100x) - slider or type a value + Apply. Needs a mission. Name works in the lobby too.";
@@ -795,7 +891,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 - (void)toggleAmmo {
     gAmmo = !gAmmo; [_ammoB setTitle:(gAmmo ? @"Infinite ammo: on" : @"Infinite ammo: off") forState:UIControlStateNormal];
     if (gAmmo) AmmoTick();
-    _info.text = gAmmo ? @"Infinite ammo ON (selected weapon's magazine + reserve kept full). Start a mission if nothing happens." : @"Infinite ammo OFF";
+    _info.text = gAmmo ? @"Infinite ammo ON (every weapon filled 50x/second). If it still drains, use Settings > Snap A / Diff." : @"Infinite ammo OFF";
 }
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
@@ -803,6 +899,8 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     if (n.length > 60) n = [n substringToIndex:60];
     // Names the game might currently be showing (used to find the lobby label/input).
     NSMutableSet *olds = [NSMutableSet set];
+    NSString *od = [_oldTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (od.length) [olds addObject:od];
     NSString *k0 = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
     if (k0.length) [olds addObject:k0];
     if (gName.length) [olds addObject:gName];
@@ -815,10 +913,10 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     gName = n;
     NSString *err = SetNick(n);                      // in a mission: the label above the player
     int objs = 0; int hits = LobbyRename(olds, n, &objs);   // lobby / menus: any string field holding the old name
-    if (hits < 0) _info.text = [NSString stringWithFormat:@"keyName saved. Label scan unavailable (il2cpp API not found). %@", err ?: @""];
+    if (hits < 0) _info.text = [NSString stringWithFormat:@"keyName saved. Lobby scan failed: %@", gLiveErr ?: @"unknown"];
     else if (hits > 0) _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName; changed %d field(s) in %d object(s).", n, hits, objs];
     else if (!err) _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName and applied to the in-game label.", n];
-    else _info.text = @"keyName saved, but no lobby field held the old name. Tap Lobby strings and send me the output.";
+    else _info.text = @"keyName saved, but no script held the old name. Type the shown name in Settings > old name, or send me Lobby strings.";
 }
 - (void)copyDump {
     int total = 0; NSString *d = Dump(&total);
@@ -828,9 +926,24 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 }
 - (void)copyLobby {
     NSString *d = LobbyDump();
-    if (!d) { _info.text = @"il2cpp reflection not available here"; return; }
+    if (!d) { _info.text = [NSString stringWithFormat:@"Lobby strings failed: %@", gLiveErr ?: @"unknown"]; return; }
     UIPasteboard.generalPasteboard.string = d;
     _info.text = @"Copied the string fields of all live scripts to the clipboard - paste them into the chat";
+}
+- (void)copyStatics {
+    NSString *d = StaticDump();
+    if (!d) { _info.text = [NSString stringWithFormat:@"Static strings unavailable: %@", gILErr ?: @"il2cpp class listing API missing"]; return; }
+    UIPasteboard.generalPasteboard.string = d;
+    _info.text = @"Copied the game's static string fields to the clipboard - paste them into the chat";
+}
+- (void)snapA {
+    gSnapA = SnapTake();
+    _info.text = gSnapA.count ? [NSString stringWithFormat:@"Snapshot A taken (%d regions). Fire some shots, then tap Diff.", (int)gSnapA.count] : @"No player yet - start a mission first";
+}
+- (void)diffA {
+    if (!gSnapA.count) { _info.text = @"Take Snap A first"; return; }
+    UIPasteboard.generalPasteboard.string = SnapDiff(gSnapA);
+    _info.text = @"Diff copied to the clipboard - paste it into the chat";
 }
 // ---- sky ----
 - (void)sky:(int)i {
@@ -896,6 +1009,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     if (tf.tag == 10) [self applyMod:0];
     else if (tf.tag == 11) [self applyMod:1];
     else if (tf.tag == 12) [self nameApply];
+    else if (tf.tag == 13) [self endEditing:YES];
     else [self commit:(int)tf.tag];
     return YES;
 }
@@ -1044,7 +1158,9 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
         [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
             if (gAuto) { int c[2]; ApplyBoxes(c); }
         }];
-        // Keep speed/jump/god/ammo/name pinned so the game can't reset them.
+        // Keep speed/jump/god/name pinned so the game can't reset them.
         [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
+        // Infinite ammo runs much faster so even rapid-fire weapons stay full.
+        [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { if (gAmmo) AmmoTick(); }];
     });
 }

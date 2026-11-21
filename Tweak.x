@@ -1,4 +1,4 @@
-// ObjEditor v2 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// ObjEditor v3 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -16,6 +16,7 @@ static void *IcallAddr(const char *n) {
         {"UnityEngine.Camera::get_main", 0x101828ccc},
         {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay", 0x101828c74},
         {"UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast", 0x101663e2c},
+        {"UnityEngine.Physics::INTERNAL_CALL_OverlapSphere", 0x101663b10},
         {"UnityEngine.Transform::INTERNAL_get_position", 0x10182c0e4},
         {"UnityEngine.Transform::INTERNAL_set_position", 0x10182c12c},
         {"UnityEngine.Transform::INTERNAL_get_localScale", 0x10182c33c},
@@ -89,6 +90,25 @@ static NSString *NameOf(void *go) {
     return [NSString stringWithCharacters:b length:len];
 }
 
+// Sets the size of EVERY live BoxCollider whose GameObject is named `want` (case-insensitive, "(Clone)" ok).
+// Enumerates colliders with Physics.OverlapSphere around the camera (huge radius). Returns how many were changed.
+static int ApplyNamedBox(NSString *want, V3 sz) {
+    ICALL(f, "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere"); void *cam = MainCam();
+    if (!f || !cam) return 0;
+    V3 c = GetPos(GetTransform(cam));
+    void *arr = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2);
+    long long len = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 4000) return 0;
+    NSString *w = want.lowercaseString, *wc = [w stringByAppendingString:@"(clone)"]; int n = 0;
+    for (long long i = 0; i < len; i++) {
+        void *col = NULL;
+        if (!SafeRead((char *)arr + 0x20 + i * 8, &col, 8) || !col || !IsBox(col)) continue;
+        NSString *nm = NameOf(GOOf(col)).lowercaseString;
+        if ([nm isEqualToString:w] || [nm isEqualToString:wc]) { BoxSet(col, "UnityEngine.BoxCollider::INTERNAL_set_size", sz); n++; }
+    }
+    return n;
+}
+
 static void *gCollider; static BOOL gColOn = YES;
 static NSMutableArray *gUndo, *gHidden;
 typedef struct { void *t; V3 p, s; Q4 r; } Snap;
@@ -119,6 +139,7 @@ static BOOL Pick(CGPoint p, void **outT) {
 // ---------------- UI ----------------
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 static BOOL gDark;
+#define NPAGES 6
 
 @interface OEBtn : UIButton @property (nonatomic, copy) void (^act)(void); @end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
@@ -128,7 +149,7 @@ static BOOL gDark;
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView {
     void *_sel; float _step; int _page;
-    NSMutableArray *_pages, *_colSliders, *_btns, *_labels, *_tabs;
+    NSMutableArray *_pages, *_colSliders, *_headSliders, *_btns, *_labels, *_tabs;
     UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -168,9 +189,9 @@ static BOOL gDark;
 }
 - (instancetype)initWithFrame:(CGRect)f {
     if (!(self = [super initWithFrame:f])) return nil;
-    _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array];
+    _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array]; _headSliders = [NSMutableArray array];
     _btns = [NSMutableArray array]; _labels = [NSMutableArray array]; _tabs = [NSMutableArray array];
-    for (int i = 0; i < 5; i++) [_pages addObject:[NSMutableArray array]];
+    for (int i = 0; i < NPAGES; i++) [_pages addObject:[NSMutableArray array]];
     self.layer.cornerRadius = 10; self.clipsToBounds = YES;
     // title bar
     _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 444, 24)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
@@ -181,11 +202,11 @@ static BOOL gDark;
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
     // sidebar
     _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 264)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
-    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear"];
-    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*"];
+    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"person.fill"];
+    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H"];
     __unsafe_unretained OEPanel *me = self;
-    for (int i = 0; i < 5; i++) {
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 4 + i * 46, 40, 40); t.layer.cornerRadius = 8;
+    for (int i = 0; i < NPAGES; i++) {
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 4 + i * 42, 40, 38); t.layer.cornerRadius = 8;
         UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
@@ -219,7 +240,7 @@ static BOOL gDark;
         ICALL(f, "UnityEngine.Collider::set_enabled");
         if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn); }
     }];
-    // ---- Page 1: Collider sliders ----
+    // ---- Page 1: Collider sliders (picked collider) ----
     NSArray *cn = @[@"Size X", @"Size Y", @"Size Z", @"Ctr X", @"Ctr Y", @"Ctr Z"];
     for (int i = 0; i < 6; i++) {
         OESld *s = [self slider:cn[i] pg:1 r:i min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) val:(i < 3 ? 1.f : 0.f) act:^(float v) { [me colChanged]; }];
@@ -249,6 +270,12 @@ static BOOL gDark;
     // ---- Page 4: Settings ----
     [self btn:@"Dark theme" pg:4 c:0 r:0 span:2 act:^{ gDark = !gDark; [me applyTheme]; }];
     [self btn:@"Close menu" pg:4 c:2 r:0 span:2 act:^{ [me closeMenu]; }];
+    // ---- Page 5: Hitbox (all collidePointHead boxes at once) ----
+    NSArray *hn = @[@"Head X", @"Head Y", @"Head Z"]; float hd[3] = { 0.55f, 0.5f, 0.55f };
+    for (int i = 0; i < 3; i++) {
+        OESld *s = [self slider:hn[i] pg:5 r:i min:0.1f max:55.f val:hd[i] act:^(float v) { [me headBox]; }];
+        [_headSliders addObject:s];
+    }
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     [self applyTheme]; [self showPage:0];
     return self;
@@ -263,7 +290,7 @@ static BOOL gDark;
     [self styleTabs];
 }
 - (void)styleTabs {
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < NPAGES; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
         t.backgroundColor = on ? (gDark ? RGB(0x2A2B31) : UIColor.whiteColor) : UIColor.clearColor;
         UIColor *c = on ? (gDark ? RGB(0xE2E5EE) : RGB(0x3A3F4E)) : RGB(0x8A90A0);
@@ -278,12 +305,18 @@ static BOOL gDark;
 }
 - (void)showPage:(int)pg {
     _page = pg; [self styleTabs];
-    for (int i = 0; i < 5; i++) for (UIView *v in _pages[i]) v.hidden = (i != pg);
+    for (int i = 0; i < NPAGES; i++) for (UIView *v in _pages[i]) v.hidden = (i != pg);
     if (pg == 1) [self loadCol];
     else if (pg == 2) _info.text = @"World: time scale, fog, ambient light, free-cam (moves the main camera; the game may override it), FPS/Pos overlay.";
     else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
     else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
+    else if (pg == 5) _info.text = @"Hitbox: sets the box size of every collidePointHead in the scene at once (offline testing). Move a slider to apply.";
     else [self refresh];
+}
+- (void)headBox {
+    V3 sz = { ((UISlider *)_headSliders[0]).value, ((UISlider *)_headSliders[1]).value, ((UISlider *)_headSliders[2]).value };
+    int n = ApplyNamedBox(@"collidePointHead", sz);
+    _info.text = [NSString stringWithFormat:@"Applied %.2f x %.2f x %.2f to %d head box(es)", sz.x, sz.y, sz.z, n];
 }
 - (void)selectTransform:(void *)t { _sel = t; [self refresh]; }
 - (void)refresh {

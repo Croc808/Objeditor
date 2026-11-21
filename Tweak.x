@@ -1,6 +1,8 @@
-// ObjEditor v8 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// ObjEditor v9 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// v9: jump via ThirdPersonController.jumpHeight, infinite ammo on the selected weapon, name also saved to the keyName PlayerPref.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <ctype.h>
 #import <strings.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
@@ -156,11 +158,12 @@ static void *FindFields(void *k, int *stride) {
 }
 
 // ---- General mods ----
-// Speed: PlayerBehavior.speedModifier @876 (float). Jump: not found yet (-1).
-typedef struct { int off; BOOL on; float val, orig; } FMod;
-static FMod gMod[2] = { { 876, NO, 0, 0 },    // 0 = speed
-                        { -1,  NO, 0, 0 } };  // 1 = jump height (offset not found yet)
-static int gOffAmmo = -1;                     // fill in once found
+// A mod is a float at [object + off]. base < 0: the object is the player itself.
+// base >= 0: the object is the pointer stored at player+base (e.g. 544 = ThirdPersonController).
+// Speed: PlayerBehavior.speedModifier @876. Jump: ThirdPersonController.jumpHeight @196 (default ~1.05).
+typedef struct { int base, off; BOOL on; float val, orig; } FMod;
+static FMod gMod[2] = { { -1,  876, NO, 0, 0 },    // 0 = speed
+                        { 544, 196, NO, 0, 0 } };  // 1 = jump height
 static BOOL gGod, gAmmo;
 static NSString *gName;
 
@@ -173,15 +176,29 @@ static NSString *gName;
 // Name: PlayerBehavior.playerNickLableScript @864 -> PlayerNick.nickname @224 (managed string)
 #define OFF_NICKSCRIPT 864
 #define OFF_NICKNAME 224
+// Ammo (BaseWeapon, from the dump): _chargerAmmo @136, _ammo @140, maxChargerAmmo @144, maxAmmo @148
+// Weapon lookup: player+560 = WeaponManager, +104 = slots Dictionary, valueSlots @40, count @56; WeaponSlot.weapon @40, selected @64
+#define OFF_WM 560
+#define OFF_WM_SLOTS 104
+#define OFF_CHARGER 136
+#define OFF_AMMO 140
+#define OFF_MAXCHARGER 144
+#define OFF_MAXAMMO 148
 
-static BOOL PlayerFloatGet(int off, float *out) {
-    void *p = MyPlayer(); if (!p || off < 0) return NO;
-    return SafeRead((char *)p + off, out, 4);
+static void *ModObj(int base) {
+    void *p = MyPlayer(); if (!p) return NULL;
+    if (base < 0) return p;
+    void *c = NULL;
+    return (SafeRead((char *)p + base, &c, 8) && c) ? c : NULL;
 }
-static BOOL PlayerFloatSet(int off, float v) {
-    void *p = MyPlayer(); float t;
-    if (!p || off < 0 || !SafeRead((char *)p + off, &t, 4)) return NO;
-    *(float *)((char *)p + off) = v; return YES;
+static BOOL FGet(FMod *f, float *out) {
+    void *o = ModObj(f->base); if (!o || f->off < 0) return NO;
+    return SafeRead((char *)o + f->off, out, 4);
+}
+static BOOL FSet(FMod *f, float v) {
+    void *o = ModObj(f->base); float t;
+    if (!o || f->off < 0 || !SafeRead((char *)o + f->off, &t, 4)) return NO;
+    *(float *)((char *)o + f->off) = v; return YES;
 }
 static void *PlayerAt(int off) {
     void *p = MyPlayer(); char t;
@@ -194,10 +211,30 @@ static void SetImmortal(BOOL on) {
 }
 static void GodTick(void) {
     void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
-    int mh = 0, ma = 0;
+    int mh = 0, ma = 0, t = 0;
     *(unsigned char *)((char *)p + OFF_IMMORTAL) = 1;
-    if (SafeRead((char *)p + OFF_MAXHEALTH, &mh, 4) && mh > 0 && mh < 1000000) *(int *)((char *)p + OFF_HEALTH) = mh;
-    if (SafeRead((char *)p + OFF_MAXARMOR, &ma, 4) && ma > 0 && ma < 1000000) *(int *)((char *)p + OFF_ARMOR) = ma;
+    if (SafeRead((char *)p + OFF_MAXHEALTH, &mh, 4) && mh > 0 && mh < 1000000 && SafeRead((char *)p + OFF_HEALTH, &t, 4)) *(int *)((char *)p + OFF_HEALTH) = mh;
+    if (SafeRead((char *)p + OFF_MAXARMOR, &ma, 4) && ma > 0 && ma < 1000000 && SafeRead((char *)p + OFF_ARMOR, &t, 4)) *(int *)((char *)p + OFF_ARMOR) = ma;
+}
+
+// ---- infinite ammo: keeps the selected weapon's magazine and reserve full ----
+static void *SelectedWeapon(void) {
+    void *p = MyPlayer(), *wm = NULL, *dict = NULL, *vals = NULL; int n = 0;
+    if (!p || !SafeRead((char *)p + OFF_WM, &wm, 8) || !wm || !SafeRead((char *)wm + OFF_WM_SLOTS, &dict, 8) || !dict ||
+        !SafeRead((char *)dict + 40, &vals, 8) || !vals || !SafeRead((char *)dict + 56, &n, 4) || n <= 0 || n > 16) return NULL;
+    for (int i = 0; i < n; i++) {
+        void *slot = ArrAt(vals, i), *w = NULL; unsigned char sel = 0;
+        if (!slot) continue;
+        SafeRead((char *)slot + 64, &sel, 1); SafeRead((char *)slot + 40, &w, 8);
+        if (sel == 1 && w) return w;
+    }
+    return NULL;
+}
+static void AmmoTick(void) {
+    void *w = SelectedWeapon(); if (!w) return;
+    int mc = 0, ma = 0, t = 0;
+    if (SafeRead((char *)w + OFF_MAXCHARGER, &mc, 4) && mc > 0 && mc < 100000 && SafeRead((char *)w + OFF_CHARGER, &t, 4)) *(int *)((char *)w + OFF_CHARGER) = mc;
+    if (SafeRead((char *)w + OFF_MAXAMMO, &ma, 4) && ma > 0 && ma < 100000 && SafeRead((char *)w + OFF_AMMO, &t, 4)) *(int *)((char *)w + OFF_AMMO) = ma;
 }
 
 // ---- managed strings (UTF-16): length int @0x10, chars @0x14 ----
@@ -207,6 +244,13 @@ static NSString *ReadMStr(void *s) {
     if (len == 0) return @"";
     if (!SafeRead((char *)s + 0x14, b, len * 2)) return nil;
     return [NSString stringWithCharacters:b length:len];
+}
+// Saves the name where the game reads it back (PlayerPrefs "keyName" = NSUserDefaults on iOS), plus our own copy for re-applying at launch.
+static void WriteKeyName(NSString *n) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setObject:n forKey:@"keyName"];
+    [d setObject:n forKey:@"oe_name"];
+    [d synchronize];
 }
 // Returns nil on success, otherwise a message explaining what went wrong.
 static NSString *SetNick(NSString *n) {
@@ -233,6 +277,8 @@ static NSString *SetNick(NSString *n) {
 }
 static void NameTick(void) {
     if (!gName.length) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![[d stringForKey:@"keyName"] isEqualToString:gName]) [d setObject:gName forKey:@"keyName"];
     void *p = MyPlayer(), *pn = NULL, *old = NULL;
     if (!p || !SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8) || !pn || !SafeRead((char *)pn + OFF_NICKNAME, &old, 8)) return;
     NSString *cur = ReadMStr(old);
@@ -242,13 +288,13 @@ static void NameTick(void) {
 // Runs ~10x per second so the game can't quietly put the values back.
 static void Enforce(void) {
     static int tick;
-    for (int m = 0; m < 2; m++) if (gMod[m].on && gMod[m].off >= 0) PlayerFloatSet(gMod[m].off, gMod[m].val);
+    for (int m = 0; m < 2; m++) if (gMod[m].on && gMod[m].off >= 0) FSet(&gMod[m], gMod[m].val);
     if (gGod) GodTick();
-    if (gAmmo && gOffAmmo >= 0) { void *p = MyPlayer(); int v = 999, t; if (p && SafeRead((char *)p + gOffAmmo, &t, 4)) *(int *)((char *)p + gOffAmmo) = v; }
+    if (gAmmo) AmmoTick();
     if (++tick % 10 == 0) NameTick();
 }
 
-// ---- Temporary dump helper to find the jump and ammo fields ----
+// ---- Field dump helper (kept for finding more offsets) ----
 static BOOL GoodName(const char *nb) {
     if (!nb[0]) return NO;
     for (int j = 0; nb[j]; j++) { unsigned char c = nb[j]; if (!(isalnum(c) || c == '_' || c == '<' || c == '>' || c == '$' || c == '.' || c == '[' || c == ']' || c == '`')) return NO; }
@@ -297,35 +343,19 @@ static void DumpChain(NSMutableString *s, void *o, NSString *label, int *total) 
         cur = par;
     }
 }
-// WeaponManager.slots (Dictionary) -> valueSlots @40 (array of WeaponSlot), count @56. WeaponSlot.weapon @40, selected @64.
-static void DumpSelectedWeapon(NSMutableString *s, void *dict, int *total) {
-    void *vals = NULL; int count = 0; void *first = NULL;
-    if (!dict || !SafeRead((char *)dict + 40, &vals, 8) || !vals || !SafeRead((char *)dict + 56, &count, 4) || count <= 0 || count > 16) {
-        [s appendString:@"[selected weapon] slots not readable\n"]; return;
-    }
-    for (int i = 0; i < count; i++) {
-        void *slot = ArrAt(vals, i); if (!slot) continue;
-        unsigned char sel = 0; void *w = NULL;
-        SafeRead((char *)slot + 64, &sel, 1); SafeRead((char *)slot + 40, &w, 8);
-        if (!w) continue;
-        if (!first) first = w;
-        if (sel == 1) { DumpChain(s, w, @"selected weapon", total); return; }
-    }
-    if (first) DumpChain(s, first, @"first weapon (none marked selected)", total);
-}
 static NSString *Dump(int *total) {
     void *p = MyPlayer(); *total = 0;
     if (!p) return nil;
     NSMutableString *s = [NSMutableString string];
-    void *cc = NULL, *tc = NULL, *wm = NULL, *slots = NULL, *pn = NULL, *old = NULL;
-    SafeRead((char *)p + 536, &cc, 8); SafeRead((char *)p + 544, &tc, 8); SafeRead((char *)p + 560, &wm, 8);
+    void *cc = NULL, *tc = NULL, *pn = NULL, *old = NULL;
+    SafeRead((char *)p + 536, &cc, 8); SafeRead((char *)p + 544, &tc, 8);
     DumpChain(s, cc, @"cController @536", total);
     DumpChain(s, tc, @"tController @544", total);
-    if (wm) SafeRead((char *)wm + 104, &slots, 8);
-    DumpSelectedWeapon(s, slots, total);
+    DumpChain(s, SelectedWeapon(), @"selected weapon", total);
     SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8);
     if (pn) SafeRead((char *)pn + OFF_NICKNAME, &old, 8);
-    [s appendFormat:@"[name] nickname string = '%@', il2cpp_string_new = %p\n", ReadMStr(old) ?: @"?", dlsym(RTLD_DEFAULT, "il2cpp_string_new")];
+    [s appendFormat:@"[name] nickname string = '%@', keyName pref = '%@', il2cpp_string_new = %p\n", ReadMStr(old) ?: @"?",
+        [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"] ?: @"(none)", dlsym(RTLD_DEFAULT, "il2cpp_string_new")];
     return s;
 }
 
@@ -562,7 +592,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     [_mTf addObject:[self field:@"speed" pg:8 c:0 r:1 span:1 tag:10]];
     [self btn:@"Apply" pg:8 c:1 r:1 span:1 act:^{ [me applyMod:0]; }];
     [self btn:@"Reset speed" pg:8 c:2 r:1 span:2 act:^{ [me resetMod:0]; }];
-    [_mSl addObject:[self slider:@"Jump" pg:8 r:2 min:0.1f max:30.f val:1.f act:^(float v) { [me setMod:1 value:v]; }]];
+    [_mSl addObject:[self slider:@"Jump" pg:8 r:2 min:0.1f max:10.f val:1.05f act:^(float v) { [me setMod:1 value:v]; }]];
     [_mTf addObject:[self field:@"jump" pg:8 c:0 r:3 span:1 tag:11]];
     [self btn:@"Apply" pg:8 c:1 r:3 span:1 act:^{ [me applyMod:1]; }];
     [self btn:@"Reset jump" pg:8 c:2 r:3 span:2 act:^{ [me resetMod:1]; }];
@@ -570,9 +600,9 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     _ammoB = [self btn:@"Infinite ammo: off" pg:8 c:2 r:4 span:2 act:^{ [me toggleAmmo]; }];
     _nameTf = [self field:@"keyName: type a name" pg:8 c:0 r:5 span:2 tag:12];
     [self btn:@"Set name" pg:8 c:2 r:5 span:2 act:^{ [me nameApply]; }];
-    // Temporary: copies cController/tController/selected weapon fields so the jump and ammo offsets can be found.
     [self btn:@"Copy field dump" pg:8 c:0 r:6 span:2 act:^{ [me copyDump]; }];
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    if (gName.length) _nameTf.text = gName;
     [self applyTheme]; [self showPage:8];
     return self;
 }
@@ -621,10 +651,10 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 }
 - (void)setMod:(int)m value:(float)v {
     FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed";
-    if (f->off < 0) { _info.text = [NSString stringWithFormat:@"%@: field offset not found yet - tap Copy field dump and send it to me", nm]; return; }
-    float cur; if (!PlayerFloatGet(f->off, &cur)) { _info.text = @"No player yet - start a mission first"; return; }
+    if (f->off < 0) { _info.text = [NSString stringWithFormat:@"%@: no field offset set", nm]; return; }
+    float cur; if (!FGet(f, &cur)) { _info.text = @"No player yet - start a mission first"; return; }
     if (!f->on) { f->orig = cur; f->on = YES; }
-    f->val = v; PlayerFloatSet(f->off, v); [self syncMod:m];
+    f->val = v; FSet(f, v); [self syncMod:m];
     _info.text = [NSString stringWithFormat:@"%@ set to %.3g (original %.3g)", nm, v, f->orig];
 }
 - (void)applyMod:(int)m {
@@ -635,7 +665,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 - (void)resetMod:(int)m {
     FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed"; [self endEditing:YES];
     if (!f->on) { _info.text = [NSString stringWithFormat:@"%@ is already normal", nm]; return; }
-    PlayerFloatSet(f->off, f->orig); f->on = NO; f->val = f->orig; [self syncMod:m];
+    FSet(f, f->orig); f->on = NO; f->val = f->orig; [self syncMod:m];
     _info.text = [NSString stringWithFormat:@"%@ reset to normal (%.3g)", nm, f->orig];
 }
 - (void)toggleGod {
@@ -644,18 +674,19 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     _info.text = gGod ? @"God mode ON (immortal flag + health/armor kept full). Start a mission if nothing happens." : @"God mode OFF";
 }
 - (void)toggleAmmo {
-    if (gOffAmmo < 0) { _info.text = @"Infinite ammo: ammo field not found yet - tap Copy field dump and send it to me"; return; }
     gAmmo = !gAmmo; [_ammoB setTitle:(gAmmo ? @"Infinite ammo: on" : @"Infinite ammo: off") forState:UIControlStateNormal];
-    _info.text = gAmmo ? @"Infinite ammo ON" : @"Infinite ammo OFF";
+    if (gAmmo) AmmoTick();
+    _info.text = gAmmo ? @"Infinite ammo ON (selected weapon's magazine + reserve kept full). Start a mission if nothing happens." : @"Infinite ammo OFF";
 }
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { _info.text = @"Type a name first"; return; }
     if (n.length > 60) n = [n substringToIndex:60];
-    NSString *err = SetNick(n);
-    if (err) { _info.text = err; return; }
+    WriteKeyName(n);   // saved even with no player yet, so the game loads it next time
     gName = n;
-    _info.text = [NSString stringWithFormat:@"Name forced to '%@' (re-applied every second). If the label above you doesn't change, tell me.", n];
+    NSString *err = SetNick(n);
+    if (err) { _info.text = [NSString stringWithFormat:@"keyName saved. In-game label: %@", err]; return; }
+    _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName and applied to the label (re-applied every second).", n];
 }
 - (void)copyDump {
     int total = 0; NSString *d = Dump(&total);
@@ -864,6 +895,9 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
             if (p && strstr(p, ".app/standard")) { gSlide = _dyld_get_image_vmaddr_slide(i); found = YES; break; }
         }
         if (!found) return;
+        // Re-apply a name set in an earlier session (also keeps the keyName pref in sync).
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
+        if (saved.length) gName = saved;
         UIWindow *w = UIApplication.sharedApplication.windows.firstObject;
         OEToggle *b = [[OEToggle alloc] initWithFrame:CGRectMake(10, 10, 48, 48)];
         b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6]; b.layer.cornerRadius = 24;

@@ -1,3 +1,4 @@
+// ObjEditor v13 - class_get_method_from_name / resolve_icall are now optional (fallback: il2cpp_class_get_methods + managed method pointers).
 // ObjEditor v12 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 // v12: ILInit lists every missing il2cpp symbol, domain_get_assemblies is optional (falls back to il2cpp_domain_assembly_open), StaticDump guarded.
 #import <UIKit/UIKit.h>
@@ -366,6 +367,9 @@ static struct {
     size_t (*image_get_class_count)(void *);
     void *(*image_get_class)(void *, size_t);
     void (*field_static_get_value)(void *, void *);
+    void *(*class_get_methods)(void *, void **);
+    const char *(*method_get_name)(void *);
+    unsigned (*method_get_param_count)(void *);
     BOOL ok;
 } IL;
 static void *(*gAsmOpen)(void *, const char *);   // il2cpp_domain_assembly_open: fallback when domain_get_assemblies isn't exported
@@ -376,16 +380,22 @@ static BOOL ILInit(void) {
 #define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) [miss appendString:@" il2cpp_" #s];
     L(domain_get, domain_get) L(domain_get_assemblies, domain_get_assemblies) L(assembly_get_image, assembly_get_image)
     L(class_from_name, class_from_name) L(class_get_fields, class_get_fields) L(class_get_parent, class_get_parent)
-    L(class_get_type, class_get_type) L(class_get_method_from_name, class_get_method_from_name) L(class_get_name, class_get_name)
+    L(class_get_type, class_get_type) L(class_get_name, class_get_name)
     L(field_get_name, field_get_name) L(field_get_type, field_get_type) L(field_get_flags, field_get_flags)
     L(field_get_offset, field_get_offset) L(type_get_type, type_get_type) L(type_get_object, type_get_object)
-    L(string_new, string_new) L(resolve_icall, resolve_icall)
+    L(string_new, string_new)
 #undef L
     *(void **)&gAsmOpen = dlsym(RTLD_DEFAULT, "il2cpp_domain_assembly_open");
     *(void **)&IL.image_get_name = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
     *(void **)&IL.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
     *(void **)&IL.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
     *(void **)&IL.field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+    // optional: used for the lobby (find live scripts, call set_text/set_value)
+    *(void **)&IL.class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+    *(void **)&IL.resolve_icall = dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
+    *(void **)&IL.class_get_methods = dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
+    *(void **)&IL.method_get_name = dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
+    *(void **)&IL.method_get_param_count = dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
     // domain_get_assemblies is optional as long as assembly_open exists
     if (!IL.domain_get_assemblies && gAsmOpen)
         [miss replaceOccurrencesOfString:@" il2cpp_domain_get_assemblies" withString:@"" options:0 range:NSMakeRange(0, miss.length)];
@@ -409,21 +419,38 @@ static void *FindClass(const char *ns, const char *name) {
     }
     return NULL;
 }
+static void *FindMethod(void *k, const char *nm, int argc) {
+    if (IL.class_get_method_from_name) return IL.class_get_method_from_name(k, nm, argc);
+    if (!IL.class_get_methods || !IL.method_get_name) return NULL;
+    void *it = NULL, *m;
+    while ((m = IL.class_get_methods(k, &it))) {
+        const char *n = IL.method_get_name(m);
+        if (n && !strcmp(n, nm) && (!IL.method_get_param_count || (int)IL.method_get_param_count(m) == argc)) return m;
+    }
+    return NULL;
+}
 // All live MonoBehaviours as a managed array; *n = count. On failure returns NULL and sets gLiveErr.
 static void *LiveBehaviours(long long *n) {
     *n = 0; gLiveErr = nil;
     if (!ILInit()) { gLiveErr = gILErr; return NULL; }
-    static void *mb; static void *(*find)(void *); static void *(*findAll)(void *);
+    static void *mb, *miF, *miA; static void *(*find)(void *, void *); static void *(*findAll)(void *, void *);
     if (!mb) mb = FindClass("UnityEngine", "MonoBehaviour");
     if (!mb) { gLiveErr = @"MonoBehaviour class not found"; return NULL; }
-    if (!find) *(void **)&find = IL.resolve_icall("UnityEngine.Object::FindObjectsOfType");
-    if (!findAll) *(void **)&findAll = IL.resolve_icall("UnityEngine.Resources::FindObjectsOfTypeAll");
-    if (!find && !findAll) { gLiveErr = @"FindObjectsOfType icall not found"; return NULL; }
+    if (!find && IL.resolve_icall) *(void **)&find = IL.resolve_icall("UnityEngine.Object::FindObjectsOfType");
+    if (!findAll && IL.resolve_icall) *(void **)&findAll = IL.resolve_icall("UnityEngine.Resources::FindObjectsOfTypeAll");
+    if (!find && !findAll) {   // no resolve_icall: call the managed wrapper methods through their MethodInfo instead
+        void *ko = FindClass("UnityEngine", "Object"), *kr = FindClass("UnityEngine", "Resources"), *p = NULL;
+        void *m1 = ko ? FindMethod(ko, "FindObjectsOfType", 1) : NULL, *m2 = kr ? FindMethod(kr, "FindObjectsOfTypeAll", 1) : NULL;
+        if (m1 && SafeRead(m1, &p, 8) && p) { *(void **)&find = p; miF = m1; }
+        p = NULL;
+        if (m2 && SafeRead(m2, &p, 8) && p) { *(void **)&findAll = p; miA = m2; }
+    }
+    if (!find && !findAll) { gLiveErr = @"FindObjectsOfType not found (no il2cpp_resolve_icall and no il2cpp_class_get_methods)"; return NULL; }
     void *t = IL.type_get_object(IL.class_get_type(mb));
     if (!t) { gLiveErr = @"couldn't get the MonoBehaviour type object"; return NULL; }
     for (int pass = 0; pass < 2; pass++) {
-        void *(*fn)(void *) = pass == 0 ? find : findAll; if (!fn) continue;
-        void *arr = fn(t); long long len = 0;
+        void *(*fn)(void *, void *) = pass == 0 ? find : findAll; if (!fn) continue;
+        void *arr = fn(t, pass == 0 ? miF : miA); long long len = 0;
         if (arr && SafeRead((char *)arr + 0x18, &len, 8) && len > 0 && len <= 20000) { *n = len; return arr; }
     }
     gLiveErr = @"no live scripts returned"; return NULL;
@@ -460,7 +487,7 @@ static int LobbyRename(NSSet *olds, NSString *newName, int *objs) {
             if ([f rangeOfString:@"alue"].location != NSNotFound) setter = "set_value";
             else if ([f rangeOfString:@"ext"].location != NSNotFound) setter = "set_text";
             if (setter) {
-                void *mi = IL.class_get_method_from_name(k, setter, 1), *mp = NULL;
+                void *mi = FindMethod(k, setter, 1), *mp = NULL;
                 if (mi && SafeRead(mi, &mp, 8) && mp) ((void (*)(void *, void *, void *))mp)(obj, ns, mi);
             }
         });
@@ -1193,3 +1220,4 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
         [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { if (gAmmo) AmmoTick(); }];
     });
 }
+z

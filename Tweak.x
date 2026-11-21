@@ -1,4 +1,4 @@
-// ObjEditor v5 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// ObjEditor v6 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -15,6 +15,10 @@ static void *IcallAddr(const char *n) {
     static const struct { const char *n; uintptr_t a; } T[] = {
         {"UnityEngine.Camera::get_main", 0x101828ccc},
         {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay", 0x101828c74},
+        {"UnityEngine.Camera::INTERNAL_get_backgroundColor", 0x101828750},
+        {"UnityEngine.Camera::INTERNAL_set_backgroundColor", 0x101828794},
+        {"UnityEngine.Camera::get_clearFlags", 0x101828a2c},
+        {"UnityEngine.Camera::set_clearFlags", 0x101828a54},
         {"UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast", 0x101663e2c},
         {"UnityEngine.Physics::INTERNAL_CALL_OverlapSphere", 0x101663b10},
         {"UnityEngine.Transform::INTERNAL_get_position", 0x10182c0e4},
@@ -38,6 +42,7 @@ static void *IcallAddr(const char *n) {
         {"UnityEngine.GameObject::SetActive", 0x10182b798},
         {"UnityEngine.Time::set_timeScale", 0x10182ce50},
         {"UnityEngine.RenderSettings::set_fogDensity", 0x10181c374},
+        {"UnityEngine.RenderSettings::INTERNAL_get_fogColor", 0x10181c304},
         {"UnityEngine.RenderSettings::INTERNAL_set_fogColor", 0x10181c338},
         {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight", 0x10181c440},
     };
@@ -90,23 +95,25 @@ static NSString *NameOf(void *go) {
     return [NSString stringWithCharacters:b length:len];
 }
 
+// Enumerate live colliders with Physics.OverlapSphere (huge radius). Returns the count; *arr is the managed array.
+static long long Overlap(V3 c, void **arr) {
+    ICALL(f, "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere"); *arr = NULL; if (!f) return 0;
+    *arr = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2);
+    long long len = 0;
+    if (!*arr || !SafeRead((char *)*arr + 0x18, &len, 8) || len <= 0 || len > 4000) return 0;
+    return len;
+}
+static void *ArrAt(void *arr, long long i) { void *p = NULL; return SafeRead((char *)arr + 0x20 + i * 8, &p, 8) ? p : NULL; }
+
 // Hitbox groups: 0 = collidePointHead (7 boxes), 1 = collidePoint (6 boxes). Sizes are X,Y,Z.
 static const float gDef[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
 static float gSz[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
 static BOOL gAuto = YES;
-// One pass over every live collider (Physics.OverlapSphere, huge radius around the camera):
-// every BoxCollider named like a group gets that group's size. counts[g] = how many were set.
 static void ApplyBoxes(int counts[2]) {
-    counts[0] = counts[1] = 0;
-    ICALL(f, "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere"); void *cam = MainCam();
-    if (!f || !cam) return;
-    V3 c = GetPos(GetTransform(cam));
-    void *arr = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2);
-    long long len = 0;
-    if (!arr || !SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 4000) return;
+    counts[0] = counts[1] = 0; void *cam = MainCam(); if (!cam) return;
+    void *arr; long long len = Overlap(GetPos(GetTransform(cam)), &arr);
     for (long long i = 0; i < len; i++) {
-        void *col = NULL;
-        if (!SafeRead((char *)arr + 0x20 + i * 8, &col, 8) || !col || !IsBox(col)) continue;
+        void *col = ArrAt(arr, i); if (!col || !IsBox(col)) continue;
         NSString *nm = NameOf(GOOf(col)).lowercaseString; int g = -1;
         if ([nm isEqualToString:@"collidepointhead"] || [nm isEqualToString:@"collidepointhead(clone)"]) g = 0;
         else if ([nm isEqualToString:@"collidepoint"] || [nm isEqualToString:@"collidepoint(clone)"]) g = 1;
@@ -114,6 +121,85 @@ static void ApplyBoxes(int counts[2]) {
         V3 sz = { gSz[g][0], gSz[g][1], gSz[g][2] };
         BoxSet(col, "UnityEngine.BoxCollider::INTERNAL_set_size", sz); counts[g]++;
     }
+}
+
+// ---- game code (BCW 6.5.6 arm64): PlayerBehavior.get_MyPlayer, static, returns your player ----
+static void *MyPlayer(void) {
+    if (!gSlide) return NULL;
+    void *(*f)(void *) = (void *(*)(void *))(0x1004cc1cc + gSlide);
+    return f(NULL);
+}
+static NSString *KlassName(void *k) {
+    const char *np = NULL; char b[40] = {0};
+    if (!k || !SafeRead((char *)k + 0x10, &np, 8) || !np || !SafeRead(np, b, 31)) return @"?";
+    return [NSString stringWithUTF8String:b];
+}
+static void *FindFields(void *k, int *stride) {
+    for (int off = 0x40; off <= 0xC0; off += 8) {
+        void *fl = NULL; if (!SafeRead((char *)k + off, &fl, 8) || !fl) continue;
+        int sts[2] = { 32, 40 };
+        for (int s = 0; s < 2; s++) {
+            int good = 0;
+            for (int i = 0; i < 4; i++) {
+                void *np = NULL; char nb[24] = {0}; int fo = 0;
+                if (!SafeRead((char *)fl + i * sts[s], &np, 8) || !np || !SafeRead(np, nb, 20)) break;
+                BOOL id = nb[0] != 0;
+                for (int j = 0; j < 20 && nb[j]; j++) if (!(isalnum((unsigned char)nb[j]) || nb[j] == '_' || nb[j] == '<' || nb[j] == '>' || nb[j] == '$' || nb[j] == '.')) { id = NO; break; }
+                if (!id || !SafeRead((char *)fl + i * sts[s] + 0x18, &fo, 4) || fo < -1 || fo > 8192) break;
+                good++;
+            }
+            if (good == 4) { *stride = sts[s]; return fl; }
+        }
+    }
+    return NULL;
+}
+static NSString *Probe(void) {
+    void *p = MyPlayer();
+    if (!p) return @"get_MyPlayer returned nothing. Start a mission first, then probe again.";
+    void *k = NULL; void *par = NULL;
+    if (!SafeRead(p, &k, 8) || !k) return @"player object not readable";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"player %p\nclass %@", p, KlassName(k)];
+    if (SafeRead((char *)k + 0x58, &par, 8) && par) [s appendFormat:@"  parent %@", KlassName(par)];
+    [s appendString:@"\n"];
+    int stride = 0; void *fl = FindFields(k, &stride);
+    if (!fl) { [s appendString:@"field table not found (class layout differs)\n"]; return s; }
+    [s appendFormat:@"fields found (stride %d). Matches:\n", stride];
+    const char *keys[] = { "speed", "health", "jump", "ammo", "fuel", "weapon", "protect", "god", "shield", "armor" };
+    int shown = 0;
+    for (int i = 0; i < 400 && shown < 14; i++) {
+        void *np = NULL; char nb[32] = {0}; int fo = 0;
+        if (!SafeRead((char *)fl + i * stride, &np, 8) || !np || !SafeRead(np, nb, 24)) break;
+        SafeRead((char *)fl + i * stride + 0x18, &fo, 4);
+        BOOL hit = NO; for (int j = 0; j < 10; j++) if (strcasestr(nb, keys[j])) { hit = YES; break; }
+        if (!hit) continue;
+        int iv = 0; float fv = 0;
+        if (fo >= 0) { SafeRead((char *)p + fo, &iv, 4); memcpy(&fv, &iv, 4); }
+        [s appendFormat:@"%s @%d  int=%d float=%.3f\n", nb, fo, iv, fv]; shown++;
+    }
+    if (!shown) [s appendString:@"(no speed/health/jump/ammo-named fields in this class)\n"];
+    return s;
+}
+
+// ---- Sky presets: sky background + fog color together, with a reset to the originals ----
+static const struct { const char *n; Col c; } kSky[8] = {
+    {"Day", {0.45f, 0.70f, 1.00f, 1}}, {"Sunset", {1.00f, 0.55f, 0.30f, 1}}, {"Night", {0.03f, 0.04f, 0.12f, 1}}, {"Overcast", {0.60f, 0.65f, 0.70f, 1}},
+    {"Dawn", {0.95f, 0.60f, 0.70f, 1}}, {"Toxic", {0.40f, 0.80f, 0.30f, 1}}, {"Void", {0.0f, 0.0f, 0.0f, 1}}, {"Snow", {0.90f, 0.93f, 0.97f, 1}},
+};
+static BOOL gSkySaved; static int gOrigClear; static Col gOrigBg, gOrigFog;
+static void SkySave(void) {
+    if (gSkySaved) return; void *cam = MainCam(); if (!cam) return;
+    ICALL(gcf, "UnityEngine.Camera::get_clearFlags"); ICALL(gbg, "UnityEngine.Camera::INTERNAL_get_backgroundColor"); ICALL(gfog, "UnityEngine.RenderSettings::INTERNAL_get_fogColor");
+    if (gcf) gOrigClear = ((int (*)(void *))gcf)(cam);
+    if (gbg) ((void (*)(void *, Col *))gbg)(cam, &gOrigBg);
+    if (gfog) ((void (*)(Col *))gfog)(&gOrigFog);
+    gSkySaved = YES;
+}
+static void SkySet(int clear, Col bg, Col fog) {
+    void *cam = MainCam(); if (!cam) return;
+    ICALL(scf, "UnityEngine.Camera::set_clearFlags"); ICALL(sbg, "UnityEngine.Camera::INTERNAL_set_backgroundColor"); ICALL(sfog, "UnityEngine.RenderSettings::INTERNAL_set_fogColor");
+    if (scf) ((void (*)(void *, int))scf)(cam, clear);
+    if (sbg) ((void (*)(void *, Col *))sbg)(cam, &bg);
+    if (sfog) ((void (*)(Col *))sfog)(&fog);
 }
 
 static void *gCollider; static BOOL gColOn = YES;
@@ -126,7 +212,7 @@ static void Push(void *t) {
     if (gUndo.count > 40) [gUndo removeObjectAtIndex:0];
 }
 
-// Raycast against ALL layers (invisible barriers are often on "Ignore Raycast") and include trigger colliders.
+// Raycast against ALL layers (invisible barriers) and include trigger colliders.
 static BOOL Pick(CGPoint p, void **outT) {
     void *cam = MainCam(); if (!cam) return NO;
     ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
@@ -147,7 +233,7 @@ static BOOL Pick(CGPoint p, void **outT) {
 // ---------------- UI ----------------
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 static BOOL gDark;
-#define NPAGES 7
+#define NPAGES 9
 
 @interface OEBtn : UIButton @property (nonatomic, copy) void (^act)(void); @end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
@@ -158,7 +244,7 @@ static BOOL gDark;
 @interface OEPanel : UIView <UITextFieldDelegate> {
     void *_sel; float _step; int _page;
     NSMutableArray *_pages, *_colSliders, *_hSl, *_hFl, *_fields, *_btns, *_labels, *_tabs;
-    UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
+    UILabel *_info, *_ttl, *_hud, *_probe; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
 - (void)selectTransform:(void *)t;
@@ -210,12 +296,12 @@ static BOOL gDark;
     [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
     // sidebar
-    _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 264)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
-    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"circle.fill", @"square.fill"];
-    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H", @"B"];
+    _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 266)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
+    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"circle.fill", @"square.fill", @"cloud.fill", @"magnifyingglass"];
+    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H", @"B", @"K", @"P"];
     __unsafe_unretained OEPanel *me = self;
     for (int i = 0; i < NPAGES; i++) {
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 4 + i * 36, 40, 34); t.layer.cornerRadius = 8;
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 3 + i * 29, 40, 27); t.layer.cornerRadius = 8;
         UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
@@ -250,6 +336,8 @@ static BOOL gDark;
         if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn);
             [me setInfo:(gColOn ? @"Collider ON (collides again)" : @"Collider OFF (you can walk through it)")]; }
     }];
+    [self btn:@"Tp to enemy" pg:0 c:0 r:6 span:2 act:^{ [me tpEnemy]; }];
+    [self btn:@"Tp to selected" pg:0 c:2 r:6 span:2 act:^{ [me tpSel]; }];
     // ---- Page 1: Collider sliders (picked collider) ----
     NSArray *cn = @[@"Size X", @"Size Y", @"Size Z", @"Ctr X", @"Ctr Y", @"Ctr Z"];
     for (int i = 0; i < 6; i++) {
@@ -301,6 +389,15 @@ static BOOL gDark;
             gAuto = !gAuto; [ab setTitle:(gAuto ? @"Auto: on" : @"Auto: off") forState:UIControlStateNormal]; }];
         [self syncGroup:g];
     }
+    // ---- Page 7: Sky presets ----
+    for (int i = 0; i < 8; i++)
+        [self btn:[NSString stringWithUTF8String:kSky[i].n] pg:7 c:i % 4 r:i / 4 span:1 act:^{ [me sky:i]; }];
+    [self btn:@"Reset sky + fog" pg:7 c:0 r:2 span:2 act:^{ [me skyReset]; }];
+    // ---- Page 8: Probe ----
+    [self btn:@"Probe player" pg:8 c:0 r:0 span:2 act:^{ me->_probe.text = Probe(); }];
+    _probe = [[UILabel alloc] initWithFrame:CGRectMake(60, 96, 376, 196)];
+    _probe.numberOfLines = 0; _probe.font = [UIFont fontWithName:@"Menlo" size:9]; _probe.text = @"Start a mission, then tap Probe player.";
+    [_labels addObject:_probe]; [self add:_probe pg:8];
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     [self applyTheme]; [self showPage:0];
     return self;
@@ -338,8 +435,41 @@ static BOOL gDark;
     else if (pg == 2) _info.text = @"World: time scale, fog, ambient light, free-cam (moves the main camera; the game may override it), FPS/Pos overlay.";
     else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
     else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
-    else if (pg >= 5) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
+    else if (pg == 5 || pg == 6) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
+    else if (pg == 7) _info.text = @"Sky: a preset sets the sky background and fog color together. Raise Fog (World tab) to see fog. Reset restores the originals.";
+    else if (pg == 8) _info.text = @"Probe: reads your live player (read-only) and lists real field offsets. Send me a screenshot of this tab.";
     else [self refresh];
+}
+// ---- sky ----
+- (void)sky:(int)i {
+    SkySave(); if (!gSkySaved) { _info.text = @"No camera yet - load into a map first"; return; }
+    SkySet(2, kSky[i].c, kSky[i].c);
+    _info.text = [NSString stringWithFormat:@"Sky: %s (fog color matched)", kSky[i].n];
+}
+- (void)skyReset {
+    if (!gSkySaved) { _info.text = @"Nothing to reset yet"; return; }
+    SkySet(gOrigClear, gOrigBg, gOrigFog); _info.text = @"Sky and fog restored to the originals";
+}
+// ---- teleports (offline testing; the game may snap you back) ----
+- (void)tpEnemy {
+    void *me = MyPlayer(); if (!me) { _info.text = @"No player found (start a mission first)"; return; }
+    void *mt = GetTransform(me); if (!mt) return; V3 mp = GetPos(mt);
+    void *arr; long long len = Overlap(mp, &arr); float best = 1e30f; V3 bp = {0}; NSString *bn = nil;
+    for (long long i = 0; i < len; i++) {
+        void *col = ArrAt(arr, i); if (!col) continue;
+        NSString *nm = NameOf(GOOf(col)).lowercaseString;
+        if (![nm hasPrefix:@"enemy"] && ![nm hasPrefix:@"collidepoint"]) continue;
+        V3 p = GetPos(GetTransform(col)); float dx = p.x - mp.x, dy = p.y - mp.y, dz = p.z - mp.z, dd = dx*dx + dy*dy + dz*dz;
+        if (dd < 4.f) continue;
+        if (dd < best) { best = dd; bp = p; bn = nm; }
+    }
+    if (!bn) { _info.text = @"No enemy found nearby"; return; }
+    Push(mt); bp.y += 1.5f; SetPos(mt, bp); _info.text = [NSString stringWithFormat:@"Teleported to %@", bn];
+}
+- (void)tpSel {
+    if (!_sel) { _info.text = @"Select an object first"; return; }
+    void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL; if (!mt) { _info.text = @"No player found"; return; }
+    V3 p = GetPos(_sel); p.y += 2.f; Push(mt); SetPos(mt, p); _info.text = @"Teleported to the selected object";
 }
 // ---- hitbox groups ----
 - (void)syncGroup:(int)g {

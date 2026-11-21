@@ -180,35 +180,84 @@ static void Enforce(void) {
     if (gAmmo && gOffAmmo >= 0) { void *p = MyPlayer(); int v = 999, t; if (p && SafeRead((char *)p + gOffAmmo, &t, 4)) *(int *)((char *)p + gOffAmmo) = v; }
 }
 
-// One-off helper to find the real offsets: dumps every field of the player and its weaponManager/objArmor objects.
-static NSString *DumpObj(void *o, NSString *label, int *total) {
-    NSMutableString *s = [NSMutableString string]; void *k = NULL;
-    if (!o || !SafeRead(o, &k, 8) || !k) { [s appendFormat:@"[%@] not readable\n", label]; return s; }
-    [s appendFormat:@"[%@] obj %p class %@\n", label, o, KlassName(k)];
+// One-off helper to find the real offsets (temporary).
+static BOOL GoodName(const char *nb) {
+    if (!nb[0]) return NO;
+    for (int j = 0; nb[j]; j++) { unsigned char c = nb[j]; if (!(isalnum(c) || c == '_' || c == '<' || c == '>' || c == '$' || c == '.' || c == '[' || c == ']' || c == '`')) return NO; }
+    return YES;
+}
+static BOOL KlassOK(void *k) {
+    const char *np = NULL; char b[40] = {0};
+    if (!k || !SafeRead((char *)k + 0x10, &np, 8) || !np || !SafeRead(np, b, 32)) return NO;
+    b[31] = 0; return GoodName(b);
+}
+static void *ObjKlass(void *o) { void *k = NULL; return (o && SafeRead(o, &k, 8) && k && KlassOK(k)) ? k : NULL; }
+static void DumpFields(NSMutableString *s, void *o, void *k, int *total) {
     int stride = 0; void *fl = FindFields(k, &stride);
-    if (!fl) { [s appendString:@"  field table not found\n"]; return s; }
+    if (!fl) { [s appendString:@"  (no field table)\n"]; return; }
+    int last = -1;
     for (int i = 0; i < 300; i++) {
         void *np = NULL; char nb[40] = {0}; int fo = 0;
         if (!SafeRead((char *)fl + i * stride, &np, 8) || !np || !SafeRead(np, nb, 32)) break;
-        nb[31] = 0; BOOL id = nb[0] != 0;
-        for (int j = 0; j < 31 && nb[j]; j++) if (!(isalnum((unsigned char)nb[j]) || nb[j] == '_' || nb[j] == '<' || nb[j] == '>' || nb[j] == '$' || nb[j] == '.')) { id = NO; break; }
-        if (!id) break;
+        nb[31] = 0; if (!GoodName(nb)) break;
         if (!SafeRead((char *)fl + i * stride + 0x18, &fo, 4) || fo < 0 || fo > 8192) continue;
         int iv = 0; float fv = 0; unsigned long long pv = 0;
         SafeRead((char *)o + fo, &iv, 4); memcpy(&fv, &iv, 4); SafeRead((char *)o + fo, &pv, 8);
-        [s appendFormat:@"%s @%d int=%d float=%.3f ptr=0x%llx\n", nb, fo, iv, fv, pv]; (*total)++;
+        [s appendFormat:@"%s%s @%d int=%d float=%.3f ptr=0x%llx\n", fo < last ? "(static?) " : "", nb, fo, iv, fv, pv];
+        if (fo >= last) last = fo;
+        (*total)++;
     }
-    return s;
+}
+// Dumps an object's class, then walks up through parent classes (inherited fields live at the same object offsets).
+static void DumpChain(NSMutableString *s, void *o, NSString *label, int *total) {
+    void *k = ObjKlass(o);
+    if (!k) { [s appendFormat:@"[%@] not readable\n", label]; return; }
+    [s appendFormat:@"[%@] obj %p class %@\n", label, o, KlassName(k)];
+    DumpFields(s, o, k, total);
+    void *seen[6] = { k }; int ns = 1; void *cur = k;
+    for (int depth = 0; depth < 4; depth++) {
+        void *par = NULL; int poff = 0;
+        for (int off = 0x30; off <= 0x90 && !par; off += 8) {
+            void *q = NULL;
+            if (!SafeRead((char *)cur + off, &q, 8) || !q || !KlassOK(q)) continue;
+            BOOL dup = NO; for (int i = 0; i < ns; i++) if (seen[i] == q) dup = YES;
+            if (!dup) { par = q; poff = off; }
+        }
+        if (!par) break;
+        seen[ns++] = par;
+        [s appendFormat:@"[%@ :: parent class %@ (klass+0x%x)]\n", label, KlassName(par), poff];
+        DumpFields(s, o, par, total);
+        cur = par;
+    }
 }
 static NSString *Dump(int *total) {
     void *p = MyPlayer(); *total = 0;
     if (!p) return nil;
     NSMutableString *s = [NSMutableString string];
-    [s appendString:DumpObj(p, @"player", total)];
-    void *wm = NULL, *ar = NULL;
-    SafeRead((char *)p + 560, &wm, 8); SafeRead((char *)p + 616, &ar, 8);
-    [s appendString:DumpObj(wm, @"weaponManager @560", total)];
-    [s appendString:DumpObj(ar, @"objArmor @616", total)];
+    DumpChain(s, p, @"player", total);
+    void *wm = NULL, *nick = NULL, *lab = NULL, *slots = NULL;
+    SafeRead((char *)p + 560, &wm, 8); SafeRead((char *)p + 864, &nick, 8); SafeRead((char *)p + 576, &lab, 8);
+    DumpChain(s, wm, @"weaponManager", total);
+    DumpChain(s, nick, @"playerNickLableScript", total);
+    DumpChain(s, lab, @"playerNameLabel", total);
+    if (wm) SafeRead((char *)wm + 104, &slots, 8);
+    DumpChain(s, slots, @"slots", total);
+    // Open the arrays inside slots (List / Dictionary) and dump the objects they hold (weapons).
+    NSMutableSet *done = [NSMutableSet set]; int items = 0;
+    for (int off = 16; slots && off <= 96 && items < 8; off += 8) {
+        void *arr = NULL; if (!SafeRead((char *)slots + off, &arr, 8) || !arr) continue;
+        void *ak = ObjKlass(arr); if (!ak || ![KlassName(ak) hasSuffix:@"[]"]) continue;
+        long long len = 0; if (!SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 64) continue;
+        for (long long i = 0; i < len * 3 && i < 96 && items < 8; i++) {
+            void *w = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &w, 8) || !w) continue;
+            void *wk = ObjKlass(w); if (!wk) continue;
+            NSString *wn = KlassName(wk);
+            if ([wn isEqualToString:@"String"] || [wn hasSuffix:@"[]"]) continue;
+            NSNumber *key = @((unsigned long long)w); if ([done containsObject:key]) continue;
+            [done addObject:key]; items++;
+            DumpChain(s, w, [NSString stringWithFormat:@"slots item %d", items], total);
+        }
+    }
     return s;
 }
 
@@ -453,7 +502,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     _ammoB = [self btn:@"Infinite ammo: off" pg:8 c:2 r:4 span:2 act:^{ [me toggleAmmo]; }];
     _nameTf = [self field:@"keyName: type a name" pg:8 c:0 r:5 span:2 tag:12];
     [self btn:@"Set name" pg:8 c:2 r:5 span:2 act:^{ [me nameApply]; }];
-    // Temporary: copies every field of the player/weaponManager/objArmor so the missing offsets can be found.
+    // Temporary: copies the fields of the player/weaponManager/name objects/weapons so the missing offsets can be found.
     [self btn:@"Copy field dump" pg:8 c:0 r:6 span:2 act:^{ [me copyDump]; }];
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     [self applyTheme]; [self showPage:8];

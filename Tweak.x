@@ -1,6 +1,7 @@
-// ObjEditor v6 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// ObjEditor v7 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <strings.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
 
@@ -153,30 +154,61 @@ static void *FindFields(void *k, int *stride) {
     }
     return NULL;
 }
-static NSString *Probe(void) {
-    void *p = MyPlayer();
-    if (!p) return @"get_MyPlayer returned nothing. Start a mission first, then probe again.";
-    void *k = NULL; void *par = NULL;
-    if (!SafeRead(p, &k, 8) || !k) return @"player object not readable";
-    NSMutableString *s = [NSMutableString stringWithFormat:@"player %p\nclass %@", p, KlassName(k)];
-    if (SafeRead((char *)k + 0x58, &par, 8) && par) [s appendFormat:@"  parent %@", KlassName(par)];
-    [s appendString:@"\n"];
+
+// ---- General mods: live float fields on your player ----
+// Offsets come from the old Probe tab. Jump is -1 until its real field is found.
+typedef struct { int off; BOOL on; float val, orig; } FMod;
+static FMod gMod[2] = { { 876, NO, 0, 0 },    // 0 = speed (PlayerBehavior.speedModifier)
+                        { -1,  NO, 0, 0 } };  // 1 = jump height (offset not found yet)
+static int gOffHealth = -1, gOffAmmo = -1;    // fill these in once found (god mode / infinite ammo)
+static BOOL gGod, gAmmo;
+static NSString *gName;
+
+static BOOL PlayerFloatGet(int off, float *out) {
+    void *p = MyPlayer(); if (!p || off < 0) return NO;
+    return SafeRead((char *)p + off, out, 4);
+}
+static BOOL PlayerFloatSet(int off, float v) {
+    void *p = MyPlayer(); float t;
+    if (!p || off < 0 || !SafeRead((char *)p + off, &t, 4)) return NO;
+    *(float *)((char *)p + off) = v; return YES;
+}
+// Runs ~10x per second so the game can't quietly put the values back.
+static void Enforce(void) {
+    for (int m = 0; m < 2; m++) if (gMod[m].on && gMod[m].off >= 0) PlayerFloatSet(gMod[m].off, gMod[m].val);
+    if (gGod && gOffHealth >= 0) PlayerFloatSet(gOffHealth, 100000.f);
+    if (gAmmo && gOffAmmo >= 0) { void *p = MyPlayer(); int v = 999, t; if (p && SafeRead((char *)p + gOffAmmo, &t, 4)) *(int *)((char *)p + gOffAmmo) = v; }
+}
+
+// One-off helper to find the real offsets: dumps every field of the player and its weaponManager/objArmor objects.
+static NSString *DumpObj(void *o, NSString *label, int *total) {
+    NSMutableString *s = [NSMutableString string]; void *k = NULL;
+    if (!o || !SafeRead(o, &k, 8) || !k) { [s appendFormat:@"[%@] not readable\n", label]; return s; }
+    [s appendFormat:@"[%@] obj %p class %@\n", label, o, KlassName(k)];
     int stride = 0; void *fl = FindFields(k, &stride);
-    if (!fl) { [s appendString:@"field table not found (class layout differs)\n"]; return s; }
-    [s appendFormat:@"fields found (stride %d). Matches:\n", stride];
-    const char *keys[] = { "speed", "health", "jump", "ammo", "fuel", "weapon", "protect", "god", "shield", "armor" };
-    int shown = 0;
-    for (int i = 0; i < 400 && shown < 14; i++) {
-        void *np = NULL; char nb[32] = {0}; int fo = 0;
-        if (!SafeRead((char *)fl + i * stride, &np, 8) || !np || !SafeRead(np, nb, 24)) break;
-        SafeRead((char *)fl + i * stride + 0x18, &fo, 4);
-        BOOL hit = NO; for (int j = 0; j < 10; j++) if (strcasestr(nb, keys[j])) { hit = YES; break; }
-        if (!hit) continue;
-        int iv = 0; float fv = 0;
-        if (fo >= 0) { SafeRead((char *)p + fo, &iv, 4); memcpy(&fv, &iv, 4); }
-        [s appendFormat:@"%s @%d  int=%d float=%.3f\n", nb, fo, iv, fv]; shown++;
+    if (!fl) { [s appendString:@"  field table not found\n"]; return s; }
+    for (int i = 0; i < 300; i++) {
+        void *np = NULL; char nb[40] = {0}; int fo = 0;
+        if (!SafeRead((char *)fl + i * stride, &np, 8) || !np || !SafeRead(np, nb, 32)) break;
+        nb[31] = 0; BOOL id = nb[0] != 0;
+        for (int j = 0; j < 31 && nb[j]; j++) if (!(isalnum((unsigned char)nb[j]) || nb[j] == '_' || nb[j] == '<' || nb[j] == '>' || nb[j] == '$' || nb[j] == '.')) { id = NO; break; }
+        if (!id) break;
+        if (!SafeRead((char *)fl + i * stride + 0x18, &fo, 4) || fo < 0 || fo > 8192) continue;
+        int iv = 0; float fv = 0; unsigned long long pv = 0;
+        SafeRead((char *)o + fo, &iv, 4); memcpy(&fv, &iv, 4); SafeRead((char *)o + fo, &pv, 8);
+        [s appendFormat:@"%s @%d int=%d float=%.3f ptr=0x%llx\n", nb, fo, iv, fv, pv]; (*total)++;
     }
-    if (!shown) [s appendString:@"(no speed/health/jump/ammo-named fields in this class)\n"];
+    return s;
+}
+static NSString *Dump(int *total) {
+    void *p = MyPlayer(); *total = 0;
+    if (!p) return nil;
+    NSMutableString *s = [NSMutableString string];
+    [s appendString:DumpObj(p, @"player", total)];
+    void *wm = NULL, *ar = NULL;
+    SafeRead((char *)p + 560, &wm, 8); SafeRead((char *)p + 616, &ar, 8);
+    [s appendString:DumpObj(wm, @"weaponManager @560", total)];
+    [s appendString:DumpObj(ar, @"objArmor @616", total)];
     return s;
 }
 
@@ -234,6 +266,9 @@ static BOOL Pick(CGPoint p, void **outT) {
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 static BOOL gDark;
 #define NPAGES 9
+// Page ids: 0 Edit, 1 Collider, 2 World, 3 Slots, 4 Settings, 5 Head, 6 Body, 7 Sky, 8 General.
+// Sidebar order: General first.
+static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 
 @interface OEBtn : UIButton @property (nonatomic, copy) void (^act)(void); @end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
@@ -243,8 +278,9 @@ static BOOL gDark;
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UITextFieldDelegate> {
     void *_sel; float _step; int _page;
-    NSMutableArray *_pages, *_colSliders, *_hSl, *_hFl, *_fields, *_btns, *_labels, *_tabs;
-    UILabel *_info, *_ttl, *_hud, *_probe; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
+    NSMutableArray *_pages, *_colSliders, *_hSl, *_hFl, *_fields, *_btns, *_labels, *_tabs, *_mSl, *_mTf;
+    UITextField *_nameTf; OEBtn *_godB, *_ammoB;
+    UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
 - (void)selectTransform:(void *)t;
@@ -281,12 +317,22 @@ static BOOL gDark;
     [s addTarget:s action:@selector(changed) forControlEvents:UIControlEventValueChanged];
     [self add:s pg:pg]; return s;
 }
+- (UITextField *)field:(NSString *)ph pg:(int)pg c:(int)c r:(int)r span:(int)sp tag:(int)tag {
+    UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(60 + c * 94, 62 + r * 32, 90 * sp + 4 * (sp - 1), 28)];
+    tf.borderStyle = UITextBorderStyleNone; tf.layer.cornerRadius = 7; tf.font = [UIFont systemFontOfSize:12];
+    tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)]; tf.leftViewMode = UITextFieldViewModeAlways;
+    tf.placeholder = ph; tf.returnKeyType = UIReturnKeyDone;
+    tf.keyboardType = (tag == 12) ? UIKeyboardTypeDefault : UIKeyboardTypeNumbersAndPunctuation;
+    tf.autocorrectionType = UITextAutocorrectionTypeNo; tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tf.delegate = self; tf.tag = tag; [self add:tf pg:pg]; [_fields addObject:tf]; return tf;
+}
 - (instancetype)initWithFrame:(CGRect)f {
     if (!(self = [super initWithFrame:f])) return nil;
     _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array];
     _hSl = [NSMutableArray array]; _hFl = [NSMutableArray array]; _fields = [NSMutableArray array];
     _btns = [NSMutableArray array]; _labels = [NSMutableArray array]; _tabs = [NSMutableArray array];
-    for (int i = 0; i < NPAGES; i++) [_pages addObject:[NSMutableArray array]];
+    _mSl = [NSMutableArray array]; _mTf = [NSMutableArray array];
+    for (int i = 0; i < NPAGES; i++) { [_pages addObject:[NSMutableArray array]]; [_tabs addObject:[NSNull null]]; }
     self.layer.cornerRadius = 10; self.clipsToBounds = YES;
     // title bar
     _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 444, 24)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
@@ -295,25 +341,26 @@ static BOOL gDark;
     UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem]; x.frame = CGRectMake(414, 0, 30, 24);
     [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
-    // sidebar
+    // sidebar (icons indexed by page id; kOrder sets the vertical order)
     _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 266)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
-    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"circle.fill", @"square.fill", @"cloud.fill", @"magnifyingglass"];
-    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H", @"B", @"K", @"P"];
+    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"circle.fill", @"square.fill", @"cloud.fill", @"slider.horizontal.3"];
+    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H", @"B", @"K", @"G"];
     __unsafe_unretained OEPanel *me = self;
-    for (int i = 0; i < NPAGES; i++) {
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 3 + i * 29, 40, 27); t.layer.cornerRadius = 8;
-        UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
-        t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-        [_side addSubview:t]; [_tabs addObject:t];
+    for (int pos = 0; pos < NPAGES; pos++) {
+        int pg = kOrder[pos];
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 3 + pos * 29, 40, 27); t.layer.cornerRadius = 8;
+        UIImage *im = [[UIImage systemImageNamed:sym[pg]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[pg] forState:UIControlStateNormal];
+        t.act = ^{ [me showPage:pg]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [_side addSubview:t]; _tabs[pg] = t;
     }
     _info = [[UILabel alloc] initWithFrame:CGRectMake(60, 28, 376, 32)]; _info.numberOfLines = 2; _info.font = [UIFont systemFontOfSize:10];
     [self addSubview:_info];
     // ---- Page 0: Edit ----
+    NSArray *ax = @[@"X", @"Y", @"Z"];
     [self btn:@"Select" pg:0 c:0 r:0 span:2 act:^{ [me startPick]; }];
     [self btn:@"Undo" pg:0 c:2 r:0 span:1 act:^{ [me undo]; }];
     [self btn:@"Duplicate" pg:0 c:3 r:0 span:1 act:^{ [me dup]; }];
-    NSArray *ax = @[@"X", @"Y", @"Z"];
     for (int i = 0; i < 3; i++) {
         int c = (i % 2) * 2, r = 1 + i / 2;
         [self btn:[ax[i] stringByAppendingString:@"-"] pg:0 c:c r:r span:1 act:^{ [me move:i d:-1]; }];
@@ -393,13 +440,23 @@ static BOOL gDark;
     for (int i = 0; i < 8; i++)
         [self btn:[NSString stringWithUTF8String:kSky[i].n] pg:7 c:i % 4 r:i / 4 span:1 act:^{ [me sky:i]; }];
     [self btn:@"Reset sky + fog" pg:7 c:0 r:2 span:2 act:^{ [me skyReset]; }];
-    // ---- Page 8: Probe ----
-    [self btn:@"Probe player" pg:8 c:0 r:0 span:2 act:^{ me->_probe.text = Probe(); }];
-    _probe = [[UILabel alloc] initWithFrame:CGRectMake(60, 96, 376, 196)];
-    _probe.numberOfLines = 0; _probe.font = [UIFont fontWithName:@"Menlo" size:9]; _probe.text = @"Start a mission, then tap Probe player.";
-    [_labels addObject:_probe]; [self add:_probe pg:8];
+    // ---- Page 8: General ----
+    [_mSl addObject:[self slider:@"Speed" pg:8 r:0 min:0.1f max:10.f val:1.3f act:^(float v) { [me setMod:0 value:v]; }]];
+    [_mTf addObject:[self field:@"speed" pg:8 c:0 r:1 span:1 tag:10]];
+    [self btn:@"Apply" pg:8 c:1 r:1 span:1 act:^{ [me applyMod:0]; }];
+    [self btn:@"Reset speed" pg:8 c:2 r:1 span:2 act:^{ [me resetMod:0]; }];
+    [_mSl addObject:[self slider:@"Jump" pg:8 r:2 min:0.1f max:30.f val:1.f act:^(float v) { [me setMod:1 value:v]; }]];
+    [_mTf addObject:[self field:@"jump" pg:8 c:0 r:3 span:1 tag:11]];
+    [self btn:@"Apply" pg:8 c:1 r:3 span:1 act:^{ [me applyMod:1]; }];
+    [self btn:@"Reset jump" pg:8 c:2 r:3 span:2 act:^{ [me resetMod:1]; }];
+    _godB = [self btn:@"God mode: off" pg:8 c:0 r:4 span:2 act:^{ [me toggleGod]; }];
+    _ammoB = [self btn:@"Infinite ammo: off" pg:8 c:2 r:4 span:2 act:^{ [me toggleAmmo]; }];
+    _nameTf = [self field:@"keyName: type a name" pg:8 c:0 r:5 span:2 tag:12];
+    [self btn:@"Set name" pg:8 c:2 r:5 span:2 act:^{ [me nameApply]; }];
+    // Temporary: copies every field of the player/weaponManager/objArmor so the missing offsets can be found.
+    [self btn:@"Copy field dump" pg:8 c:0 r:6 span:2 act:^{ [me copyDump]; }];
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    [self applyTheme]; [self showPage:0];
+    [self applyTheme]; [self showPage:8];
     return self;
 }
 - (void)setInfo:(NSString *)s { _info.text = s; }
@@ -437,8 +494,55 @@ static BOOL gDark;
     else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
     else if (pg == 5 || pg == 6) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
     else if (pg == 7) _info.text = @"Sky: a preset sets the sky background and fog color together. Raise Fog (World tab) to see fog. Reset restores the originals.";
-    else if (pg == 8) _info.text = @"Probe: reads your live player (read-only) and lists real field offsets. Send me a screenshot of this tab.";
+    else if (pg == 8) _info.text = @"General: use a slider or type a value and tap Apply. Reset restores the original. Start a mission first.";
     else [self refresh];
+}
+// ---- general mods ----
+- (void)syncMod:(int)m {
+    ((UISlider *)_mSl[m]).value = gMod[m].val;
+    ((UITextField *)_mTf[m]).text = [NSString stringWithFormat:@"%.3g", gMod[m].val];
+}
+- (void)setMod:(int)m value:(float)v {
+    FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed";
+    if (f->off < 0) { _info.text = [NSString stringWithFormat:@"%@: field offset not found yet - tap Copy field dump and send it to me", nm]; return; }
+    float cur; if (!PlayerFloatGet(f->off, &cur)) { _info.text = @"No player yet - start a mission first"; return; }
+    if (!f->on) { f->orig = cur; f->on = YES; }
+    f->val = v; PlayerFloatSet(f->off, v); [self syncMod:m];
+    _info.text = [NSString stringWithFormat:@"%@ set to %.3g (original %.3g)", nm, v, f->orig];
+}
+- (void)applyMod:(int)m {
+    float v = [((UITextField *)_mTf[m]).text floatValue]; [self endEditing:YES];
+    if (v <= 0) { _info.text = @"Type a number above 0"; return; }
+    [self setMod:m value:MIN(v, 100.f)];
+}
+- (void)resetMod:(int)m {
+    FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed"; [self endEditing:YES];
+    if (!f->on) { _info.text = [NSString stringWithFormat:@"%@ is already normal", nm]; return; }
+    PlayerFloatSet(f->off, f->orig); f->on = NO; f->val = f->orig; [self syncMod:m];
+    _info.text = [NSString stringWithFormat:@"%@ reset to normal (%.3g)", nm, f->orig];
+}
+- (void)toggleGod {
+    if (gOffHealth < 0) { _info.text = @"God mode: health offset not found yet - tap Copy field dump and send it to me"; return; }
+    gGod = !gGod; [_godB setTitle:(gGod ? @"God mode: on" : @"God mode: off") forState:UIControlStateNormal];
+    _info.text = gGod ? @"God mode ON" : @"God mode OFF";
+}
+- (void)toggleAmmo {
+    if (gOffAmmo < 0) { _info.text = @"Infinite ammo: ammo offset not found yet - tap Copy field dump and send it to me"; return; }
+    gAmmo = !gAmmo; [_ammoB setTitle:(gAmmo ? @"Infinite ammo: on" : @"Infinite ammo: off") forState:UIControlStateNormal];
+    _info.text = gAmmo ? @"Infinite ammo ON" : @"Infinite ammo OFF";
+}
+- (void)nameApply {
+    NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
+    if (!n.length) { _info.text = @"Type a name first"; return; }
+    gName = n;
+    // TODO: needs the game's name field / setter address (not found yet) to push gName into the player.
+    _info.text = @"Name saved, but the name field/setter address isn't found yet - tap Copy field dump and send it to me";
+}
+- (void)copyDump {
+    int total = 0; NSString *d = Dump(&total);
+    if (!d) { _info.text = @"No player yet - start a mission first"; return; }
+    UIPasteboard.generalPasteboard.string = d;
+    _info.text = [NSString stringWithFormat:@"Copied %d fields to the clipboard - paste them into the chat", total];
 }
 // ---- sky ----
 - (void)sky:(int)i {
@@ -500,7 +604,13 @@ static BOOL gDark;
     for (int i = 0; i < 3; i++) gSz[g][i] = gDef[g][i];
     [self endEditing:YES]; [self syncGroup:g]; [self applyGroup:g];
 }
-- (BOOL)textFieldShouldReturn:(UITextField *)tf { [self commit:(int)tf.tag]; return YES; }
+- (BOOL)textFieldShouldReturn:(UITextField *)tf {
+    if (tf.tag == 10) [self applyMod:0];
+    else if (tf.tag == 11) [self applyMod:1];
+    else if (tf.tag == 12) [self nameApply];
+    else [self commit:(int)tf.tag];
+    return YES;
+}
 // ---- editing ----
 - (void)selectTransform:(void *)t { _sel = t; [self refresh]; }
 - (void)refresh {
@@ -643,5 +753,7 @@ static BOOL gDark;
         [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
             if (gAuto) { int c[2]; ApplyBoxes(c); }
         }];
+        // Keep speed/jump/god/ammo pinned so the game can't reset them.
+        [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
     });
 }

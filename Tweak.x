@@ -1,4 +1,4 @@
-// ObjEditor v7 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// ObjEditor v8 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <strings.h>
@@ -155,14 +155,24 @@ static void *FindFields(void *k, int *stride) {
     return NULL;
 }
 
-// ---- General mods: live float fields on your player ----
-// Offsets come from the old Probe tab. Jump is -1 until its real field is found.
+// ---- General mods ----
+// Speed: PlayerBehavior.speedModifier @876 (float). Jump: not found yet (-1).
 typedef struct { int off; BOOL on; float val, orig; } FMod;
-static FMod gMod[2] = { { 876, NO, 0, 0 },    // 0 = speed (PlayerBehavior.speedModifier)
+static FMod gMod[2] = { { 876, NO, 0, 0 },    // 0 = speed
                         { -1,  NO, 0, 0 } };  // 1 = jump height (offset not found yet)
-static int gOffHealth = -1, gOffAmmo = -1;    // fill these in once found (god mode / infinite ammo)
+static int gOffAmmo = -1;                     // fill in once found
 static BOOL gGod, gAmmo;
 static NSString *gName;
+
+// God mode: Mortal parent class fields (from the dump): _health @124 int, _maxHealth @136, _armor @140, _maxArmor @152, isImmortal @168 (bool)
+#define OFF_HEALTH 124
+#define OFF_MAXHEALTH 136
+#define OFF_ARMOR 140
+#define OFF_MAXARMOR 152
+#define OFF_IMMORTAL 168
+// Name: PlayerBehavior.playerNickLableScript @864 -> PlayerNick.nickname @224 (managed string)
+#define OFF_NICKSCRIPT 864
+#define OFF_NICKNAME 224
 
 static BOOL PlayerFloatGet(int off, float *out) {
     void *p = MyPlayer(); if (!p || off < 0) return NO;
@@ -173,14 +183,72 @@ static BOOL PlayerFloatSet(int off, float v) {
     if (!p || off < 0 || !SafeRead((char *)p + off, &t, 4)) return NO;
     *(float *)((char *)p + off) = v; return YES;
 }
-// Runs ~10x per second so the game can't quietly put the values back.
-static void Enforce(void) {
-    for (int m = 0; m < 2; m++) if (gMod[m].on && gMod[m].off >= 0) PlayerFloatSet(gMod[m].off, gMod[m].val);
-    if (gGod && gOffHealth >= 0) PlayerFloatSet(gOffHealth, 100000.f);
-    if (gAmmo && gOffAmmo >= 0) { void *p = MyPlayer(); int v = 999, t; if (p && SafeRead((char *)p + gOffAmmo, &t, 4)) *(int *)((char *)p + gOffAmmo) = v; }
+static void *PlayerAt(int off) {
+    void *p = MyPlayer(); char t;
+    if (!p || !SafeRead((char *)p + off, &t, 1)) return NULL;
+    return p;
+}
+static void SetImmortal(BOOL on) {
+    void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
+    *(unsigned char *)((char *)p + OFF_IMMORTAL) = on ? 1 : 0;
+}
+static void GodTick(void) {
+    void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
+    int mh = 0, ma = 0;
+    *(unsigned char *)((char *)p + OFF_IMMORTAL) = 1;
+    if (SafeRead((char *)p + OFF_MAXHEALTH, &mh, 4) && mh > 0 && mh < 1000000) *(int *)((char *)p + OFF_HEALTH) = mh;
+    if (SafeRead((char *)p + OFF_MAXARMOR, &ma, 4) && ma > 0 && ma < 1000000) *(int *)((char *)p + OFF_ARMOR) = ma;
 }
 
-// One-off helper to find the real offsets (temporary).
+// ---- managed strings (UTF-16): length int @0x10, chars @0x14 ----
+static NSString *ReadMStr(void *s) {
+    int len = 0; unichar b[64];
+    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 63) return nil;
+    if (len == 0) return @"";
+    if (!SafeRead((char *)s + 0x14, b, len * 2)) return nil;
+    return [NSString stringWithCharacters:b length:len];
+}
+// Returns nil on success, otherwise a message explaining what went wrong.
+static NSString *SetNick(NSString *n) {
+    void *p = MyPlayer(); void *pn = NULL, *old = NULL;
+    if (!p || !SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8) || !pn) return @"No player/name object yet - start a mission first";
+    if (!SafeRead((char *)pn + OFF_NICKNAME, &old, 8)) return @"Couldn't read the name field";
+    static void *(*snew)(const char *); static BOOL tried;
+    if (!tried) { tried = YES; snew = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new"); }
+    if (snew) {
+        void *s = snew(n.UTF8String);
+        if (!s) return @"il2cpp_string_new failed";
+        *(void **)((char *)pn + OFF_NICKNAME) = s; return nil;
+    }
+    // Fallback: overwrite the existing string in place (only as long as the original allocation).
+    static void *capObj; static int cap;
+    int len = 0;
+    if (!old || !SafeRead((char *)old + 0x10, &len, 4) || len < 0 || len > 63) return @"Name string not found";
+    if (old != capObj) { capObj = old; cap = len; }
+    if (n.length > (NSUInteger)cap) return [NSString stringWithFormat:@"No string allocator found; this name slot only fits %d characters - try a shorter name", cap];
+    unichar b[64]; [n getCharacters:b range:NSMakeRange(0, n.length)];
+    memcpy((char *)old + 0x14, b, n.length * 2);
+    *(int *)((char *)old + 0x10) = (int)n.length;
+    return nil;
+}
+static void NameTick(void) {
+    if (!gName.length) return;
+    void *p = MyPlayer(), *pn = NULL, *old = NULL;
+    if (!p || !SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8) || !pn || !SafeRead((char *)pn + OFF_NICKNAME, &old, 8)) return;
+    NSString *cur = ReadMStr(old);
+    if (!cur || ![cur isEqualToString:gName]) SetNick(gName);
+}
+
+// Runs ~10x per second so the game can't quietly put the values back.
+static void Enforce(void) {
+    static int tick;
+    for (int m = 0; m < 2; m++) if (gMod[m].on && gMod[m].off >= 0) PlayerFloatSet(gMod[m].off, gMod[m].val);
+    if (gGod) GodTick();
+    if (gAmmo && gOffAmmo >= 0) { void *p = MyPlayer(); int v = 999, t; if (p && SafeRead((char *)p + gOffAmmo, &t, 4)) *(int *)((char *)p + gOffAmmo) = v; }
+    if (++tick % 10 == 0) NameTick();
+}
+
+// ---- Temporary dump helper to find the jump and ammo fields ----
 static BOOL GoodName(const char *nb) {
     if (!nb[0]) return NO;
     for (int j = 0; nb[j]; j++) { unsigned char c = nb[j]; if (!(isalnum(c) || c == '_' || c == '<' || c == '>' || c == '$' || c == '.' || c == '[' || c == ']' || c == '`')) return NO; }
@@ -196,7 +264,7 @@ static void DumpFields(NSMutableString *s, void *o, void *k, int *total) {
     int stride = 0; void *fl = FindFields(k, &stride);
     if (!fl) { [s appendString:@"  (no field table)\n"]; return; }
     int last = -1;
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 120; i++) {
         void *np = NULL; char nb[40] = {0}; int fo = 0;
         if (!SafeRead((char *)fl + i * stride, &np, 8) || !np || !SafeRead(np, nb, 32)) break;
         nb[31] = 0; if (!GoodName(nb)) break;
@@ -208,14 +276,13 @@ static void DumpFields(NSMutableString *s, void *o, void *k, int *total) {
         (*total)++;
     }
 }
-// Dumps an object's class, then walks up through parent classes (inherited fields live at the same object offsets).
 static void DumpChain(NSMutableString *s, void *o, NSString *label, int *total) {
     void *k = ObjKlass(o);
     if (!k) { [s appendFormat:@"[%@] not readable\n", label]; return; }
     [s appendFormat:@"[%@] obj %p class %@\n", label, o, KlassName(k)];
     DumpFields(s, o, k, total);
     void *seen[6] = { k }; int ns = 1; void *cur = k;
-    for (int depth = 0; depth < 4; depth++) {
+    for (int depth = 0; depth < 3; depth++) {
         void *par = NULL; int poff = 0;
         for (int off = 0x30; off <= 0x90 && !par; off += 8) {
             void *q = NULL;
@@ -230,34 +297,35 @@ static void DumpChain(NSMutableString *s, void *o, NSString *label, int *total) 
         cur = par;
     }
 }
+// WeaponManager.slots (Dictionary) -> valueSlots @40 (array of WeaponSlot), count @56. WeaponSlot.weapon @40, selected @64.
+static void DumpSelectedWeapon(NSMutableString *s, void *dict, int *total) {
+    void *vals = NULL; int count = 0; void *first = NULL;
+    if (!dict || !SafeRead((char *)dict + 40, &vals, 8) || !vals || !SafeRead((char *)dict + 56, &count, 4) || count <= 0 || count > 16) {
+        [s appendString:@"[selected weapon] slots not readable\n"]; return;
+    }
+    for (int i = 0; i < count; i++) {
+        void *slot = ArrAt(vals, i); if (!slot) continue;
+        unsigned char sel = 0; void *w = NULL;
+        SafeRead((char *)slot + 64, &sel, 1); SafeRead((char *)slot + 40, &w, 8);
+        if (!w) continue;
+        if (!first) first = w;
+        if (sel == 1) { DumpChain(s, w, @"selected weapon", total); return; }
+    }
+    if (first) DumpChain(s, first, @"first weapon (none marked selected)", total);
+}
 static NSString *Dump(int *total) {
     void *p = MyPlayer(); *total = 0;
     if (!p) return nil;
     NSMutableString *s = [NSMutableString string];
-    DumpChain(s, p, @"player", total);
-    void *wm = NULL, *nick = NULL, *lab = NULL, *slots = NULL;
-    SafeRead((char *)p + 560, &wm, 8); SafeRead((char *)p + 864, &nick, 8); SafeRead((char *)p + 576, &lab, 8);
-    DumpChain(s, wm, @"weaponManager", total);
-    DumpChain(s, nick, @"playerNickLableScript", total);
-    DumpChain(s, lab, @"playerNameLabel", total);
+    void *cc = NULL, *tc = NULL, *wm = NULL, *slots = NULL, *pn = NULL, *old = NULL;
+    SafeRead((char *)p + 536, &cc, 8); SafeRead((char *)p + 544, &tc, 8); SafeRead((char *)p + 560, &wm, 8);
+    DumpChain(s, cc, @"cController @536", total);
+    DumpChain(s, tc, @"tController @544", total);
     if (wm) SafeRead((char *)wm + 104, &slots, 8);
-    DumpChain(s, slots, @"slots", total);
-    // Open the arrays inside slots (List / Dictionary) and dump the objects they hold (weapons).
-    NSMutableSet *done = [NSMutableSet set]; int items = 0;
-    for (int off = 16; slots && off <= 96 && items < 8; off += 8) {
-        void *arr = NULL; if (!SafeRead((char *)slots + off, &arr, 8) || !arr) continue;
-        void *ak = ObjKlass(arr); if (!ak || ![KlassName(ak) hasSuffix:@"[]"]) continue;
-        long long len = 0; if (!SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 64) continue;
-        for (long long i = 0; i < len * 3 && i < 96 && items < 8; i++) {
-            void *w = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &w, 8) || !w) continue;
-            void *wk = ObjKlass(w); if (!wk) continue;
-            NSString *wn = KlassName(wk);
-            if ([wn isEqualToString:@"String"] || [wn hasSuffix:@"[]"]) continue;
-            NSNumber *key = @((unsigned long long)w); if ([done containsObject:key]) continue;
-            [done addObject:key]; items++;
-            DumpChain(s, w, [NSString stringWithFormat:@"slots item %d", items], total);
-        }
-    }
+    DumpSelectedWeapon(s, slots, total);
+    SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8);
+    if (pn) SafeRead((char *)pn + OFF_NICKNAME, &old, 8);
+    [s appendFormat:@"[name] nickname string = '%@', il2cpp_string_new = %p\n", ReadMStr(old) ?: @"?", dlsym(RTLD_DEFAULT, "il2cpp_string_new")];
     return s;
 }
 
@@ -502,7 +570,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     _ammoB = [self btn:@"Infinite ammo: off" pg:8 c:2 r:4 span:2 act:^{ [me toggleAmmo]; }];
     _nameTf = [self field:@"keyName: type a name" pg:8 c:0 r:5 span:2 tag:12];
     [self btn:@"Set name" pg:8 c:2 r:5 span:2 act:^{ [me nameApply]; }];
-    // Temporary: copies the fields of the player/weaponManager/name objects/weapons so the missing offsets can be found.
+    // Temporary: copies cController/tController/selected weapon fields so the jump and ammo offsets can be found.
     [self btn:@"Copy field dump" pg:8 c:0 r:6 span:2 act:^{ [me copyDump]; }];
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     [self applyTheme]; [self showPage:8];
@@ -571,21 +639,23 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     _info.text = [NSString stringWithFormat:@"%@ reset to normal (%.3g)", nm, f->orig];
 }
 - (void)toggleGod {
-    if (gOffHealth < 0) { _info.text = @"God mode: health offset not found yet - tap Copy field dump and send it to me"; return; }
     gGod = !gGod; [_godB setTitle:(gGod ? @"God mode: on" : @"God mode: off") forState:UIControlStateNormal];
-    _info.text = gGod ? @"God mode ON" : @"God mode OFF";
+    if (gGod) GodTick(); else SetImmortal(NO);
+    _info.text = gGod ? @"God mode ON (immortal flag + health/armor kept full). Start a mission if nothing happens." : @"God mode OFF";
 }
 - (void)toggleAmmo {
-    if (gOffAmmo < 0) { _info.text = @"Infinite ammo: ammo offset not found yet - tap Copy field dump and send it to me"; return; }
+    if (gOffAmmo < 0) { _info.text = @"Infinite ammo: ammo field not found yet - tap Copy field dump and send it to me"; return; }
     gAmmo = !gAmmo; [_ammoB setTitle:(gAmmo ? @"Infinite ammo: on" : @"Infinite ammo: off") forState:UIControlStateNormal];
     _info.text = gAmmo ? @"Infinite ammo ON" : @"Infinite ammo OFF";
 }
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { _info.text = @"Type a name first"; return; }
+    if (n.length > 60) n = [n substringToIndex:60];
+    NSString *err = SetNick(n);
+    if (err) { _info.text = err; return; }
     gName = n;
-    // TODO: needs the game's name field / setter address (not found yet) to push gName into the player.
-    _info.text = @"Name saved, but the name field/setter address isn't found yet - tap Copy field dump and send it to me";
+    _info.text = [NSString stringWithFormat:@"Name forced to '%@' (re-applied every second). If the label above you doesn't change, tell me.", n];
 }
 - (void)copyDump {
     int total = 0; NSString *d = Dump(&total);
@@ -802,7 +872,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
         [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
             if (gAuto) { int c[2]; ApplyBoxes(c); }
         }];
-        // Keep speed/jump/god/ammo pinned so the game can't reset them.
+        // Keep speed/jump/god/ammo/name pinned so the game can't reset them.
         [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
     });
 }

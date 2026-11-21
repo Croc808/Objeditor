@@ -63,6 +63,7 @@ static void SetScale(void *t, V3 v) { ICALL(f, "UnityEngine.Transform::INTERNAL_
 @property (nonatomic, strong) UILabel *info;
 @property (nonatomic, strong) OEPickLayer *pick;
 + (instancetype)shared;
+- (void)refresh;
 @end
 
 @implementation OEPickLayer

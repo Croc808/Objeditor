@@ -1,5 +1,5 @@
-// ObjEditor v7 - in-game editor for Unity 5.3 IL2CPP, BCW 6.5.6 and 4.4.1 (arm64). Offline single-player only.
-// Open/close the menu by tapping the screen with THREE fingers at once.
+// ObjEditor v8 - in-game editor for Unity 5.3 IL2CPP, BCW 6.5.6 and 4.4.1 (arm64). Offline single-player only.
+// Open/close the menu by tapping the screen with THREE fingers at once. General mods (speed/jump/god/ammo) need 6.5.6.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
@@ -119,6 +119,94 @@ static void ApplyBoxes(int counts[2]) {
     }
 }
 
+// ---- General mods (BCW 6.5.6 only): your player = PlayerBehavior.get_MyPlayer (static) ----
+static void *MyPlayer(void) {
+    if (gVer != 656 || !gSlide) return NULL;
+    void *(*f)(void *) = (void *(*)(void *))(0x1004cc1cc + gSlide);
+    return f(NULL);
+}
+// Speed/jump are MULTIPLIERS of the original values (0.1x - 100x). base = offset on the player of the object holding the floats
+// (544 = ThirdPersonController). Speed: walkSpeed @172, trotSpeed @176, runSpeed @180. Jump: jumpHeight @196.
+typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
+static FMod gMod[2] = {
+    { 544, 3, { 172, 176, 180 }, NO, 1, { 0, 0, 0 } },   // 0 = speed
+    { 544, 1, { 196, 0, 0 },     NO, 1, { 0, 0, 0 } },   // 1 = jump height
+};
+static BOOL gGod, gAmmo;
+// God mode: Mortal fields: _health @124 int, _maxHealth @136, _armor @140, _maxArmor @152, isImmortal @168 (bool)
+#define OFF_HEALTH 124
+#define OFF_MAXHEALTH 136
+#define OFF_ARMOR 140
+#define OFF_MAXARMOR 152
+#define OFF_IMMORTAL 168
+// Ammo (BaseWeapon): _chargerAmmo @136, _ammo @140, maxChargerAmmo @144, maxAmmo @148
+// Weapon lookup: player+560 = WeaponManager, +104 = slots Dictionary, valueSlots @40, count @56; WeaponSlot.weapon @40
+#define OFF_WM 560
+#define OFF_WM_SLOTS 104
+#define OFF_CHARGER 136
+#define OFF_AMMO 140
+#define OFF_MAXCHARGER 144
+#define OFF_MAXAMMO 148
+
+static void *ModObj(int base) {
+    void *p = MyPlayer(); if (!p) return NULL;
+    void *c = NULL;
+    return (SafeRead((char *)p + base, &c, 8) && c) ? c : NULL;
+}
+static BOOL FRead(FMod *f, float *out) {
+    void *o = ModObj(f->base); if (!o) return NO;
+    for (int i = 0; i < f->n; i++) if (!SafeRead((char *)o + f->off[i], &out[i], 4)) return NO;
+    return YES;
+}
+static BOOL FApply(FMod *f, float mult) {
+    void *o = ModObj(f->base); float t; if (!o) return NO;
+    for (int i = 0; i < f->n; i++) {
+        if (!SafeRead((char *)o + f->off[i], &t, 4)) return NO;
+        *(float *)((char *)o + f->off[i]) = f->orig[i] * mult;
+    }
+    return YES;
+}
+static void *PlayerAt(int off) {
+    void *p = MyPlayer(); char t;
+    if (!p || !SafeRead((char *)p + off, &t, 1)) return NULL;
+    return p;
+}
+static void SetImmortal(BOOL on) {
+    void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
+    *(unsigned char *)((char *)p + OFF_IMMORTAL) = on ? 1 : 0;
+}
+static void GodTick(void) {
+    void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
+    int mh = 0, ma = 0, t = 0;
+    *(unsigned char *)((char *)p + OFF_IMMORTAL) = 1;
+    if (SafeRead((char *)p + OFF_MAXHEALTH, &mh, 4) && mh > 0 && mh < 1000000 && SafeRead((char *)p + OFF_HEALTH, &t, 4)) *(int *)((char *)p + OFF_HEALTH) = mh;
+    if (SafeRead((char *)p + OFF_MAXARMOR, &ma, 4) && ma > 0 && ma < 1000000 && SafeRead((char *)p + OFF_ARMOR, &t, 4)) *(int *)((char *)p + OFF_ARMOR) = ma;
+}
+// Infinite ammo: fills EVERY weapon in EVERY slot (runs at 50 Hz from its own timer).
+static int WeaponSlots(void **vals) {
+    void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
+    if (!p || !SafeRead((char *)p + OFF_WM, &wm, 8) || !wm || !SafeRead((char *)wm + OFF_WM_SLOTS, &dict, 8) || !dict ||
+        !SafeRead((char *)dict + 40, &v, 8) || !v || !SafeRead((char *)dict + 56, &n, 4) || n <= 0 || n > 16) return 0;
+    *vals = v; return n;
+}
+static void AmmoFill(void *w) {
+    int mc = 0, ma = 0, t = 0;
+    if (SafeRead((char *)w + OFF_MAXCHARGER, &mc, 4) && mc > 0 && mc < 100000 && SafeRead((char *)w + OFF_CHARGER, &t, 4)) *(int *)((char *)w + OFF_CHARGER) = mc;
+    if (SafeRead((char *)w + OFF_MAXAMMO, &ma, 4) && ma > 0 && ma < 100000 && SafeRead((char *)w + OFF_AMMO, &t, 4)) *(int *)((char *)w + OFF_AMMO) = ma;
+}
+static void AmmoTick(void) {
+    void *vals = NULL; int n = WeaponSlots(&vals);
+    for (int i = 0; i < n; i++) {
+        void *slot = ArrAt(vals, i), *w = NULL;
+        if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoFill(w);
+    }
+}
+// Runs ~10x per second so the game can't quietly put the values back (ammo has its own faster timer).
+static void Enforce(void) {
+    for (int m = 0; m < 2; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
+    if (gGod) GodTick();
+}
+
 // ---- Sky presets: sky background + fog color together, with a reset to the originals ----
 static const struct { const char *n; Col c; } kSky[8] = {
     {"Day", {0.45f, 0.70f, 1.00f, 1}}, {"Sunset", {1.00f, 0.55f, 0.30f, 1}}, {"Night", {0.03f, 0.04f, 0.12f, 1}}, {"Overcast", {0.60f, 0.65f, 0.70f, 1}},
@@ -195,23 +283,25 @@ static UIImage *ThumbImg(void) {
 @end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
 
-// slider row: [reset square][slider with dark pill][typed number box]
+// slider row: [reset square][slider with dark pill][typed number box]. logm = log scale (for 0.1x-100x multipliers).
 @interface OESldRow : UIView <UITextFieldDelegate>
 @property (nonatomic, strong) UISlider *s; @property (nonatomic, strong) UITextField *tf; @property (nonatomic, strong) OEBtn *rs;
-@property (nonatomic) float def, tmax; @property (nonatomic, copy) void (^act)(float);
+@property (nonatomic) float def, tmax, lo, hi, cur; @property (nonatomic) BOOL logm; @property (nonatomic, copy) void (^act)(float);
 - (void)setV:(float)v fire:(BOOL)f;
 @end
 @implementation OESldRow
-- (instancetype)initWithFrame:(CGRect)f min:(float)mn max:(float)mx def:(float)d tmax:(float)tm act:(void (^)(float))a {
+- (float)valOf:(float)pos { return self.logm ? self.lo * powf(self.hi / self.lo, pos) : pos; }
+- (float)posOf:(float)v { v = MIN(MAX(v, self.lo), self.hi); return self.logm ? logf(v / self.lo) / logf(self.hi / self.lo) : v; }
+- (instancetype)initWithFrame:(CGRect)f min:(float)mn max:(float)mx def:(float)d tmax:(float)tm log:(BOOL)lg act:(void (^)(float))a {
     if (!(self = [super initWithFrame:f])) return nil;
-    self.def = d; self.tmax = tm; self.act = a; self.layer.cornerRadius = 8;
+    self.def = d; self.tmax = tm; self.act = a; self.lo = mn; self.hi = mx; self.logm = lg; self.layer.cornerRadius = 8;
     CGFloat w = f.size.width, h = f.size.height;
     self.rs = [OEBtn buttonWithType:UIButtonTypeCustom]; self.rs.frame = CGRectMake(4, 4, h - 8, h - 8); self.rs.layer.cornerRadius = 6;
     [self.rs setTitle:@"\u21BA" forState:UIControlStateNormal]; self.rs.titleLabel.font = [UIFont systemFontOfSize:12];
     __unsafe_unretained OESldRow *me = self; self.rs.act = ^{ [me setV:me.def fire:YES]; };
     [self.rs addTarget:self.rs action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
     self.s = [[UISlider alloc] initWithFrame:CGRectMake(h + 2, 0, w - h - 66, h)];
-    self.s.minimumValue = mn; self.s.maximumValue = mx;
+    self.s.minimumValue = lg ? 0 : mn; self.s.maximumValue = lg ? 1 : mx;
     self.s.minimumTrackTintColor = UIColor.clearColor; self.s.maximumTrackTintColor = UIColor.clearColor;
     [self.s setThumbImage:ThumbImg() forState:UIControlStateNormal];
     [self.s addTarget:self action:@selector(moved) forControlEvents:UIControlEventValueChanged];
@@ -222,18 +312,21 @@ static UIImage *ThumbImg(void) {
     [self setV:d fire:NO];
     return self;
 }
-- (void)moved { self.tf.text = [NSString stringWithFormat:@"%.3g", self.s.value]; if (self.act) self.act(self.s.value); }
-- (void)setV:(float)v fire:(BOOL)f { self.s.value = v; self.tf.text = [NSString stringWithFormat:@"%.3g", v]; if (f && self.act) self.act(v); }
+- (void)moved { float v = [self valOf:self.s.value]; self.cur = v; self.tf.text = [NSString stringWithFormat:@"%.3g", v]; if (self.act) self.act(v); }
+- (void)setV:(float)v fire:(BOOL)f {
+    self.cur = v; self.s.value = [self posOf:v]; self.tf.text = [NSString stringWithFormat:@"%.3g", v];
+    if (f && self.act) self.act(v);
+}
 - (BOOL)textFieldShouldReturn:(UITextField *)t {
-    float v = [t.text floatValue]; v = MIN(MAX(v, self.s.minimumValue), self.tmax);
+    float v = [t.text floatValue]; v = MIN(MAX(v, self.lo), self.tmax);
     [t resignFirstResponder]; [self setV:v fire:YES]; return YES;
 }
 @end
 
 @interface OEPickLayer : UIView @end
-@interface OEPanel : UIView <UIScrollViewDelegate> {
+@interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     void *_sel; float _step; int _page; CGFloat _cy[5], _cw;
-    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_skyChecks;
+    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -263,7 +356,8 @@ static UIImage *ThumbImg(void) {
     if (!(self = [super initWithFrame:f])) return nil;
     _step = 0.5f; _scrolls = [NSMutableArray array]; _tracks = [NSMutableArray array]; _thumbs = [NSMutableArray array]; _tabs = [NSMutableArray array];
     _boxes = [NSMutableArray array]; _texts = [NSMutableArray array]; _checks = [NSMutableArray array]; _sliders = [NSMutableArray array];
-    _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array];
+    _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _hTf = [NSMutableArray array];
+    _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array];
     self.layer.cornerRadius = 12; self.clipsToBounds = YES;
     CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
     // title bar (also shows status text)
@@ -274,7 +368,7 @@ static UIImage *ThumbImg(void) {
     [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
     [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    // sidebar with five icon tabs
+    // sidebar with five icon tabs (General is the top one)
     _side = [[UIView alloc] initWithFrame:CGRectMake(8, th + 8, sw, H - th - 16)]; _side.layer.cornerRadius = 12; [self addSubview:_side];
     NSArray *sym = @[@"person.fill", @"lock.fill", @"car.fill", @"tray.full.fill", @"gear"]; NSArray *fb = @[@"G", @"E", @"H", @"W", @"*"];
     __unsafe_unretained OEPanel *me = self;
@@ -297,7 +391,14 @@ static UIImage *ThumbImg(void) {
         _cy[i] = 4;
     }
     NSArray *ax = @[@"X", @"Y", @"Z"];
-    // ===== Page 0: General =====
+    // ===== Page 0: General (mods first) =====
+    [self note:@"Mods below are for OFFLINE single-player missions only. Speed, jump, god mode and ammo need BCW 6.5.6 and a running mission." pg:0];
+    [_mRows addObject:[self slider:@"Player speed (x multiplier, type a number too)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
+    [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
+    [_mRows addObject:[self slider:@"Player jump height (x multiplier, type a number too)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
+    [self action:@"Reset jump" pg:0 act:^{ [me resetMod:1]; }];
+    [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
+    [self check:@"Infinite ammo (every weapon stays full)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self slider:@"Time Scale" pg:0 min:0.05f max:3.f def:1.f tmax:10.f act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
@@ -325,10 +426,10 @@ static UIImage *ThumbImg(void) {
     [self action:@"Load picked box collider values" pg:1 act:^{ [me loadCol]; }];
     NSArray *cn = @[@"Box Size X", @"Box Size Y", @"Box Size Z", @"Box Center X", @"Box Center Y", @"Box Center Z"];
     for (int i = 0; i < 6; i++) {
-        OESldRow *r = [self slider:cn[i] pg:1 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:(i < 3 ? 100.f : 100.f) act:^(float v) { [me colChanged]; }];
+        OESldRow *r = [self slider:cn[i] pg:1 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:100.f act:^(float v) { [me colChanged]; }];
         [_colRows addObject:r];
     }
-    // ===== Page 2: Hitbox =====
+    // ===== Page 2: Hitbox (sliders with number boxes + a row of X / Y / Z text boxes) =====
     for (int g = 0; g < 2; g++) {
         NSMutableArray *rows = [NSMutableArray array];
         for (int i = 0; i < 3; i++) {
@@ -337,6 +438,8 @@ static UIImage *ThumbImg(void) {
             [rows addObject:r];
         }
         [_hRows addObject:rows];
+        [self typedRow:g pg:2];
+        [self action:[NSString stringWithFormat:@"Apply typed %@ values", g ? @"body" : @"head"] pg:2 act:^{ [me commitTyped:g]; }];
         [self action:(g ? @"Reset body hitbox" : @"Reset head hitbox") pg:2 act:^{ [me resetGroup:g]; }];
     }
     // ===== Page 3: World (sky + slots) =====
@@ -384,14 +487,39 @@ static UIImage *ThumbImg(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ wb.selected = NO; [me styleCheck:wb]; }); };
     return b;
 }
+- (void)note:(NSString *)t pg:(int)pg {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 40)]; l.text = t; l.numberOfLines = 3;
+    l.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium]; [sv addSubview:l]; [_texts addObject:l];
+    _cy[pg] = y + 44; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+}
 - (OESldRow *)slider:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm act:(void (^)(float))a {
+    return [self slider:t pg:pg min:mn max:mx def:d tmax:tm log:NO act:a];
+}
+- (OESldRow *)slider:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm log:(BOOL)lg act:(void (^)(float))a {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = t;
     l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
-    OESldRow *r = [[OESldRow alloc] initWithFrame:CGRectMake(0, y + 18, _cw, 30) min:mn max:mx def:d tmax:tm act:a];
+    OESldRow *r = [[OESldRow alloc] initWithFrame:CGRectMake(0, y + 18, _cw, 30) min:mn max:mx def:d tmax:tm log:lg act:a];
     [sv addSubview:r]; [_sliders addObject:r];
     _cy[pg] = y + 54; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
     return r;
+}
+- (void)typedRow:(int)g pg:(int)pg {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg], fw = (_cw - 8) / 3.0;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)];
+    l.text = [NSString stringWithFormat:@"%@ hitbox - type X / Y / Z, then press Done or Apply", g ? @"Body" : @"Head"];
+    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
+    NSMutableArray *tfs = [NSMutableArray array]; NSArray *ax = @[@"X", @"Y", @"Z"];
+    for (int i = 0; i < 3; i++) {
+        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(i * (fw + 4), y + 18, fw, 30)];
+        tf.layer.cornerRadius = 8; tf.textAlignment = NSTextAlignmentCenter; tf.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        tf.placeholder = ax[i]; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; tf.returnKeyType = UIReturnKeyDone;
+        tf.delegate = self; tf.tag = 100 + g; tf.text = [NSString stringWithFormat:@"%.3g", gSz[g][i]];
+        [sv addSubview:tf]; [tfs addObject:tf]; [_typed addObject:tf];
+    }
+    [_hTf addObject:tfs];
+    _cy[pg] = y + 54; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
 - (void)stepper:(NSString *)t pg:(int)pg minus:(void (^)(void))m plus:(void (^)(void))p {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
@@ -415,6 +543,7 @@ static UIImage *ThumbImg(void) {
     for (OEBtn *b in _stepBtns) [b setTitleColor:cTxt() forState:UIControlStateNormal];
     for (OEBtn *b in _checks) [self styleCheck:b];
     for (OESldRow *r in _sliders) { r.backgroundColor = cBox(); r.tf.textColor = cTxt(); r.rs.backgroundColor = cSide(); [r.rs setTitleColor:cTxt() forState:UIControlStateNormal]; }
+    for (UITextField *t in _typed) { t.backgroundColor = cBox(); t.textColor = cTxt(); }
     for (UIView *t in _tracks) t.backgroundColor = cBox();
     for (UIView *t in _thumbs) t.backgroundColor = cThumb();
     [self styleTabs];
@@ -448,6 +577,32 @@ static UIImage *ThumbImg(void) {
     self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
     [g setTranslation:CGPointZero inView:self.superview];
 }
+// ---- general mods ----
+- (void)setMod:(int)m value:(float)v {
+    FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed";
+    if (!f->on) {
+        float cur[3] = {0, 0, 0};
+        if (!FRead(f, cur)) { [self setInfo:@"No player yet - needs BCW 6.5.6 and a running mission"]; return; }
+        memcpy(f->orig, cur, sizeof cur); f->on = YES;
+    }
+    f->val = v; FApply(f, v);
+    [self setInfo:[NSString stringWithFormat:@"%@ x%.3g (original %.3g)", nm, v, f->orig[0]]];
+}
+- (void)resetMod:(int)m {
+    FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed";
+    [(OESldRow *)_mRows[m] setV:1.f fire:NO];
+    if (!f->on) { [self setInfo:[NSString stringWithFormat:@"%@ is already normal", nm]]; return; }
+    FApply(f, 1.f); f->on = NO; f->val = 1.f;
+    [self setInfo:[NSString stringWithFormat:@"%@ reset to normal", nm]];
+}
+- (void)setGod:(BOOL)on {
+    gGod = on; if (on) GodTick(); else SetImmortal(NO);
+    [self setInfo:on ? (MyPlayer() ? @"God mode ON" : @"God mode ON - will start once a 6.5.6 mission is running") : @"God mode OFF"];
+}
+- (void)setAmmo:(BOOL)on {
+    gAmmo = on; if (on) AmmoTick();
+    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (all weapons)" : @"Infinite ammo ON - will start once a 6.5.6 mission is running") : @"Infinite ammo OFF"];
+}
 // ---- sky ----
 - (void)sky:(int)i {
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
@@ -458,13 +613,26 @@ static UIImage *ThumbImg(void) {
     SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to the originals"];
 }
 // ---- hitbox groups ----
+- (void)syncTyped:(int)g { for (int i = 0; i < 3; i++) ((UITextField *)_hTf[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]]; }
 - (void)applyGroup:(int)g {
-    int c[2]; ApplyBoxes(c);
+    int c[2]; ApplyBoxes(c); [self syncTyped:g];
     [self setInfo:[NSString stringWithFormat:@"%@ hitbox %.3g x %.3g x %.3g applied to %d box(es)", g ? @"Body" : @"Head", gSz[g][0], gSz[g][1], gSz[g][2], c[g]]];
+}
+- (void)commitTyped:(int)g {
+    for (int i = 0; i < 3; i++) {
+        float v = [((UITextField *)_hTf[g][i]).text floatValue];
+        if (v > 0) gSz[g][i] = MIN(MAX(v, 0.01f), 200.f);
+        [(OESldRow *)_hRows[g][i] setV:gSz[g][i] fire:NO];
+    }
+    [self endEditing:YES]; [self applyGroup:g];
 }
 - (void)resetGroup:(int)g {
     for (int i = 0; i < 3; i++) { gSz[g][i] = gDef[g][i]; [(OESldRow *)_hRows[g][i] setV:gDef[g][i] fire:NO]; }
-    [self applyGroup:g];
+    [self endEditing:YES]; [self applyGroup:g];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)tf {
+    if (tf.tag >= 100) [self commitTyped:(int)tf.tag - 100]; else [tf resignFirstResponder];
+    return YES;
 }
 // ---- editing ----
 - (void)selectTransform:(void *)t {
@@ -562,7 +730,7 @@ static UIImage *ThumbImg(void) {
 }
 - (void)colChanged {
     if (!gCollider || !IsBox(gCollider)) { [self setInfo:@"Pick a BoxCollider first, then 'Load picked box collider values'"]; return; }
-    float v[6]; for (int i = 0; i < 6; i++) v[i] = ((OESldRow *)_colRows[i]).s.value;
+    float v[6]; for (int i = 0; i < 6; i++) v[i] = ((OESldRow *)_colRows[i]).cur;
     V3 sz = { v[0], v[1], v[2] }, c = { v[3], v[4], v[5] };
     BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_size", sz);
     BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_center", c);
@@ -602,5 +770,8 @@ static OEOpener *gOpener;
         [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
             if (gAuto) { int c[2]; ApplyBoxes(c); }
         }];
+        // Keep speed/jump/god pinned so the game can't reset them; ammo runs much faster so rapid-fire weapons stay full.
+        [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
+        [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { if (gAmmo) AmmoTick(); }];
     });
 }

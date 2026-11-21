@@ -1,10 +1,6 @@
-// ObjEditor v13 - class_get_method_from_name / resolve_icall are now optional (fallback: il2cpp_class_get_methods + managed method pointers).
-// ObjEditor v12 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
-// v12: ILInit lists every missing il2cpp symbol, domain_get_assemblies is optional (falls back to il2cpp_domain_assembly_open), StaticDump guarded.
+// ObjEditor v7 - in-game editor for Unity 5.3 IL2CPP, BCW 6.5.6 and 4.4.1 (arm64). Offline single-player only.
+// Open/close the menu by tapping the screen with THREE fingers at once.
 #import <UIKit/UIKit.h>
-#import <dlfcn.h>
-#import <ctype.h>
-#import <strings.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
 
@@ -14,43 +10,39 @@ typedef struct { float r, g, b, a; } Col;
 typedef struct { V3 origin, dir; } Ray;
 typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void *collider; } RaycastHit;
 
-static intptr_t gSlide;
+static intptr_t gSlide; static int gVer; // 656 = BCW 6.5.6 ("standard"), 441 = BCW 4.4.1 ("qwe.qwe.sdd")
+static const char *kN[32] = {
+    "UnityEngine.Camera::get_main", "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay",
+    "UnityEngine.Camera::INTERNAL_get_backgroundColor", "UnityEngine.Camera::INTERNAL_set_backgroundColor",
+    "UnityEngine.Camera::get_clearFlags", "UnityEngine.Camera::set_clearFlags",
+    "UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast", "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere",
+    "UnityEngine.Transform::INTERNAL_get_position", "UnityEngine.Transform::INTERNAL_set_position",
+    "UnityEngine.Transform::INTERNAL_get_localScale", "UnityEngine.Transform::INTERNAL_set_localScale",
+    "UnityEngine.Transform::INTERNAL_get_rotation", "UnityEngine.Transform::INTERNAL_set_rotation",
+    "UnityEngine.Component::get_transform", "UnityEngine.Component::get_gameObject",
+    "UnityEngine.Screen::get_width", "UnityEngine.Screen::get_height",
+    "UnityEngine.BoxCollider::INTERNAL_get_size", "UnityEngine.BoxCollider::INTERNAL_set_size",
+    "UnityEngine.BoxCollider::INTERNAL_get_center", "UnityEngine.BoxCollider::INTERNAL_set_center",
+    "UnityEngine.Collider::set_enabled", "UnityEngine.Object::Destroy", "UnityEngine.Object::get_name",
+    "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle", "UnityEngine.GameObject::SetActive",
+    "UnityEngine.Time::set_timeScale", "UnityEngine.RenderSettings::set_fogDensity",
+    "UnityEngine.RenderSettings::INTERNAL_get_fogColor", "UnityEngine.RenderSettings::INTERNAL_set_fogColor",
+    "UnityEngine.RenderSettings::INTERNAL_set_ambientLight",
+};
+static const uintptr_t kA656[32] = {
+    0x101828ccc, 0x101828c74, 0x101828750, 0x101828794, 0x101828a2c, 0x101828a54, 0x101663e2c, 0x101663b10,
+    0x10182c0e4, 0x10182c12c, 0x10182c33c, 0x10182c37c, 0x10182c258, 0x10182c294, 0x10182abc0, 0x10182ac1c,
+    0x10181f02c, 0x10181f048, 0x1016651c8, 0x101665208, 0x101665154, 0x101665194, 0x101664e68, 0x10182a768,
+    0x10182a7d8, 0x10182a728, 0x10182b798, 0x10182ce50, 0x10181c374, 0x10181c304, 0x10181c338, 0x10181c440,
+};
+static const uintptr_t kA441[32] = {
+    0x1010d7604, 0x1010d75ac, 0x1010d7110, 0x1010d7154, 0x1010d7364, 0x1010d738c, 0x100f4e654, 0x100f4e508,
+    0x1010daa28, 0x1010daa70, 0x1010dac80, 0x1010dacc0, 0x1010dab9c, 0x1010dabd8, 0x1010d9770, 0x1010d97cc,
+    0x1010cd938, 0x1010cd954, 0x100f4f6a4, 0x100f4f6e4, 0x100f4f630, 0x100f4f670, 0x100f4f378, 0x1010d9318,
+    0x1010d9388, 0x1010d92d8, 0x1010da0c0, 0x1010db718, 0x1010cade4, 0x1010cad74, 0x1010cada8, 0x1010caeb0,
+};
 static void *IcallAddr(const char *n) {
-    static const struct { const char *n; uintptr_t a; } T[] = {
-        {"UnityEngine.Camera::get_main", 0x101828ccc},
-        {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay", 0x101828c74},
-        {"UnityEngine.Camera::INTERNAL_get_backgroundColor", 0x101828750},
-        {"UnityEngine.Camera::INTERNAL_set_backgroundColor", 0x101828794},
-        {"UnityEngine.Camera::get_clearFlags", 0x101828a2c},
-        {"UnityEngine.Camera::set_clearFlags", 0x101828a54},
-        {"UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast", 0x101663e2c},
-        {"UnityEngine.Physics::INTERNAL_CALL_OverlapSphere", 0x101663b10},
-        {"UnityEngine.Transform::INTERNAL_get_position", 0x10182c0e4},
-        {"UnityEngine.Transform::INTERNAL_set_position", 0x10182c12c},
-        {"UnityEngine.Transform::INTERNAL_get_localScale", 0x10182c33c},
-        {"UnityEngine.Transform::INTERNAL_set_localScale", 0x10182c37c},
-        {"UnityEngine.Transform::INTERNAL_get_rotation", 0x10182c258},
-        {"UnityEngine.Transform::INTERNAL_set_rotation", 0x10182c294},
-        {"UnityEngine.Component::get_transform", 0x10182abc0},
-        {"UnityEngine.Component::get_gameObject", 0x10182ac1c},
-        {"UnityEngine.Screen::get_width", 0x10181f02c},
-        {"UnityEngine.Screen::get_height", 0x10181f048},
-        {"UnityEngine.BoxCollider::INTERNAL_get_size", 0x1016651c8},
-        {"UnityEngine.BoxCollider::INTERNAL_set_size", 0x101665208},
-        {"UnityEngine.BoxCollider::INTERNAL_get_center", 0x101665154},
-        {"UnityEngine.BoxCollider::INTERNAL_set_center", 0x101665194},
-        {"UnityEngine.Collider::set_enabled", 0x101664e68},
-        {"UnityEngine.Object::Destroy", 0x10182a768},
-        {"UnityEngine.Object::get_name", 0x10182a7d8},
-        {"UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle", 0x10182a728},
-        {"UnityEngine.GameObject::SetActive", 0x10182b798},
-        {"UnityEngine.Time::set_timeScale", 0x10182ce50},
-        {"UnityEngine.RenderSettings::set_fogDensity", 0x10181c374},
-        {"UnityEngine.RenderSettings::INTERNAL_get_fogColor", 0x10181c304},
-        {"UnityEngine.RenderSettings::INTERNAL_set_fogColor", 0x10181c338},
-        {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight", 0x10181c440},
-    };
-    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (!strcmp(T[i].n, n)) return (void *)(T[i].a + gSlide);
+    for (int i = 0; i < 32; i++) if (!strcmp(kN[i], n)) return (void *)((gVer == 441 ? kA441[i] : kA656[i]) + gSlide);
     return NULL;
 }
 #define ICALL(var, name) static void *var; if (!var) var = IcallAddr(name)
@@ -109,7 +101,7 @@ static long long Overlap(V3 c, void **arr) {
 }
 static void *ArrAt(void *arr, long long i) { void *p = NULL; return SafeRead((char *)arr + 0x20 + i * 8, &p, 8) ? p : NULL; }
 
-// Hitbox groups: 0 = collidePointHead (7 boxes), 1 = collidePoint (6 boxes). Sizes are X,Y,Z.
+// Hitbox groups: 0 = collidePointHead, 1 = collidePoint. Sizes are X,Y,Z.
 static const float gDef[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
 static float gSz[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
 static BOOL gAuto = YES;
@@ -125,502 +117,6 @@ static void ApplyBoxes(int counts[2]) {
         V3 sz = { gSz[g][0], gSz[g][1], gSz[g][2] };
         BoxSet(col, "UnityEngine.BoxCollider::INTERNAL_set_size", sz); counts[g]++;
     }
-}
-
-// ---- game code (BCW 6.5.6 arm64): PlayerBehavior.get_MyPlayer, static, returns your player ----
-static void *MyPlayer(void) {
-    if (!gSlide) return NULL;
-    void *(*f)(void *) = (void *(*)(void *))(0x1004cc1cc + gSlide);
-    return f(NULL);
-}
-static NSString *KlassName(void *k) {
-    const char *np = NULL; char b[40] = {0};
-    if (!k || !SafeRead((char *)k + 0x10, &np, 8) || !np || !SafeRead(np, b, 31)) return @"?";
-    return [NSString stringWithUTF8String:b];
-}
-static void *FindFields(void *k, int *stride) {
-    for (int off = 0x40; off <= 0xC0; off += 8) {
-        void *fl = NULL; if (!SafeRead((char *)k + off, &fl, 8) || !fl) continue;
-        int sts[2] = { 32, 40 };
-        for (int s = 0; s < 2; s++) {
-            int good = 0;
-            for (int i = 0; i < 4; i++) {
-                void *np = NULL; char nb[24] = {0}; int fo = 0;
-                if (!SafeRead((char *)fl + i * sts[s], &np, 8) || !np || !SafeRead(np, nb, 20)) break;
-                BOOL id = nb[0] != 0;
-                for (int j = 0; j < 20 && nb[j]; j++) if (!(isalnum((unsigned char)nb[j]) || nb[j] == '_' || nb[j] == '<' || nb[j] == '>' || nb[j] == '$' || nb[j] == '.')) { id = NO; break; }
-                if (!id || !SafeRead((char *)fl + i * sts[s] + 0x18, &fo, 4) || fo < -1 || fo > 8192) break;
-                good++;
-            }
-            if (good == 4) { *stride = sts[s]; return fl; }
-        }
-    }
-    return NULL;
-}
-
-// ---- General mods: speed and jump are MULTIPLIERS of the original values (0.1x - 100x) ----
-// base = offset on the player of the object holding the floats (544 = ThirdPersonController).
-// Speed: walkSpeed @172, trotSpeed @176, runSpeed @180. Jump: jumpHeight @196.
-typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
-static FMod gMod[2] = {
-    { 544, 3, { 172, 176, 180 }, NO, 1, { 0, 0, 0 } },   // 0 = speed
-    { 544, 1, { 196, 0, 0 },     NO, 1, { 0, 0, 0 } },   // 1 = jump height
-};
-static BOOL gGod, gAmmo;
-static NSString *gName;
-
-// God mode: Mortal parent class fields (from the dump): _health @124 int, _maxHealth @136, _armor @140, _maxArmor @152, isImmortal @168 (bool)
-#define OFF_HEALTH 124
-#define OFF_MAXHEALTH 136
-#define OFF_ARMOR 140
-#define OFF_MAXARMOR 152
-#define OFF_IMMORTAL 168
-// Name: PlayerBehavior.playerNickLableScript @864 -> PlayerNick.nickname @224 (managed string)
-#define OFF_NICKSCRIPT 864
-#define OFF_NICKNAME 224
-// Ammo (BaseWeapon): _chargerAmmo @136, _ammo @140, maxChargerAmmo @144, maxAmmo @148
-// Weapon lookup: player+560 = WeaponManager, +104 = slots Dictionary, valueSlots @40, count @56; WeaponSlot.weapon @40, selected @64
-#define OFF_WM 560
-#define OFF_WM_SLOTS 104
-#define OFF_CHARGER 136
-#define OFF_AMMO 140
-#define OFF_MAXCHARGER 144
-#define OFF_MAXAMMO 148
-
-static float S2M(float s) { return 0.1f * powf(1000.f, s); }                       // slider 0..1 -> 0.1x..100x
-static float M2S(float m) { m = MIN(MAX(m, 0.1f), 100.f); return log10f(m / 0.1f) / 3.f; }
-
-static void *ModObj(int base) {
-    void *p = MyPlayer(); if (!p) return NULL;
-    void *c = NULL;
-    return (SafeRead((char *)p + base, &c, 8) && c) ? c : NULL;
-}
-static BOOL FRead(FMod *f, float *out) {
-    void *o = ModObj(f->base); if (!o) return NO;
-    for (int i = 0; i < f->n; i++) if (!SafeRead((char *)o + f->off[i], &out[i], 4)) return NO;
-    return YES;
-}
-static BOOL FApply(FMod *f, float mult) {
-    void *o = ModObj(f->base); float t; if (!o) return NO;
-    for (int i = 0; i < f->n; i++) {
-        if (!SafeRead((char *)o + f->off[i], &t, 4)) return NO;
-        *(float *)((char *)o + f->off[i]) = f->orig[i] * mult;
-    }
-    return YES;
-}
-static void *PlayerAt(int off) {
-    void *p = MyPlayer(); char t;
-    if (!p || !SafeRead((char *)p + off, &t, 1)) return NULL;
-    return p;
-}
-static void SetImmortal(BOOL on) {
-    void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
-    *(unsigned char *)((char *)p + OFF_IMMORTAL) = on ? 1 : 0;
-}
-static void GodTick(void) {
-    void *p = PlayerAt(OFF_IMMORTAL); if (!p) return;
-    int mh = 0, ma = 0, t = 0;
-    *(unsigned char *)((char *)p + OFF_IMMORTAL) = 1;
-    if (SafeRead((char *)p + OFF_MAXHEALTH, &mh, 4) && mh > 0 && mh < 1000000 && SafeRead((char *)p + OFF_HEALTH, &t, 4)) *(int *)((char *)p + OFF_HEALTH) = mh;
-    if (SafeRead((char *)p + OFF_MAXARMOR, &ma, 4) && ma > 0 && ma < 1000000 && SafeRead((char *)p + OFF_ARMOR, &t, 4)) *(int *)((char *)p + OFF_ARMOR) = ma;
-}
-
-// ---- weapons / infinite ammo: fills EVERY weapon in EVERY slot (runs at 50 Hz from its own timer) ----
-// Returns the slot count (0 if the chain isn't readable); *vals = array of WeaponSlot, *dictOut = the slots Dictionary.
-static int WeaponSlots(void **vals, void **dictOut) {
-    void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
-    if (!p || !SafeRead((char *)p + OFF_WM, &wm, 8) || !wm || !SafeRead((char *)wm + OFF_WM_SLOTS, &dict, 8) || !dict ||
-        !SafeRead((char *)dict + 40, &v, 8) || !v || !SafeRead((char *)dict + 56, &n, 4) || n <= 0 || n > 16) return 0;
-    *vals = v; if (dictOut) *dictOut = dict; return n;
-}
-static void *SelectedWeapon(void) {
-    void *vals = NULL; int n = WeaponSlots(&vals, NULL);
-    for (int i = 0; i < n; i++) {
-        void *slot = ArrAt(vals, i), *w = NULL; unsigned char sel = 0;
-        if (!slot) continue;
-        SafeRead((char *)slot + 64, &sel, 1); SafeRead((char *)slot + 40, &w, 8);
-        if (sel == 1 && w) return w;
-    }
-    return NULL;
-}
-static void AmmoFill(void *w) {
-    int mc = 0, ma = 0, t = 0;
-    if (SafeRead((char *)w + OFF_MAXCHARGER, &mc, 4) && mc > 0 && mc < 100000 && SafeRead((char *)w + OFF_CHARGER, &t, 4)) *(int *)((char *)w + OFF_CHARGER) = mc;
-    if (SafeRead((char *)w + OFF_MAXAMMO, &ma, 4) && ma > 0 && ma < 100000 && SafeRead((char *)w + OFF_AMMO, &t, 4)) *(int *)((char *)w + OFF_AMMO) = ma;
-}
-static void AmmoTick(void) {
-    void *vals = NULL; int n = WeaponSlots(&vals, NULL);
-    for (int i = 0; i < n; i++) {
-        void *slot = ArrAt(vals, i), *w = NULL;
-        if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoFill(w);
-    }
-}
-
-// ---- snapshot / diff: finds where the game really keeps a value (e.g. ammo). Snap, fire a few shots, Diff. ----
-static NSMutableArray *gSnapA;
-static void SnapAdd(NSMutableArray *a, NSString *name, void *base, int size) {
-    if (!base) return;
-    NSMutableData *d = [NSMutableData dataWithLength:size];
-    if (!SafeRead(base, d.mutableBytes, size)) return;
-    [a addObject:@{ @"n": name, @"p": @((unsigned long long)base), @"d": d }];
-}
-static NSMutableArray *SnapTake(void) {
-    NSMutableArray *a = [NSMutableArray array]; void *p = MyPlayer(); if (!p) return a;
-    void *wm = NULL, *dict = NULL, *vals = NULL; int n = 0;
-    SnapAdd(a, @"player", p, 1100);
-    if (SafeRead((char *)p + OFF_WM, &wm, 8) && wm) SnapAdd(a, @"weaponManager", wm, 320);
-    n = WeaponSlots(&vals, &dict);
-    if (n > 0) {
-        SnapAdd(a, @"slotsDict", dict, 96);
-        for (int i = 0; i < n; i++) {
-            void *slot = ArrAt(vals, i), *w = NULL; if (!slot) continue;
-            SnapAdd(a, [NSString stringWithFormat:@"slot%d", i], slot, 128);
-            if (SafeRead((char *)slot + 40, &w, 8) && w) SnapAdd(a, [NSString stringWithFormat:@"weapon%d", i], w, 512);
-        }
-    }
-    return a;
-}
-static NSString *SnapDiff(NSArray *a) {
-    NSMutableString *s = [NSMutableString string];
-    for (NSDictionary *r in a) {
-        NSData *old = r[@"d"]; void *base = (void *)[r[@"p"] unsignedLongLongValue];
-        NSMutableData *cur = [NSMutableData dataWithLength:old.length];
-        if (!SafeRead(base, cur.mutableBytes, old.length)) { [s appendFormat:@"[%@] unreadable now\n", r[@"n"]]; continue; }
-        const int *o = (const int *)old.bytes, *c = (const int *)cur.bytes; int lines = 0;
-        for (NSUInteger i = 0; i < old.length / 4 && lines < 60; i++) if (o[i] != c[i]) {
-            float of, cf; memcpy(&of, &o[i], 4); memcpy(&cf, &c[i], 4);
-            [s appendFormat:@"%@+%d: %d -> %d   (float %.3f -> %.3f)\n", r[@"n"], (int)(i * 4), o[i], c[i], of, cf]; lines++;
-        }
-    }
-    return s.length ? s : @"(nothing changed in the watched objects)\n";
-}
-
-// ---- managed strings (UTF-16): length int @0x10, chars @0x14 ----
-static NSString *ReadMStr(void *s) {
-    int len = 0; unichar b[64];
-    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 63) return nil;
-    if (len == 0) return @"";
-    if (!SafeRead((char *)s + 0x14, b, len * 2)) return nil;
-    return [NSString stringWithCharacters:b length:len];
-}
-// Saves the name where the game reads it back (PlayerPrefs "keyName" = NSUserDefaults on iOS), plus our own copy for re-applying at launch.
-static void WriteKeyName(NSString *n) {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    [d setObject:n forKey:@"keyName"];
-    [d setObject:n forKey:@"oe_name"];
-    [d synchronize];
-}
-// Returns nil on success, otherwise a message explaining what went wrong.
-static NSString *SetNick(NSString *n) {
-    void *p = MyPlayer(); void *pn = NULL, *old = NULL;
-    if (!p || !SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8) || !pn) return @"No player/name object yet - start a mission first";
-    if (!SafeRead((char *)pn + OFF_NICKNAME, &old, 8)) return @"Couldn't read the name field";
-    static void *(*snew)(const char *); static BOOL tried;
-    if (!tried) { tried = YES; snew = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new"); }
-    if (snew) {
-        void *s = snew(n.UTF8String);
-        if (!s) return @"il2cpp_string_new failed";
-        *(void **)((char *)pn + OFF_NICKNAME) = s; return nil;
-    }
-    // Fallback: overwrite the existing string in place (only as long as the original allocation).
-    static void *capObj; static int cap;
-    int len = 0;
-    if (!old || !SafeRead((char *)old + 0x10, &len, 4) || len < 0 || len > 63) return @"Name string not found";
-    if (old != capObj) { capObj = old; cap = len; }
-    if (n.length > (NSUInteger)cap) return [NSString stringWithFormat:@"No string allocator found; this name slot only fits %d characters - try a shorter name", cap];
-    unichar b[64]; [n getCharacters:b range:NSMakeRange(0, n.length)];
-    memcpy((char *)old + 0x14, b, n.length * 2);
-    *(int *)((char *)old + 0x10) = (int)n.length;
-    return nil;
-}
-static void NameTick(void) {
-    if (!gName.length) return;
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    if (![[d stringForKey:@"keyName"] isEqualToString:gName]) [d setObject:gName forKey:@"keyName"];
-    void *p = MyPlayer(), *pn = NULL, *old = NULL;
-    if (!p || !SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8) || !pn || !SafeRead((char *)pn + OFF_NICKNAME, &old, 8)) return;
-    NSString *cur = ReadMStr(old);
-    if (!cur || ![cur isEqualToString:gName]) SetNick(gName);
-}
-
-// ---- il2cpp reflection (used for the lobby, where there is no player object) ----
-static struct {
-    void *(*domain_get)(void);
-    void **(*domain_get_assemblies)(void *, size_t *);
-    void *(*assembly_get_image)(void *);
-    void *(*class_from_name)(void *, const char *, const char *);
-    void *(*class_get_fields)(void *, void **);
-    void *(*class_get_parent)(void *);
-    void *(*class_get_type)(void *);
-    void *(*class_get_method_from_name)(void *, const char *, int);
-    const char *(*class_get_name)(void *);
-    const char *(*field_get_name)(void *);
-    void *(*field_get_type)(void *);
-    int (*field_get_flags)(void *);
-    size_t (*field_get_offset)(void *);
-    int (*type_get_type)(void *);
-    void *(*type_get_object)(void *);
-    void *(*string_new)(const char *);
-    void *(*resolve_icall)(const char *);
-    // optional (only used by the static strings dump)
-    const char *(*image_get_name)(void *);
-    size_t (*image_get_class_count)(void *);
-    void *(*image_get_class)(void *, size_t);
-    void (*field_static_get_value)(void *, void *);
-    void *(*class_get_methods)(void *, void **);
-    const char *(*method_get_name)(void *);
-    unsigned (*method_get_param_count)(void *);
-    BOOL ok;
-} IL;
-static void *(*gAsmOpen)(void *, const char *);   // il2cpp_domain_assembly_open: fallback when domain_get_assemblies isn't exported
-static NSString *gILErr, *gLiveErr;
-static BOOL ILInit(void) {
-    if (IL.ok) return YES;
-    NSMutableString *miss = [NSMutableString string];
-#define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) [miss appendString:@" il2cpp_" #s];
-    L(domain_get, domain_get) L(domain_get_assemblies, domain_get_assemblies) L(assembly_get_image, assembly_get_image)
-    L(class_from_name, class_from_name) L(class_get_fields, class_get_fields) L(class_get_parent, class_get_parent)
-    L(class_get_type, class_get_type) L(class_get_name, class_get_name)
-    L(field_get_name, field_get_name) L(field_get_type, field_get_type) L(field_get_flags, field_get_flags)
-    L(field_get_offset, field_get_offset) L(type_get_type, type_get_type) L(type_get_object, type_get_object)
-    L(string_new, string_new)
-#undef L
-    *(void **)&gAsmOpen = dlsym(RTLD_DEFAULT, "il2cpp_domain_assembly_open");
-    *(void **)&IL.image_get_name = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
-    *(void **)&IL.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
-    *(void **)&IL.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
-    *(void **)&IL.field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
-    // optional: used for the lobby (find live scripts, call set_text/set_value)
-    *(void **)&IL.class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
-    *(void **)&IL.resolve_icall = dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
-    *(void **)&IL.class_get_methods = dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
-    *(void **)&IL.method_get_name = dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
-    *(void **)&IL.method_get_param_count = dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
-    // domain_get_assemblies is optional as long as assembly_open exists
-    if (!IL.domain_get_assemblies && gAsmOpen)
-        [miss replaceOccurrencesOfString:@" il2cpp_domain_get_assemblies" withString:@"" options:0 range:NSMakeRange(0, miss.length)];
-    if (miss.length) { gILErr = [@"il2cpp missing:" stringByAppendingString:miss]; return NO; }
-    IL.ok = YES; return YES;
-}
-static void *FindClass(const char *ns, const char *name) {
-    if (IL.domain_get_assemblies) {
-        size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt);
-        for (size_t i = 0; as && i < cnt; i++) {
-            void *img = IL.assembly_get_image(as[i]); if (!img) continue;
-            void *k = IL.class_from_name(img, ns, name); if (k) return k;
-        }
-    }
-    if (gAsmOpen) {
-        const char *names[] = { "UnityEngine", "Assembly-CSharp", "Assembly-CSharp-firstpass" };
-        for (int i = 0; i < 3; i++) {
-            void *a = gAsmOpen(IL.domain_get(), names[i]); void *img = a ? IL.assembly_get_image(a) : NULL;
-            void *k = img ? IL.class_from_name(img, ns, name) : NULL; if (k) return k;
-        }
-    }
-    return NULL;
-}
-static void *FindMethod(void *k, const char *nm, int argc) {
-    if (IL.class_get_method_from_name) return IL.class_get_method_from_name(k, nm, argc);
-    if (!IL.class_get_methods || !IL.method_get_name) return NULL;
-    void *it = NULL, *m;
-    while ((m = IL.class_get_methods(k, &it))) {
-        const char *n = IL.method_get_name(m);
-        if (n && !strcmp(n, nm) && (!IL.method_get_param_count || (int)IL.method_get_param_count(m) == argc)) return m;
-    }
-    return NULL;
-}
-// All live MonoBehaviours as a managed array; *n = count. On failure returns NULL and sets gLiveErr.
-static void *LiveBehaviours(long long *n) {
-    *n = 0; gLiveErr = nil;
-    if (!ILInit()) { gLiveErr = gILErr; return NULL; }
-    static void *mb, *miF, *miA; static void *(*find)(void *, void *); static void *(*findAll)(void *, void *);
-    if (!mb) mb = FindClass("UnityEngine", "MonoBehaviour");
-    if (!mb) { gLiveErr = @"MonoBehaviour class not found"; return NULL; }
-    if (!find && IL.resolve_icall) *(void **)&find = IL.resolve_icall("UnityEngine.Object::FindObjectsOfType");
-    if (!findAll && IL.resolve_icall) *(void **)&findAll = IL.resolve_icall("UnityEngine.Resources::FindObjectsOfTypeAll");
-    if (!find && !findAll) {   // no resolve_icall: call the managed wrapper methods through their MethodInfo instead
-        void *ko = FindClass("UnityEngine", "Object"), *kr = FindClass("UnityEngine", "Resources"), *p = NULL;
-        void *m1 = ko ? FindMethod(ko, "FindObjectsOfType", 1) : NULL, *m2 = kr ? FindMethod(kr, "FindObjectsOfTypeAll", 1) : NULL;
-        if (m1 && SafeRead(m1, &p, 8) && p) { *(void **)&find = p; miF = m1; }
-        p = NULL;
-        if (m2 && SafeRead(m2, &p, 8) && p) { *(void **)&findAll = p; miA = m2; }
-    }
-    if (!find && !findAll) { gLiveErr = @"FindObjectsOfType not found (no il2cpp_resolve_icall and no il2cpp_class_get_methods)"; return NULL; }
-    void *t = IL.type_get_object(IL.class_get_type(mb));
-    if (!t) { gLiveErr = @"couldn't get the MonoBehaviour type object"; return NULL; }
-    for (int pass = 0; pass < 2; pass++) {
-        void *(*fn)(void *, void *) = pass == 0 ? find : findAll; if (!fn) continue;
-        void *arr = fn(t, pass == 0 ? miF : miA); long long len = 0;
-        if (arr && SafeRead((char *)arr + 0x18, &len, 8) && len > 0 && len <= 20000) { *n = len; return arr; }
-    }
-    gLiveErr = @"no live scripts returned"; return NULL;
-}
-typedef void (^StrFieldCB)(void *obj, void *klass, const char *fname, size_t off, void *strPtr);
-static void EachStringField(void *obj, StrFieldCB cb) {
-    void *k = NULL; if (!SafeRead(obj, &k, 8) || !k) return;
-    for (int depth = 0; k && depth < 10; depth++, k = IL.class_get_parent(k)) {
-        void *iter = NULL, *fi;
-        while ((fi = IL.class_get_fields(k, &iter))) {
-            if (IL.field_get_flags(fi) & 0x10) continue;                 // static
-            void *ty = IL.field_get_type(fi); if (!ty || IL.type_get_type(ty) != 14) continue;   // 14 = string
-            size_t off = IL.field_get_offset(fi); if (off > 8192) continue;
-            void *sp = NULL; if (!SafeRead((char *)obj + off, &sp, 8) || !sp) continue;
-            cb(obj, k, IL.field_get_name(fi), off, sp);
-        }
-    }
-}
-// Replaces every string field equal to one of `olds` (on any live MonoBehaviour) with newName, then calls
-// set_text / set_value so labels and inputs redraw. Returns the number of fields changed, or -1 on failure (see gLiveErr).
-static int LobbyRename(NSSet *olds, NSString *newName, int *objs) {
-    *objs = 0; long long n = 0; void *arr = LiveBehaviours(&n); if (!arr) return -1;
-    void *ns = IL.string_new(newName.UTF8String); if (!ns) { gLiveErr = @"il2cpp_string_new failed"; return -1; }
-    __block int hits = 0;
-    for (long long i = 0; i < n; i++) {
-        void *o = ArrAt(arr, i); if (!o) continue;
-        __block BOOL any = NO;
-        EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
-            NSString *cur = ReadMStr(sp);
-            if (!cur || ![olds containsObject:cur]) return;
-            *(void **)((char *)obj + off) = ns; hits++; any = YES;
-            NSString *f = [NSString stringWithUTF8String:fn ? fn : ""];
-            const char *setter = NULL;
-            if ([f rangeOfString:@"alue"].location != NSNotFound) setter = "set_value";
-            else if ([f rangeOfString:@"ext"].location != NSNotFound) setter = "set_text";
-            if (setter) {
-                void *mi = FindMethod(k, setter, 1), *mp = NULL;
-                if (mi && SafeRead(mi, &mp, 8) && mp) ((void (*)(void *, void *, void *))mp)(obj, ns, mi);
-            }
-        });
-        if (any) (*objs)++;
-    }
-    return hits;
-}
-// Lists short string fields on live MonoBehaviours so the place the lobby keeps the name can be found.
-static NSString *LobbyDump(void) {
-    long long n = 0; void *arr = LiveBehaviours(&n); if (!arr) return nil;
-    NSMutableString *s = [NSMutableString string]; __block int lines = 0;
-    for (long long i = 0; i < n && lines < 400; i++) {
-        void *o = ArrAt(arr, i); if (!o) continue;
-        EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
-            NSString *v = ReadMStr(sp); if (!v.length || lines >= 400) return;
-            [s appendFormat:@"%s.%s = '%@'\n", IL.class_get_name(k), fn ? fn : "?", v]; lines++;
-        });
-    }
-    return s.length ? s : @"(no string fields found)\n";
-}
-// Lists STATIC string fields of the game's own classes (Assembly-CSharp), e.g. where a name or the keyName key might be kept.
-// Reading a static can run that class's static constructor, so this only runs when you tap the button.
-// Needs domain_get_assemblies (the assembly_open fallback can't enumerate classes of every image).
-static NSString *StaticDump(void) {
-    if (!ILInit()) return nil;
-    if (!IL.image_get_name || !IL.image_get_class_count || !IL.image_get_class || !IL.field_static_get_value) { gILErr = @"image_get_class API missing"; return nil; }
-    void *imgs[8]; int ni = 0;
-    if (IL.domain_get_assemblies) {
-        size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt); if (!as) return nil;
-        for (size_t i = 0; i < cnt && ni < 8; i++) {
-            void *img = IL.assembly_get_image(as[i]); const char *nm = img ? IL.image_get_name(img) : NULL;
-            if (nm && strstr(nm, "Assembly-CSharp")) imgs[ni++] = img;
-        }
-    } else if (gAsmOpen) {
-        const char *names[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
-        for (int i = 0; i < 2; i++) {
-            void *a = gAsmOpen(IL.domain_get(), names[i]); void *img = a ? IL.assembly_get_image(a) : NULL;
-            if (img) imgs[ni++] = img;
-        }
-    }
-    if (!ni) { gILErr = @"Assembly-CSharp image not found"; return nil; }
-    NSMutableString *s = [NSMutableString string]; int lines = 0;
-    for (int a = 0; a < ni && lines < 400; a++) {
-        void *img = imgs[a];
-        size_t cc = IL.image_get_class_count(img);
-        for (size_t j = 0; j < cc && lines < 400; j++) {
-            void *k = IL.image_get_class(img, j); if (!k) continue;
-            void *iter = NULL, *fi;
-            while ((fi = IL.class_get_fields(k, &iter))) {
-                int fl = IL.field_get_flags(fi);
-                if (!(fl & 0x10) || (fl & 0x40)) continue;                // static, not a literal const
-                void *ty = IL.field_get_type(fi); if (!ty || IL.type_get_type(ty) != 14) continue;
-                void *sp = NULL; IL.field_static_get_value(fi, &sp); if (!sp) continue;
-                NSString *v = ReadMStr(sp); if (!v.length) continue;
-                [s appendFormat:@"%s.%s = '%@'\n", IL.class_get_name(k), IL.field_get_name(fi), v]; lines++;
-                if (lines >= 400) break;
-            }
-        }
-    }
-    return s.length ? s : @"(no static string fields found)\n";
-}
-
-// Runs ~10x per second so the game can't quietly put the values back (ammo has its own faster timer).
-static void Enforce(void) {
-    static int tick;
-    for (int m = 0; m < 2; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
-    if (gGod) GodTick();
-    if (++tick % 10 == 0) NameTick();
-}
-
-// ---- Field dump helper (kept for finding more offsets) ----
-static BOOL GoodName(const char *nb) {
-    if (!nb[0]) return NO;
-    for (int j = 0; nb[j]; j++) { unsigned char c = nb[j]; if (!(isalnum(c) || c == '_' || c == '<' || c == '>' || c == '$' || c == '.' || c == '[' || c == ']' || c == '`')) return NO; }
-    return YES;
-}
-static BOOL KlassOK(void *k) {
-    const char *np = NULL; char b[40] = {0};
-    if (!k || !SafeRead((char *)k + 0x10, &np, 8) || !np || !SafeRead(np, b, 32)) return NO;
-    b[31] = 0; return GoodName(b);
-}
-static void *ObjKlass(void *o) { void *k = NULL; return (o && SafeRead(o, &k, 8) && k && KlassOK(k)) ? k : NULL; }
-static void DumpFields(NSMutableString *s, void *o, void *k, int *total) {
-    int stride = 0; void *fl = FindFields(k, &stride);
-    if (!fl) { [s appendString:@"  (no field table)\n"]; return; }
-    int last = -1;
-    for (int i = 0; i < 120; i++) {
-        void *np = NULL; char nb[40] = {0}; int fo = 0;
-        if (!SafeRead((char *)fl + i * stride, &np, 8) || !np || !SafeRead(np, nb, 32)) break;
-        nb[31] = 0; if (!GoodName(nb)) break;
-        if (!SafeRead((char *)fl + i * stride + 0x18, &fo, 4) || fo < 0 || fo > 8192) continue;
-        int iv = 0; float fv = 0; unsigned long long pv = 0;
-        SafeRead((char *)o + fo, &iv, 4); memcpy(&fv, &iv, 4); SafeRead((char *)o + fo, &pv, 8);
-        [s appendFormat:@"%s%s @%d int=%d float=%.3f ptr=0x%llx\n", fo < last ? "(static?) " : "", nb, fo, iv, fv, pv];
-        if (fo >= last) last = fo;
-        (*total)++;
-    }
-}
-static void DumpChain(NSMutableString *s, void *o, NSString *label, int *total) {
-    void *k = ObjKlass(o);
-    if (!k) { [s appendFormat:@"[%@] not readable\n", label]; return; }
-    [s appendFormat:@"[%@] obj %p class %@\n", label, o, KlassName(k)];
-    DumpFields(s, o, k, total);
-    void *seen[6] = { k }; int ns = 1; void *cur = k;
-    for (int depth = 0; depth < 3; depth++) {
-        void *par = NULL; int poff = 0;
-        for (int off = 0x30; off <= 0x90 && !par; off += 8) {
-            void *q = NULL;
-            if (!SafeRead((char *)cur + off, &q, 8) || !q || !KlassOK(q)) continue;
-            BOOL dup = NO; for (int i = 0; i < ns; i++) if (seen[i] == q) dup = YES;
-            if (!dup) { par = q; poff = off; }
-        }
-        if (!par) break;
-        seen[ns++] = par;
-        [s appendFormat:@"[%@ :: parent class %@ (klass+0x%x)]\n", label, KlassName(par), poff];
-        DumpFields(s, o, par, total);
-        cur = par;
-    }
-}
-static NSString *Dump(int *total) {
-    void *p = MyPlayer(); *total = 0;
-    if (!p) return nil;
-    NSMutableString *s = [NSMutableString string];
-    void *cc = NULL, *tc = NULL, *pn = NULL, *old = NULL;
-    SafeRead((char *)p + 536, &cc, 8); SafeRead((char *)p + 544, &tc, 8);
-    DumpChain(s, cc, @"cController @536", total);
-    DumpChain(s, tc, @"tController @544", total);
-    DumpChain(s, SelectedWeapon(), @"selected weapon", total);
-    SafeRead((char *)p + OFF_NICKSCRIPT, &pn, 8);
-    if (pn) SafeRead((char *)pn + OFF_NICKNAME, &old, 8);
-    [s appendFormat:@"[name] nickname string = '%@', keyName pref = '%@', il2cpp_string_new = %p\n", ReadMStr(old) ?: @"?",
-        [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"] ?: @"(none)", dlsym(RTLD_DEFAULT, "il2cpp_string_new")];
-    return s;
 }
 
 // ---- Sky presets: sky background + fog color together, with a reset to the originals ----
@@ -673,25 +169,72 @@ static BOOL Pick(CGPoint p, void **outT) {
     return *outT != NULL;
 }
 
-// ---------------- UI ----------------
+// ---------------- UI (layout/design copied from the reference menu) ----------------
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 static BOOL gDark;
-#define NPAGES 9
-// Page ids: 0 Edit, 1 Collider, 2 World, 3 Slots, 4 Settings, 5 Head, 6 Body, 7 Sky, 8 General.
-// Sidebar order: General first.
-static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
+static UIColor *cBg(void) { return gDark ? RGB(0x101312) : RGB(0xDADDE7); }
+static UIColor *cSide(void) { return gDark ? RGB(0x181B1A) : RGB(0xE7E9F1); }
+static UIColor *cBox(void) { return gDark ? RGB(0x1F2024) : RGB(0xF8F9FE); }
+static UIColor *cTxt(void) { return gDark ? RGB(0x8A8F9C) : RGB(0x8C91A4); }
+static UIColor *cSel(void) { return gDark ? RGB(0x25262B) : RGB(0xFAFBFF); }
+static UIColor *cThumb(void) { return gDark ? RGB(0x3A3C45) : RGB(0xD0D0D3); }
+static UIImage *ThumbImg(void) {
+    static UIImage *im;
+    if (!im) {
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(12, 24), NO, 0); [RGB(0x3A3C45) setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 12, 24) cornerRadius:6] fill];
+        im = UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext();
+    }
+    return im;
+}
 
-@interface OEBtn : UIButton @property (nonatomic, copy) void (^act)(void); @end
+@interface OEBtn : UIButton
+@property (nonatomic, copy) void (^act)(void);
+@property (nonatomic, strong) UIView *box;
+@property (nonatomic, strong) UILabel *mark;
+@end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
-@interface OESld : UISlider @property (nonatomic, copy) void (^act)(float); @end
-@implementation OESld - (void)changed { if (self.act) self.act(self.value); } @end
+
+// slider row: [reset square][slider with dark pill][typed number box]
+@interface OESldRow : UIView <UITextFieldDelegate>
+@property (nonatomic, strong) UISlider *s; @property (nonatomic, strong) UITextField *tf; @property (nonatomic, strong) OEBtn *rs;
+@property (nonatomic) float def, tmax; @property (nonatomic, copy) void (^act)(float);
+- (void)setV:(float)v fire:(BOOL)f;
+@end
+@implementation OESldRow
+- (instancetype)initWithFrame:(CGRect)f min:(float)mn max:(float)mx def:(float)d tmax:(float)tm act:(void (^)(float))a {
+    if (!(self = [super initWithFrame:f])) return nil;
+    self.def = d; self.tmax = tm; self.act = a; self.layer.cornerRadius = 8;
+    CGFloat w = f.size.width, h = f.size.height;
+    self.rs = [OEBtn buttonWithType:UIButtonTypeCustom]; self.rs.frame = CGRectMake(4, 4, h - 8, h - 8); self.rs.layer.cornerRadius = 6;
+    [self.rs setTitle:@"\u21BA" forState:UIControlStateNormal]; self.rs.titleLabel.font = [UIFont systemFontOfSize:12];
+    __unsafe_unretained OESldRow *me = self; self.rs.act = ^{ [me setV:me.def fire:YES]; };
+    [self.rs addTarget:self.rs action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    self.s = [[UISlider alloc] initWithFrame:CGRectMake(h + 2, 0, w - h - 66, h)];
+    self.s.minimumValue = mn; self.s.maximumValue = mx;
+    self.s.minimumTrackTintColor = UIColor.clearColor; self.s.maximumTrackTintColor = UIColor.clearColor;
+    [self.s setThumbImage:ThumbImg() forState:UIControlStateNormal];
+    [self.s addTarget:self action:@selector(moved) forControlEvents:UIControlEventValueChanged];
+    self.tf = [[UITextField alloc] initWithFrame:CGRectMake(w - 62, 0, 58, h)];
+    self.tf.textAlignment = NSTextAlignmentCenter; self.tf.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    self.tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; self.tf.returnKeyType = UIReturnKeyDone; self.tf.delegate = self;
+    [self addSubview:self.rs]; [self addSubview:self.s]; [self addSubview:self.tf];
+    [self setV:d fire:NO];
+    return self;
+}
+- (void)moved { self.tf.text = [NSString stringWithFormat:@"%.3g", self.s.value]; if (self.act) self.act(self.s.value); }
+- (void)setV:(float)v fire:(BOOL)f { self.s.value = v; self.tf.text = [NSString stringWithFormat:@"%.3g", v]; if (f && self.act) self.act(v); }
+- (BOOL)textFieldShouldReturn:(UITextField *)t {
+    float v = [t.text floatValue]; v = MIN(MAX(v, self.s.minimumValue), self.tmax);
+    [t resignFirstResponder]; [self setV:v fire:YES]; return YES;
+}
+@end
 
 @interface OEPickLayer : UIView @end
-@interface OEPanel : UIView <UITextFieldDelegate> {
-    void *_sel; float _step; int _page;
-    NSMutableArray *_pages, *_colSliders, *_hSl, *_hFl, *_fields, *_btns, *_labels, *_tabs, *_mSl, *_mTf;
-    UITextField *_nameTf, *_oldTf; OEBtn *_godB, *_ammoB;
-    UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
+@interface OEPanel : UIView <UIScrollViewDelegate> {
+    void *_sel; float _step; int _page; CGFloat _cy[5], _cw;
+    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_skyChecks;
+    UIView *_side, *_title; UILabel *_ttl, *_hud; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
 - (void)selectTransform:(void *)t;
@@ -708,377 +251,228 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 @implementation OEPanel
 + (instancetype)shared {
     static OEPanel *m; static dispatch_once_t o;
-    dispatch_once(&o, ^{ m = [[OEPanel alloc] initWithFrame:CGRectMake(60, 20, 444, 300)]; });
+    dispatch_once(&o, ^{
+        CGRect b = UIApplication.sharedApplication.windows.firstObject.bounds;
+        CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height);
+        CGFloat pw = MIN(W * 0.66, 640), ph = H * 0.92;
+        m = [[OEPanel alloc] initWithFrame:CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph)];
+    });
     return m;
-}
-- (UIView *)add:(UIView *)v pg:(int)pg { [self addSubview:v]; [_pages[pg] addObject:v]; return v; }
-- (OEBtn *)btn:(NSString *)t pg:(int)pg c:(int)c r:(int)r span:(int)sp act:(void (^)(void))a {
-    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(60 + c * 94, 62 + r * 32, 90 * sp + 4 * (sp - 1), 28);
-    b.layer.cornerRadius = 7; b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    [b setTitle:t forState:UIControlStateNormal]; b.act = a;
-    [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-    [_btns addObject:b]; [self add:b pg:pg]; return b;
-}
-- (OESld *)slider:(NSString *)name pg:(int)pg r:(int)r min:(float)mn max:(float)mx val:(float)v act:(void (^)(float))a {
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(60, 62 + r * 32, 56, 28)];
-    l.text = name; l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; [_labels addObject:l]; [self add:l pg:pg];
-    OESld *s = [[OESld alloc] initWithFrame:CGRectMake(118, 62 + r * 32, 312, 28)];
-    s.minimumValue = mn; s.maximumValue = mx; s.value = v; s.act = a; s.minimumTrackTintColor = RGB(0x2B4A8B);
-    [s addTarget:s action:@selector(changed) forControlEvents:UIControlEventValueChanged];
-    [self add:s pg:pg]; return s;
-}
-- (UITextField *)field:(NSString *)ph pg:(int)pg c:(int)c r:(int)r span:(int)sp tag:(int)tag {
-    UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(60 + c * 94, 62 + r * 32, 90 * sp + 4 * (sp - 1), 28)];
-    tf.borderStyle = UITextBorderStyleNone; tf.layer.cornerRadius = 7; tf.font = [UIFont systemFontOfSize:12];
-    tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)]; tf.leftViewMode = UITextFieldViewModeAlways;
-    tf.placeholder = ph; tf.returnKeyType = UIReturnKeyDone;
-    tf.keyboardType = (tag == 12 || tag == 13) ? UIKeyboardTypeDefault : UIKeyboardTypeNumbersAndPunctuation;
-    tf.autocorrectionType = UITextAutocorrectionTypeNo; tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    tf.delegate = self; tf.tag = tag; [self add:tf pg:pg]; [_fields addObject:tf]; return tf;
 }
 - (instancetype)initWithFrame:(CGRect)f {
     if (!(self = [super initWithFrame:f])) return nil;
-    _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array];
-    _hSl = [NSMutableArray array]; _hFl = [NSMutableArray array]; _fields = [NSMutableArray array];
-    _btns = [NSMutableArray array]; _labels = [NSMutableArray array]; _tabs = [NSMutableArray array];
-    _mSl = [NSMutableArray array]; _mTf = [NSMutableArray array];
-    for (int i = 0; i < NPAGES; i++) { [_pages addObject:[NSMutableArray array]]; [_tabs addObject:[NSNull null]]; }
-    self.layer.cornerRadius = 10; self.clipsToBounds = YES;
-    // title bar
-    _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 444, 24)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
-    _ttl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 200, 24)]; _ttl.text = @"ObjEditor"; _ttl.textColor = UIColor.whiteColor;
-    _ttl.font = [UIFont boldSystemFontOfSize:11]; [_title addSubview:_ttl];
-    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem]; x.frame = CGRectMake(414, 0, 30, 24);
+    _step = 0.5f; _scrolls = [NSMutableArray array]; _tracks = [NSMutableArray array]; _thumbs = [NSMutableArray array]; _tabs = [NSMutableArray array];
+    _boxes = [NSMutableArray array]; _texts = [NSMutableArray array]; _checks = [NSMutableArray array]; _sliders = [NSMutableArray array];
+    _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array];
+    self.layer.cornerRadius = 12; self.clipsToBounds = YES;
+    CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
+    // title bar (also shows status text)
+    _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, th)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
+    _ttl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, W - 50, th)]; _ttl.text = @"ObjEditor  -  three-finger tap closes this menu";
+    _ttl.textColor = UIColor.whiteColor; _ttl.font = [UIFont boldSystemFontOfSize:10]; [_title addSubview:_ttl];
+    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem]; x.frame = CGRectMake(W - 34, 0, 34, th);
     [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
-    // sidebar (icons indexed by page id; kOrder sets the vertical order)
-    _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 266)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
-    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"circle.fill", @"square.fill", @"cloud.fill", @"slider.horizontal.3"];
-    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H", @"B", @"K", @"G"];
+    [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    // sidebar with five icon tabs
+    _side = [[UIView alloc] initWithFrame:CGRectMake(8, th + 8, sw, H - th - 16)]; _side.layer.cornerRadius = 12; [self addSubview:_side];
+    NSArray *sym = @[@"person.fill", @"lock.fill", @"car.fill", @"tray.full.fill", @"gear"]; NSArray *fb = @[@"G", @"E", @"H", @"W", @"*"];
     __unsafe_unretained OEPanel *me = self;
-    for (int pos = 0; pos < NPAGES; pos++) {
-        int pg = kOrder[pos];
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 3 + pos * 29, 40, 27); t.layer.cornerRadius = 8;
-        UIImage *im = [[UIImage systemImageNamed:sym[pg]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[pg] forState:UIControlStateNormal];
-        t.act = ^{ [me showPage:pg]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-        [_side addSubview:t]; _tabs[pg] = t;
+    CGFloat tb = sw - 10;
+    for (int i = 0; i < 5; i++) {
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(5, 8 + i * (tb + 10), tb, tb); t.layer.cornerRadius = 10;
+        UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
+        t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [_side addSubview:t]; [_tabs addObject:t];
     }
-    _info = [[UILabel alloc] initWithFrame:CGRectMake(60, 28, 376, 32)]; _info.numberOfLines = 2; _info.font = [UIFont systemFontOfSize:10];
-    [self addSubview:_info];
-    // ---- Page 0: Edit ----
+    // content scroll views + custom scrollbars
+    CGFloat x0 = 8 + sw + 10, y0 = th + 8, cw = W - x0 - 8, ch = H - th - 16;
+    _cw = cw - 24;
+    for (int i = 0; i < 5; i++) {
+        UIScrollView *sv = [[UIScrollView alloc] initWithFrame:CGRectMake(x0, y0, cw - 20, ch)];
+        sv.showsVerticalScrollIndicator = NO; sv.delegate = self; sv.alwaysBounceVertical = YES; [self addSubview:sv]; [_scrolls addObject:sv];
+        UIView *tr = [[UIView alloc] initWithFrame:CGRectMake(x0 + cw - 16, y0, 16, ch)]; tr.layer.cornerRadius = 8; [self addSubview:tr]; [_tracks addObject:tr];
+        UIView *tm = [[UIView alloc] initWithFrame:CGRectMake(2, 2, 12, 40)]; tm.layer.cornerRadius = 6; [tr addSubview:tm]; [_thumbs addObject:tm];
+        _cy[i] = 4;
+    }
     NSArray *ax = @[@"X", @"Y", @"Z"];
-    [self btn:@"Select" pg:0 c:0 r:0 span:2 act:^{ [me startPick]; }];
-    [self btn:@"Undo" pg:0 c:2 r:0 span:1 act:^{ [me undo]; }];
-    [self btn:@"Duplicate" pg:0 c:3 r:0 span:1 act:^{ [me dup]; }];
-    for (int i = 0; i < 3; i++) {
-        int c = (i % 2) * 2, r = 1 + i / 2;
-        [self btn:[ax[i] stringByAppendingString:@"-"] pg:0 c:c r:r span:1 act:^{ [me move:i d:-1]; }];
-        [self btn:[ax[i] stringByAppendingString:@"+"] pg:0 c:c + 1 r:r span:1 act:^{ [me move:i d:1]; }];
-    }
-    [self btn:@"Size -" pg:0 c:2 r:2 span:1 act:^{ [me scale:0.9f]; }];
-    [self btn:@"Size +" pg:0 c:3 r:2 span:1 act:^{ [me scale:1.1f]; }];
-    for (int i = 0; i < 3; i++) {
-        int c = (i % 2) * 2, r = 3 + i / 2;
-        [self btn:[@"Rot " stringByAppendingString:[ax[i] stringByAppendingString:@"-"]] pg:0 c:c r:r span:1 act:^{ [me rot:i d:-1]; }];
-        [self btn:[@"Rot " stringByAppendingString:[ax[i] stringByAppendingString:@"+"]] pg:0 c:c + 1 r:r span:1 act:^{ [me rot:i d:1]; }];
-    }
-    [self btn:@"Step x2" pg:0 c:2 r:4 span:1 act:^{ [me setStep:me->_step * 2]; }];
-    [self btn:@"Step /2" pg:0 c:3 r:4 span:1 act:^{ [me setStep:me->_step / 2]; }];
-    [self btn:@"Hide" pg:0 c:0 r:5 span:1 act:^{ [me hide]; }];
-    [self btn:@"Unhide" pg:0 c:1 r:5 span:1 act:^{ [me unhide]; }];
-    [self btn:@"Delete" pg:0 c:2 r:5 span:1 act:^{ [me del]; }];
-    [self btn:@"Col on/off" pg:0 c:3 r:5 span:1 act:^{
+    // ===== Page 0: General =====
+    [self slider:@"Time Scale" pg:0 min:0.05f max:3.f def:1.f tmax:10.f act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
+    [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
+    [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
+        ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1}; if (f) ((void (*)(Col *))f)(&c); }];
+    [self check:@"FPS / position overlay" pg:0 on:NO act:^(BOOL on) { [me setHud:on]; }];
+    [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
+    for (int i = 0; i < 3; i++)
+        [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
+    // ===== Page 1: Edit =====
+    [self action:@"Select object (then tap it)" pg:1 act:^{ [me startPick]; }];
+    [self slider:@"Move step" pg:1 min:0.05f max:20.f def:0.5f tmax:200.f act:^(float v) { me->_step = v; }];
+    for (int i = 0; i < 3; i++)
+        [self stepper:[@"Move " stringByAppendingString:ax[i]] pg:1 minus:^{ [me move:i d:-1]; } plus:^{ [me move:i d:1]; }];
+    for (int i = 0; i < 3; i++)
+        [self stepper:[@"Rotate " stringByAppendingString:ax[i]] pg:1 minus:^{ [me rot:i d:-1]; } plus:^{ [me rot:i d:1]; }];
+    [self stepper:@"Size" pg:1 minus:^{ [me scale:0.9f]; } plus:^{ [me scale:1.1f]; }];
+    [self action:@"Undo" pg:1 act:^{ [me undo]; }];
+    [self action:@"Duplicate" pg:1 act:^{ [me dup]; }];
+    [self action:@"Hide" pg:1 act:^{ [me hide]; }];
+    [self action:@"Unhide" pg:1 act:^{ [me unhide]; }];
+    [self action:@"Delete" pg:1 act:^{ [me del]; }];
+    [self check:@"Collider enabled (off = walk through)" pg:1 on:YES act:^(BOOL on) {
         ICALL(f, "UnityEngine.Collider::set_enabled");
-        if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn);
-            [me setInfo:(gColOn ? @"Collider ON (collides again)" : @"Collider OFF (you can walk through it)")]; }
-    }];
-    [self btn:@"Tp to enemy" pg:0 c:0 r:6 span:2 act:^{ [me tpEnemy]; }];
-    [self btn:@"Tp to selected" pg:0 c:2 r:6 span:2 act:^{ [me tpSel]; }];
-    // ---- Page 1: Collider sliders (picked collider) ----
-    NSArray *cn = @[@"Size X", @"Size Y", @"Size Z", @"Ctr X", @"Ctr Y", @"Ctr Z"];
+        if (f && gCollider) { gColOn = on; ((void (*)(void *, BOOL))f)(gCollider, on); } }];
+    [self action:@"Load picked box collider values" pg:1 act:^{ [me loadCol]; }];
+    NSArray *cn = @[@"Box Size X", @"Box Size Y", @"Box Size Z", @"Box Center X", @"Box Center Y", @"Box Center Z"];
     for (int i = 0; i < 6; i++) {
-        OESld *s = [self slider:cn[i] pg:1 r:i min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) val:(i < 3 ? 1.f : 0.f) act:^(float v) { [me colChanged]; }];
-        [_colSliders addObject:s];
+        OESldRow *r = [self slider:cn[i] pg:1 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:(i < 3 ? 100.f : 100.f) act:^(float v) { [me colChanged]; }];
+        [_colRows addObject:r];
     }
-    // ---- Page 2: World ----
-    [self slider:@"Time" pg:2 r:0 min:0.05f max:3.f val:1.f act:^(float v) {
-        ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
-    [self slider:@"Fog" pg:2 r:1 min:0.f max:0.1f val:0.f act:^(float v) {
-        ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
-    [self slider:@"Light" pg:2 r:2 min:0.f max:2.f val:1.f act:^(float v) {
-        ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1};
-        if (f) ((void (*)(Col *))f)(&c); }];
-    for (int i = 0; i < 3; i++) {
-        int c = (i % 2) * 2, r = 3 + i / 2;
-        [self btn:[@"Cam " stringByAppendingString:[ax[i] stringByAppendingString:@"-"]] pg:2 c:c r:r span:1 act:^{ [me cam:i d:-1]; }];
-        [self btn:[@"Cam " stringByAppendingString:[ax[i] stringByAppendingString:@"+"]] pg:2 c:c + 1 r:r span:1 act:^{ [me cam:i d:1]; }];
-    }
-    [self btn:@"FPS/Pos" pg:2 c:2 r:4 span:1 act:^{ [me toggleHud]; }];
-    [self btn:@"Step x2" pg:2 c:3 r:4 span:1 act:^{ [me setStep:me->_step * 2]; }];
-    [self btn:@"Step /2" pg:2 c:0 r:5 span:1 act:^{ [me setStep:me->_step / 2]; }];
-    // ---- Page 3: Slots ----
-    for (int i = 0; i < 4; i++) {
-        [self btn:[NSString stringWithFormat:@"Save %d", i + 1] pg:3 c:i r:0 span:1 act:^{ [me saveSlot:i]; }];
-        [self btn:[NSString stringWithFormat:@"Load %d", i + 1] pg:3 c:i r:1 span:1 act:^{ [me loadSlot:i]; }];
-    }
-    // ---- Page 4: Settings (+ finders) ----
-    [self btn:@"Dark theme" pg:4 c:0 r:0 span:2 act:^{ gDark = !gDark; [me applyTheme]; }];
-    [self btn:@"Close menu" pg:4 c:2 r:0 span:2 act:^{ [me closeMenu]; }];
-    [self btn:@"Snap A" pg:4 c:0 r:1 span:2 act:^{ [me snapA]; }];
-    [self btn:@"Diff A -> now" pg:4 c:2 r:1 span:2 act:^{ [me diffA]; }];
-    _oldTf = [self field:@"old name (as shown in lobby)" pg:4 c:0 r:2 span:2 tag:13];
-    [self btn:@"Static strings" pg:4 c:2 r:2 span:2 act:^{ [me copyStatics]; }];
-    // ---- Pages 5 (Head) and 6 (Body): typed values, sliders, Apply / Reset / Auto ----
+    // ===== Page 2: Hitbox =====
     for (int g = 0; g < 2; g++) {
-        int pg = 5 + g; NSMutableArray *sl = [NSMutableArray array], *fl = [NSMutableArray array];
+        NSMutableArray *rows = [NSMutableArray array];
         for (int i = 0; i < 3; i++) {
-            UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(60 + i * 94, 62, 90, 28)];
-            tf.borderStyle = UITextBorderStyleNone; tf.layer.cornerRadius = 7; tf.font = [UIFont systemFontOfSize:12];
-            tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)]; tf.leftViewMode = UITextFieldViewModeAlways;
-            tf.placeholder = ax[i]; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; tf.returnKeyType = UIReturnKeyDone;
-            tf.delegate = self; tf.tag = g; [self add:tf pg:pg]; [fl addObject:tf]; [_fields addObject:tf];
-            NSString *nm = [NSString stringWithFormat:@"%@ %@", g ? @"Body" : @"Head", ax[i]];
-            OESld *s = [self slider:nm pg:pg r:1 + i min:0.1f max:55.f val:gSz[g][i] act:^(float v) { [me sliderChanged:g]; }];
-            [sl addObject:s];
+            NSString *nm = [NSString stringWithFormat:@"%@ hitbox %@", g ? @"Body" : @"Head", ax[i]];
+            OESldRow *r = [self slider:nm pg:2 min:0.1f max:55.f def:gDef[g][i] tmax:200.f act:^(float v) { gSz[g][i] = v; [me applyGroup:g]; }];
+            [rows addObject:r];
         }
-        [_hSl addObject:sl]; [_hFl addObject:fl];
-        [self btn:@"Apply" pg:pg c:0 r:4 span:1 act:^{ [me commit:g]; }];
-        [self btn:@"Reset" pg:pg c:1 r:4 span:1 act:^{ [me reset:g]; }];
-        __block OEBtn *ab = nil;
-        ab = [self btn:@"Auto: on" pg:pg c:2 r:4 span:2 act:^{
-            gAuto = !gAuto; [ab setTitle:(gAuto ? @"Auto: on" : @"Auto: off") forState:UIControlStateNormal]; }];
-        [self syncGroup:g];
+        [_hRows addObject:rows];
+        [self action:(g ? @"Reset body hitbox" : @"Reset head hitbox") pg:2 act:^{ [me resetGroup:g]; }];
     }
-    // ---- Page 7: Sky presets ----
-    for (int i = 0; i < 8; i++)
-        [self btn:[NSString stringWithUTF8String:kSky[i].n] pg:7 c:i % 4 r:i / 4 span:1 act:^{ [me sky:i]; }];
-    [self btn:@"Reset sky + fog" pg:7 c:0 r:2 span:2 act:^{ [me skyReset]; }];
-    // ---- Page 8: General (speed and jump sliders are log-scale multipliers, 0.1x - 100x) ----
-    [_mSl addObject:[self slider:@"Speed x" pg:8 r:0 min:0 max:1 val:M2S(1) act:^(float s) { [me setMod:0 value:S2M(s)]; }]];
-    [_mTf addObject:[self field:@"speed x" pg:8 c:0 r:1 span:1 tag:10]];
-    [self btn:@"Apply" pg:8 c:1 r:1 span:1 act:^{ [me applyMod:0]; }];
-    [self btn:@"Reset speed" pg:8 c:2 r:1 span:2 act:^{ [me resetMod:0]; }];
-    [_mSl addObject:[self slider:@"Jump x" pg:8 r:2 min:0 max:1 val:M2S(1) act:^(float s) { [me setMod:1 value:S2M(s)]; }]];
-    [_mTf addObject:[self field:@"jump x" pg:8 c:0 r:3 span:1 tag:11]];
-    [self btn:@"Apply" pg:8 c:1 r:3 span:1 act:^{ [me applyMod:1]; }];
-    [self btn:@"Reset jump" pg:8 c:2 r:3 span:2 act:^{ [me resetMod:1]; }];
-    _godB = [self btn:@"God mode: off" pg:8 c:0 r:4 span:2 act:^{ [me toggleGod]; }];
-    _ammoB = [self btn:@"Infinite ammo: off" pg:8 c:2 r:4 span:2 act:^{ [me toggleAmmo]; }];
-    _nameTf = [self field:@"keyName: type a name" pg:8 c:0 r:5 span:2 tag:12];
-    [self btn:@"Set name" pg:8 c:2 r:5 span:2 act:^{ [me nameApply]; }];
-    [self btn:@"Copy field dump" pg:8 c:0 r:6 span:2 act:^{ [me copyDump]; }];
-    [self btn:@"Lobby strings" pg:8 c:2 r:6 span:2 act:^{ [me copyLobby]; }];
-    [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    if (gName.length) _nameTf.text = gName;
-    [self applyTheme]; [self showPage:8];
+    // ===== Page 3: World (sky + slots) =====
+    for (int i = 0; i < 8; i++) {
+        OEBtn *b = [self check:[NSString stringWithFormat:@"Sky: %s (fog matched)", kSky[i].n] pg:3 on:NO act:^(BOOL on) {
+            if (on) { for (int j = 0; j < 8; j++) if (j != i) { OEBtn *o = me->_skyChecks[j]; o.selected = NO; [me styleCheck:o]; } [me sky:i]; }
+            else [me skyReset]; }];
+        [_skyChecks addObject:b];
+    }
+    [self action:@"Reset sky + fog" pg:3 act:^{
+        for (OEBtn *o in me->_skyChecks) { o.selected = NO; [me styleCheck:o]; } [me skyReset]; }];
+    for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:3 act:^{ [me saveSlot:i]; }];
+    for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:3 act:^{ [me loadSlot:i]; }];
+    // ===== Page 4: Settings =====
+    [self check:@"Theme" pg:4 on:NO act:^(BOOL on) { gDark = on; [me applyTheme]; }];
+    [self action:@"Close menu" pg:4 act:^{ [me closeMenu]; }];
+    [self applyTheme]; [self showPage:0];
     return self;
 }
-- (void)setInfo:(NSString *)s { _info.text = s; }
+// ---- row builders ----
+- (OEBtn *)rowWithTitle:(NSString *)t pg:(int)pg on:(BOOL)on {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(0, y, _cw, 34);
+    b.box = [[UIView alloc] initWithFrame:CGRectMake(3, 3, 28, 28)]; b.box.layer.cornerRadius = 8; b.box.userInteractionEnabled = NO;
+    b.mark = [[UILabel alloc] initWithFrame:b.box.bounds]; b.mark.text = @"\u2713"; b.mark.textAlignment = NSTextAlignmentCenter;
+    b.mark.textColor = UIColor.whiteColor; b.mark.font = [UIFont boldSystemFontOfSize:14]; [b.box addSubview:b.mark];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(42, 0, _cw - 44, 34)]; l.text = t;
+    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; l.userInteractionEnabled = NO;
+    [b addSubview:b.box]; [b addSubview:l]; b.selected = on;
+    [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    [sv addSubview:b]; [_checks addObject:b]; [_texts addObject:l];
+    _cy[pg] = y + 38; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    return b;
+}
+- (OEBtn *)check:(NSString *)t pg:(int)pg on:(BOOL)on act:(void (^)(BOOL))a {
+    OEBtn *b = [self rowWithTitle:t pg:pg on:on];
+    __unsafe_unretained OEBtn *wb = b; __unsafe_unretained OEPanel *me = self;
+    b.act = ^{ wb.selected = !wb.selected; [me styleCheck:wb]; if (a) a(wb.selected); };
+    return b;
+}
+- (OEBtn *)action:(NSString *)t pg:(int)pg act:(void (^)(void))a {
+    OEBtn *b = [self rowWithTitle:t pg:pg on:NO];
+    __unsafe_unretained OEBtn *wb = b; __unsafe_unretained OEPanel *me = self;
+    b.act = ^{ wb.selected = YES; [me styleCheck:wb]; if (a) a();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ wb.selected = NO; [me styleCheck:wb]; }); };
+    return b;
+}
+- (OESldRow *)slider:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm act:(void (^)(float))a {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = t;
+    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
+    OESldRow *r = [[OESldRow alloc] initWithFrame:CGRectMake(0, y + 18, _cw, 30) min:mn max:mx def:d tmax:tm act:a];
+    [sv addSubview:r]; [_sliders addObject:r];
+    _cy[pg] = y + 54; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    return r;
+}
+- (void)stepper:(NSString *)t pg:(int)pg minus:(void (^)(void))m plus:(void (^)(void))p {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 90, 34)]; l.text = t;
+    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
+    NSArray *tt = @[@"\u2212", @"+"]; void (^acts[2])(void) = { m, p };
+    for (int i = 0; i < 2; i++) {
+        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(_cw - 80 + i * 40, y + 3, 36, 28); b.layer.cornerRadius = 8;
+        [b setTitle:tt[i] forState:UIControlStateNormal]; b.titleLabel.font = [UIFont boldSystemFontOfSize:16]; b.act = acts[i];
+        [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [sv addSubview:b]; [_boxes addObject:b]; [_stepBtns addObject:b];
+    }
+    _cy[pg] = y + 38; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+}
+// ---- theme / tabs / scrollbars ----
+- (void)styleCheck:(OEBtn *)b { b.box.backgroundColor = b.selected ? RGB(0x2B4A8B) : cBox(); b.mark.hidden = !b.selected; }
 - (void)applyTheme {
-    self.backgroundColor = gDark ? RGB(0x101312) : RGB(0xDDE1EA);
-    _side.backgroundColor = gDark ? RGB(0x181B1A) : RGB(0xEEF0F7);
-    UIColor *txt = gDark ? RGB(0x9AA0AD) : RGB(0x6B7080);
-    _info.textColor = txt;
-    for (UILabel *l in _labels) l.textColor = txt;
-    for (OEBtn *b in _btns) { b.backgroundColor = gDark ? RGB(0x25262B) : RGB(0xF6F7FB); [b setTitleColor:txt forState:UIControlStateNormal]; }
-    for (UITextField *t in _fields) { t.backgroundColor = gDark ? RGB(0x25262B) : RGB(0xF6F7FB); t.textColor = gDark ? RGB(0xE2E5EE) : RGB(0x333844); }
+    self.backgroundColor = cBg(); _side.backgroundColor = cSide();
+    for (UIView *v in _boxes) v.backgroundColor = cBox();
+    for (UILabel *l in _texts) l.textColor = cTxt();
+    for (OEBtn *b in _stepBtns) [b setTitleColor:cTxt() forState:UIControlStateNormal];
+    for (OEBtn *b in _checks) [self styleCheck:b];
+    for (OESldRow *r in _sliders) { r.backgroundColor = cBox(); r.tf.textColor = cTxt(); r.rs.backgroundColor = cSide(); [r.rs setTitleColor:cTxt() forState:UIControlStateNormal]; }
+    for (UIView *t in _tracks) t.backgroundColor = cBox();
+    for (UIView *t in _thumbs) t.backgroundColor = cThumb();
     [self styleTabs];
 }
 - (void)styleTabs {
-    for (int i = 0; i < NPAGES; i++) {
+    for (int i = 0; i < 5; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
-        t.backgroundColor = on ? (gDark ? RGB(0x2A2B31) : UIColor.whiteColor) : UIColor.clearColor;
+        t.backgroundColor = on ? cSel() : UIColor.clearColor;
         UIColor *c = on ? (gDark ? RGB(0xE2E5EE) : RGB(0x3A3F4E)) : RGB(0x8A90A0);
         t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
     }
 }
+- (void)updBar:(int)i {
+    UIScrollView *sv = _scrolls[i]; UIView *tr = _tracks[i], *tm = _thumbs[i];
+    CGFloat c = sv.contentSize.height, v = sv.bounds.size.height; BOOL show = (c > v + 1) && (i == _page);
+    tr.hidden = !show; if (i != _page) return; if (!show) return;
+    CGFloat inner = tr.bounds.size.height - 4, h = MAX(34, inner * v / c);
+    CGFloat p = (c - v) > 0 ? MIN(MAX(sv.contentOffset.y / (c - v), 0), 1) : 0;
+    tm.frame = CGRectMake(2, 2 + (inner - h) * p, 12, h);
+}
+- (void)scrollViewDidScroll:(UIScrollView *)sv { NSUInteger i = [_scrolls indexOfObject:sv]; if (i != NSNotFound) [self updBar:(int)i]; }
+- (void)showPage:(int)pg {
+    [self endEditing:YES]; _page = pg; [self styleTabs];
+    for (int i = 0; i < 5; i++) { ((UIView *)_scrolls[i]).hidden = (i != pg); ((UIView *)_tracks[i]).hidden = (i != pg); }
+    [self updBar:pg];
+}
+- (void)setInfo:(NSString *)s { _ttl.text = s; }
 - (void)closeMenu { [self endEditing:YES]; [self removeFromSuperview]; }
 - (void)drag:(UIPanGestureRecognizer *)g {
     CGPoint p = [g translationInView:self.superview];
     self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
     [g setTranslation:CGPointZero inView:self.superview];
 }
-- (void)showPage:(int)pg {
-    [self endEditing:YES];
-    _page = pg; [self styleTabs];
-    for (int i = 0; i < NPAGES; i++) for (UIView *v in _pages[i]) v.hidden = (i != pg);
-    if (pg == 1) [self loadCol];
-    else if (pg == 2) _info.text = @"World: time scale, fog, ambient light, free-cam (moves the main camera; the game may override it), FPS/Pos overlay.";
-    else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
-    else if (pg == 4) _info.text = @"Settings. Snap A, fire a few shots, Diff = finds where ammo lives. Old name = the name the lobby shows now (used by Set name).";
-    else if (pg == 5 || pg == 6) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
-    else if (pg == 7) _info.text = @"Sky: a preset sets the sky background and fog color together. Raise Fog (World tab) to see fog. Reset restores the originals.";
-    else if (pg == 8) _info.text = @"General: speed/jump are multipliers (0.1x-100x) - slider or type a value + Apply. Needs a mission. Name works in the lobby too.";
-    else [self refresh];
-}
-// ---- general mods (multipliers of the original values) ----
-- (void)syncMod:(int)m {
-    ((UISlider *)_mSl[m]).value = M2S(gMod[m].val);
-    ((UITextField *)_mTf[m]).text = [NSString stringWithFormat:@"%.3g", gMod[m].val];
-}
-- (void)setMod:(int)m value:(float)v {
-    FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed";
-    if (!f->on) {
-        float cur[3] = {0, 0, 0};
-        if (!FRead(f, cur)) { _info.text = @"No player yet - start a mission first"; return; }
-        memcpy(f->orig, cur, sizeof cur); f->on = YES;
-    }
-    f->val = v; FApply(f, v); [self syncMod:m];
-    _info.text = [NSString stringWithFormat:@"%@ x%.3g (original %.3g)", nm, v, f->orig[0]];
-}
-- (void)applyMod:(int)m {
-    float v = [((UITextField *)_mTf[m]).text floatValue]; [self endEditing:YES];
-    if (v <= 0) { _info.text = @"Type a number above 0 (max 100)"; return; }
-    [self setMod:m value:MIN(MAX(v, 0.1f), 100.f)];
-}
-- (void)resetMod:(int)m {
-    FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed"; [self endEditing:YES];
-    if (!f->on) { _info.text = [NSString stringWithFormat:@"%@ is already normal", nm]; return; }
-    FApply(f, 1.f); f->on = NO; f->val = 1.f; [self syncMod:m];
-    _info.text = [NSString stringWithFormat:@"%@ reset to normal", nm];
-}
-- (void)toggleGod {
-    gGod = !gGod; [_godB setTitle:(gGod ? @"God mode: on" : @"God mode: off") forState:UIControlStateNormal];
-    if (gGod) GodTick(); else SetImmortal(NO);
-    _info.text = gGod ? @"God mode ON (immortal flag + health/armor kept full). Start a mission if nothing happens." : @"God mode OFF";
-}
-- (void)toggleAmmo {
-    gAmmo = !gAmmo; [_ammoB setTitle:(gAmmo ? @"Infinite ammo: on" : @"Infinite ammo: off") forState:UIControlStateNormal];
-    if (gAmmo) AmmoTick();
-    _info.text = gAmmo ? @"Infinite ammo ON (every weapon filled 50x/second). If it still drains, use Settings > Snap A / Diff." : @"Infinite ammo OFF";
-}
-- (void)nameApply {
-    NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
-    if (!n.length) { _info.text = @"Type a name first"; return; }
-    if (n.length > 60) n = [n substringToIndex:60];
-    // Names the game might currently be showing (used to find the lobby label/input).
-    NSMutableSet *olds = [NSMutableSet set];
-    NSString *od = [_oldTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    if (od.length) [olds addObject:od];
-    NSString *k0 = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
-    if (k0.length) [olds addObject:k0];
-    if (gName.length) [olds addObject:gName];
-    void *pp = MyPlayer(), *pn = NULL, *oo = NULL;
-    if (pp && SafeRead((char *)pp + OFF_NICKSCRIPT, &pn, 8) && pn && SafeRead((char *)pn + OFF_NICKNAME, &oo, 8)) {
-        NSString *c = ReadMStr(oo); if (c.length) [olds addObject:c];
-    }
-    [olds removeObject:n];
-    WriteKeyName(n);   // saved even with no player yet, so the game loads it next time
-    gName = n;
-    NSString *err = SetNick(n);                      // in a mission: the label above the player
-    int objs = 0; int hits = LobbyRename(olds, n, &objs);   // lobby / menus: any string field holding the old name
-    if (hits < 0) _info.text = [NSString stringWithFormat:@"keyName saved. Lobby scan failed: %@", gLiveErr ?: @"unknown"];
-    else if (hits > 0) _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName; changed %d field(s) in %d object(s).", n, hits, objs];
-    else if (!err) _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName and applied to the in-game label.", n];
-    else _info.text = @"keyName saved, but no script held the old name. Type the shown name in Settings > old name, or send me Lobby strings.";
-}
-- (void)copyDump {
-    int total = 0; NSString *d = Dump(&total);
-    if (!d) { _info.text = @"No player yet - start a mission first"; return; }
-    UIPasteboard.generalPasteboard.string = d;
-    _info.text = [NSString stringWithFormat:@"Copied %d fields to the clipboard - paste them into the chat", total];
-}
-- (void)copyLobby {
-    NSString *d = LobbyDump();
-    if (!d) { _info.text = [NSString stringWithFormat:@"Lobby strings failed: %@", gLiveErr ?: @"unknown"]; return; }
-    UIPasteboard.generalPasteboard.string = d;
-    _info.text = @"Copied the string fields of all live scripts to the clipboard - paste them into the chat";
-}
-- (void)copyStatics {
-    NSString *d = StaticDump();
-    if (!d) { _info.text = [NSString stringWithFormat:@"Static strings unavailable: %@", gILErr ?: @"il2cpp class listing API missing"]; return; }
-    UIPasteboard.generalPasteboard.string = d;
-    _info.text = @"Copied the game's static string fields to the clipboard - paste them into the chat";
-}
-- (void)snapA {
-    gSnapA = SnapTake();
-    _info.text = gSnapA.count ? [NSString stringWithFormat:@"Snapshot A taken (%d regions). Fire some shots, then tap Diff.", (int)gSnapA.count] : @"No player yet - start a mission first";
-}
-- (void)diffA {
-    if (!gSnapA.count) { _info.text = @"Take Snap A first"; return; }
-    UIPasteboard.generalPasteboard.string = SnapDiff(gSnapA);
-    _info.text = @"Diff copied to the clipboard - paste it into the chat";
-}
 // ---- sky ----
 - (void)sky:(int)i {
-    SkySave(); if (!gSkySaved) { _info.text = @"No camera yet - load into a map first"; return; }
-    SkySet(2, kSky[i].c, kSky[i].c);
-    _info.text = [NSString stringWithFormat:@"Sky: %s (fog color matched)", kSky[i].n];
+    SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
+    SkySet(2, kSky[i].c, kSky[i].c); [self setInfo:[NSString stringWithFormat:@"Sky: %s (fog color matched; raise Fog Density to see it)", kSky[i].n]];
 }
 - (void)skyReset {
-    if (!gSkySaved) { _info.text = @"Nothing to reset yet"; return; }
-    SkySet(gOrigClear, gOrigBg, gOrigFog); _info.text = @"Sky and fog restored to the originals";
-}
-// ---- teleports (offline testing; the game may snap you back) ----
-- (void)tpEnemy {
-    void *me = MyPlayer(); if (!me) { _info.text = @"No player found (start a mission first)"; return; }
-    void *mt = GetTransform(me); if (!mt) return; V3 mp = GetPos(mt);
-    void *arr; long long len = Overlap(mp, &arr); float best = 1e30f; V3 bp = {0}; NSString *bn = nil;
-    for (long long i = 0; i < len; i++) {
-        void *col = ArrAt(arr, i); if (!col) continue;
-        NSString *nm = NameOf(GOOf(col)).lowercaseString;
-        if (![nm hasPrefix:@"enemy"] && ![nm hasPrefix:@"collidepoint"]) continue;
-        V3 p = GetPos(GetTransform(col)); float dx = p.x - mp.x, dy = p.y - mp.y, dz = p.z - mp.z, dd = dx*dx + dy*dy + dz*dz;
-        if (dd < 4.f) continue;
-        if (dd < best) { best = dd; bp = p; bn = nm; }
-    }
-    if (!bn) { _info.text = @"No enemy found nearby"; return; }
-    Push(mt); bp.y += 1.5f; SetPos(mt, bp); _info.text = [NSString stringWithFormat:@"Teleported to %@", bn];
-}
-- (void)tpSel {
-    if (!_sel) { _info.text = @"Select an object first"; return; }
-    void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL; if (!mt) { _info.text = @"No player found"; return; }
-    V3 p = GetPos(_sel); p.y += 2.f; Push(mt); SetPos(mt, p); _info.text = @"Teleported to the selected object";
+    if (!gSkySaved) { [self setInfo:@"Nothing to reset yet"]; return; }
+    SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to the originals"];
 }
 // ---- hitbox groups ----
-- (void)syncGroup:(int)g {
-    for (int i = 0; i < 3; i++) {
-        ((UISlider *)_hSl[g][i]).value = gSz[g][i];
-        ((UITextField *)_hFl[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]];
-    }
-}
 - (void)applyGroup:(int)g {
     int c[2]; ApplyBoxes(c);
-    _info.text = [NSString stringWithFormat:@"%@: %.3g x %.3g x %.3g applied to %d box(es)", g ? @"Body" : @"Head", gSz[g][0], gSz[g][1], gSz[g][2], c[g]];
+    [self setInfo:[NSString stringWithFormat:@"%@ hitbox %.3g x %.3g x %.3g applied to %d box(es)", g ? @"Body" : @"Head", gSz[g][0], gSz[g][1], gSz[g][2], c[g]]];
 }
-- (void)sliderChanged:(int)g {
-    for (int i = 0; i < 3; i++) {
-        gSz[g][i] = ((UISlider *)_hSl[g][i]).value;
-        ((UITextField *)_hFl[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]];
-    }
+- (void)resetGroup:(int)g {
+    for (int i = 0; i < 3; i++) { gSz[g][i] = gDef[g][i]; [(OESldRow *)_hRows[g][i] setV:gDef[g][i] fire:NO]; }
     [self applyGroup:g];
 }
-- (void)commit:(int)g {
-    for (int i = 0; i < 3; i++) {
-        float v = [((UITextField *)_hFl[g][i]).text floatValue];
-        if (v > 0) gSz[g][i] = MIN(MAX(v, 0.01f), 200.f);
-    }
-    [self endEditing:YES]; [self syncGroup:g]; [self applyGroup:g];
-}
-- (void)reset:(int)g {
-    for (int i = 0; i < 3; i++) gSz[g][i] = gDef[g][i];
-    [self endEditing:YES]; [self syncGroup:g]; [self applyGroup:g];
-}
-- (BOOL)textFieldShouldReturn:(UITextField *)tf {
-    if (tf.tag == 10) [self applyMod:0];
-    else if (tf.tag == 11) [self applyMod:1];
-    else if (tf.tag == 12) [self nameApply];
-    else if (tf.tag == 13) [self endEditing:YES];
-    else [self commit:(int)tf.tag];
-    return YES;
-}
 // ---- editing ----
-- (void)selectTransform:(void *)t { _sel = t; [self refresh]; }
-- (void)refresh {
-    if (_page != 0) return;
-    if (!_sel) { _info.text = @"Nothing selected. Tap Select, then tap an object (invisible barriers too)."; return; }
-    V3 p = GetPos(_sel), s = GetScale(_sel); char ct[16]; ClassName(gCollider, ct);
-    _info.text = [NSString stringWithFormat:@"%@ [%s]  |  pos %.2f %.2f %.2f\nscale %.2f %.2f %.2f   step %.2f", NameOf(GOOf(_sel)), ct, p.x, p.y, p.z, s.x, s.y, s.z, _step];
+- (void)selectTransform:(void *)t {
+    _sel = t; V3 p = GetPos(t); char ct[16]; ClassName(gCollider, ct);
+    [self setInfo:[NSString stringWithFormat:@"%@ [%s]  pos %.2f %.2f %.2f", NameOf(GOOf(t)), ct, p.x, p.y, p.z]];
 }
-- (void)setStep:(float)s { _step = s; [self refresh]; }
 - (void)startPick {
+    [self setInfo:@"Tap the object (invisible barriers work too)"];
     OEPickLayer *l = [[OEPickLayer alloc] initWithFrame:self.superview.bounds];
     l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
     [self.superview insertSubview:l belowSubview:self];
@@ -1086,35 +480,34 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 - (void)move:(int)i d:(float)d {
     if (!_sel) return; Push(_sel); V3 p = GetPos(_sel); float v = d * _step;
     if (i == 0) p.x += v; else if (i == 1) p.y += v; else p.z += v;
-    SetPos(_sel, p); [self refresh];
+    SetPos(_sel, p); [self selectTransform:_sel];
 }
 - (void)scale:(float)k {
-    if (!_sel) return; Push(_sel); V3 s = GetScale(_sel); s.x *= k; s.y *= k; s.z *= k; SetScale(_sel, s); [self refresh];
+    if (!_sel) return; Push(_sel); V3 s = GetScale(_sel); s.x *= k; s.y *= k; s.z *= k; SetScale(_sel, s);
+    [self setInfo:[NSString stringWithFormat:@"scale %.2f %.2f %.2f", s.x, s.y, s.z]];
 }
-- (void)rot:(int)i d:(float)d {
-    if (!_sel) return; Push(_sel); SetRot(_sel, QMul(QAxis(i, d * 15.f), GetRot(_sel))); [self refresh];
-}
+- (void)rot:(int)i d:(float)d { if (!_sel) return; Push(_sel); SetRot(_sel, QMul(QAxis(i, d * 15.f), GetRot(_sel))); }
 - (void)undo {
     if (!gUndo.count) return; Snap s; [gUndo.lastObject getBytes:&s length:sizeof s]; [gUndo removeLastObject];
-    SetPos(s.t, s.p); SetScale(s.t, s.s); SetRot(s.t, s.r); _sel = s.t; [self refresh];
+    SetPos(s.t, s.p); SetScale(s.t, s.s); SetRot(s.t, s.r); [self selectTransform:s.t];
 }
 - (void)dup {
     if (!_sel) return; ICALL(f, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!f) return;
     V3 p = GetPos(_sel); p.x += _step; Q4 q = GetRot(_sel);
     ((void *(*)(void *, V3 *, Q4 *))f)(GOOf(_sel), &p, &q);
-    _info.text = @"Duplicate placed +X from the original. Tap Select on it to edit it.";
+    [self setInfo:@"Duplicate placed +X from the original. Select it to edit it."];
 }
 - (void)del {
     if (!_sel) return; ICALL(f, "UnityEngine.Object::Destroy"); if (!f) return;
     NSString *nm = NameOf(GOOf(_sel));
     ((void (*)(void *, float))f)(GOOf(_sel), 0.f); _sel = NULL; gCollider = NULL;
-    _info.text = [NSString stringWithFormat:@"Deleted '%@' (reloads with the map)", nm];
+    [self setInfo:[NSString stringWithFormat:@"Deleted '%@' (comes back when the map reloads)", nm]];
 }
 - (void)hide {
     if (!_sel) return; ICALL(f, "UnityEngine.GameObject::SetActive"); if (!f) return;
     if (!gHidden) gHidden = [NSMutableArray array];
     void *go = GOOf(_sel); [gHidden addObject:[NSValue valueWithPointer:go]];
-    ((void (*)(void *, BOOL))f)(go, NO); _sel = NULL; [self refresh];
+    ((void (*)(void *, BOOL))f)(go, NO); _sel = NULL; [self setInfo:@"Hidden (use Unhide to bring it back)"];
 }
 - (void)unhide {
     if (!gHidden.count) return; ICALL(f, "UnityEngine.GameObject::SetActive"); if (!f) return;
@@ -1127,8 +520,8 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     if (i == 0) p.x += v; else if (i == 1) p.y += v; else p.z += v;
     SetPos(t, p);
 }
-- (void)toggleHud {
-    if (_hud) { [_dl invalidate]; _dl = nil; [_hud removeFromSuperview]; _hud = nil; return; }
+- (void)setHud:(BOOL)on {
+    if (!on) { [_dl invalidate]; _dl = nil; [_hud removeFromSuperview]; _hud = nil; return; }
     _hud = [[UILabel alloc] initWithFrame:CGRectMake(70, 4, 300, 32)];
     _hud.numberOfLines = 2; _hud.font = [UIFont boldSystemFontOfSize:11]; _hud.textColor = UIColor.greenColor;
     _hud.userInteractionEnabled = NO; [self.superview addSubview:_hud];
@@ -1144,80 +537,70 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
 }
 - (NSString *)key:(int)i { return [NSString stringWithFormat:@"oe_slot_%d", i]; }
 - (void)saveSlot:(int)i {
-    if (!_sel) return; V3 p = GetPos(_sel), s = GetScale(_sel); Q4 r = GetRot(_sel);
+    if (!_sel) { [self setInfo:@"Select an object first (Edit tab)"]; return; }
+    V3 p = GetPos(_sel), s = GetScale(_sel); Q4 r = GetRot(_sel);
     [NSUserDefaults.standardUserDefaults setObject:@[@(p.x), @(p.y), @(p.z), @(s.x), @(s.y), @(s.z), @(r.x), @(r.y), @(r.z), @(r.w)] forKey:[self key:i]];
-    _info.text = [NSString stringWithFormat:@"Saved slot %d", i + 1];
+    [self setInfo:[NSString stringWithFormat:@"Saved slot %d", i + 1]];
 }
 - (void)loadSlot:(int)i {
     NSArray *a = [NSUserDefaults.standardUserDefaults objectForKey:[self key:i]];
-    if (!_sel || a.count != 10) { _info.text = @"Select an object (Edit tab) and pick a saved slot"; return; }
+    if (!_sel || a.count != 10) { [self setInfo:@"Select an object (Edit tab) and pick a saved slot"]; return; }
     Push(_sel);
     V3 p = { [a[0] floatValue], [a[1] floatValue], [a[2] floatValue] }, s = { [a[3] floatValue], [a[4] floatValue], [a[5] floatValue] };
     Q4 r = { [a[6] floatValue], [a[7] floatValue], [a[8] floatValue], [a[9] floatValue] };
     SetPos(_sel, p); SetScale(_sel, s); SetRot(_sel, r);
-    _info.text = [NSString stringWithFormat:@"Loaded slot %d", i + 1];
+    [self setInfo:[NSString stringWithFormat:@"Loaded slot %d", i + 1]];
 }
 - (void)loadCol {
     char n[16]; ClassName(gCollider, n);
-    if (!gCollider) { _info.text = @"Select an object first (Edit tab)"; return; }
-    if (!IsBox(gCollider)) { _info.text = [NSString stringWithFormat:@"Collider type '%s' - need BoxCollider", n]; return; }
-    _info.text = @"BoxCollider selected: drag sliders to change size/center";
+    if (!gCollider) { [self setInfo:@"Select an object first"]; return; }
+    if (!IsBox(gCollider)) { [self setInfo:[NSString stringWithFormat:@"Collider type '%s' - need a BoxCollider", n]]; return; }
     V3 sz = BoxGet(gCollider, "UnityEngine.BoxCollider::INTERNAL_get_size"), c = BoxGet(gCollider, "UnityEngine.BoxCollider::INTERNAL_get_center");
     float v[6] = { sz.x, sz.y, sz.z, c.x, c.y, c.z };
-    for (int i = 0; i < 6; i++) ((UISlider *)_colSliders[i]).value = v[i];
+    for (int i = 0; i < 6; i++) [(OESldRow *)_colRows[i] setV:v[i] fire:NO];
+    [self setInfo:@"BoxCollider loaded: use the Box sliders below"];
 }
 - (void)colChanged {
-    if (!gCollider || !IsBox(gCollider)) return;
-    float v[6]; for (int i = 0; i < 6; i++) v[i] = ((UISlider *)_colSliders[i]).value;
+    if (!gCollider || !IsBox(gCollider)) { [self setInfo:@"Pick a BoxCollider first, then 'Load picked box collider values'"]; return; }
+    float v[6]; for (int i = 0; i < 6; i++) v[i] = ((OESldRow *)_colRows[i]).s.value;
     V3 sz = { v[0], v[1], v[2] }, c = { v[3], v[4], v[5] };
     BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_size", sz);
     BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_center", c);
 }
 @end
 
-@interface OEToggle : UIView @end
-@implementation OEToggle
-- (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:f])) {
-        UILabel *l = [[UILabel alloc] initWithFrame:self.bounds];
-        l.text = @"\U0001F480"; l.textAlignment = NSTextAlignmentCenter; l.font = [UIFont systemFontOfSize:26];
-        [self addSubview:l];
-        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap)]];
-        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    }
-    return self;
+// ---- three-finger tap opens/closes the menu (no on-screen icon) ----
+@interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end
+@implementation OEOpener
+- (void)tap {
+    OEPanel *p = [OEPanel shared];
+    if (p.superview) [p removeFromSuperview]; else [self.w addSubview:p];
 }
-- (void)tap { OEPanel *p = [OEPanel shared]; if (p.superview) [p removeFromSuperview]; else [self.superview addSubview:p]; }
-- (void)drag:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:self.superview];
-    self.center = CGPointMake(self.center.x + t.x, self.center.y + t.y);
-    [g setTranslation:CGPointZero inView:self.superview];
-}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
+static OEOpener *gOpener;
 
 %ctor {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         BOOL found = NO;
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char *p = _dyld_get_image_name(i);
-            if (p && strstr(p, ".app/standard")) { gSlide = _dyld_get_image_vmaddr_slide(i); found = YES; break; }
+            if (!p) continue;
+            if (strstr(p, ".app/standard")) { gVer = 656; gSlide = _dyld_get_image_vmaddr_slide(i); found = YES; break; }
+            if (strstr(p, ".app/qwe.qwe.sdd")) { gVer = 441; gSlide = _dyld_get_image_vmaddr_slide(i); found = YES; break; }
         }
         if (!found) return;
-        // Re-apply a name set in an earlier session (also keeps the keyName pref in sync).
-        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
-        if (saved.length) gName = saved;
-        UIWindow *w = UIApplication.sharedApplication.windows.firstObject;
-        OEToggle *b = [[OEToggle alloc] initWithFrame:CGRectMake(10, 10, 48, 48)];
-        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6]; b.layer.cornerRadius = 24;
-        [w addSubview:b];
+        UIWindow *w = nil;
+        for (UIWindow *c in UIApplication.sharedApplication.windows) if (c.isKeyWindow) { w = c; break; }
+        if (!w) w = UIApplication.sharedApplication.windows.firstObject;
+        if (!w) return;
+        gOpener = [OEOpener new]; gOpener.w = w;
+        UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc] initWithTarget:gOpener action:@selector(tap)];
+        g.numberOfTouchesRequired = 3; g.cancelsTouchesInView = NO; g.delaysTouchesEnded = NO; g.delegate = gOpener;
+        [w addGestureRecognizer:g];
         // Auto-apply the head/body sizes to every live box, repeatedly, so new spawns are covered.
         [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
             if (gAuto) { int c[2]; ApplyBoxes(c); }
         }];
-        // Keep speed/jump/god/name pinned so the game can't reset them.
-        [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
-        // Infinite ammo runs much faster so even rapid-fire weapons stay full.
-        [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { if (gAmmo) AmmoTick(); }];
     });
 }
-z

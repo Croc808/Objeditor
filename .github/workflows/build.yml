@@ -1,0 +1,25 @@
+name: Build dylib
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos
+        run: |
+          brew install ldid make
+          git clone --recursive https://github.com/theos/theos.git $HOME/theos
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+      - name: Show SDK
+        run: xcrun --sdk iphoneos --show-sdk-path
+      - name: Build
+        run: gmake FINALPACKAGE=1
+      - name: Collect dylib
+        run: |
+          mkdir out
+          find .theos -name "ObjEditor.dylib" -exec cp {} out/ \;
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ObjEditor-dylib
+          path: out/ObjEditor.dylib

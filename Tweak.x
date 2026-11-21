@@ -1,5 +1,5 @@
-// ObjEditor v11 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
-// v11: infinite ammo fills every weapon at 50 Hz, ammo snapshot/diff finder, lobby rename uses an "old name" field + clearer errors, static string dump.
+// ObjEditor v12 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// v12: ILInit lists every missing il2cpp symbol, domain_get_assemblies is optional (falls back to il2cpp_domain_assembly_open), StaticDump guarded.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <ctype.h>
@@ -368,10 +368,12 @@ static struct {
     void (*field_static_get_value)(void *, void *);
     BOOL ok;
 } IL;
+static void *(*gAsmOpen)(void *, const char *);   // il2cpp_domain_assembly_open: fallback when domain_get_assemblies isn't exported
 static NSString *gILErr, *gLiveErr;
 static BOOL ILInit(void) {
     if (IL.ok) return YES;
-#define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) { gILErr = @"il2cpp symbol missing: il2cpp_" #s; return NO; }
+    NSMutableString *miss = [NSMutableString string];
+#define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) [miss appendString:@" il2cpp_" #s];
     L(domain_get, domain_get) L(domain_get_assemblies, domain_get_assemblies) L(assembly_get_image, assembly_get_image)
     L(class_from_name, class_from_name) L(class_get_fields, class_get_fields) L(class_get_parent, class_get_parent)
     L(class_get_type, class_get_type) L(class_get_method_from_name, class_get_method_from_name) L(class_get_name, class_get_name)
@@ -379,18 +381,31 @@ static BOOL ILInit(void) {
     L(field_get_offset, field_get_offset) L(type_get_type, type_get_type) L(type_get_object, type_get_object)
     L(string_new, string_new) L(resolve_icall, resolve_icall)
 #undef L
+    *(void **)&gAsmOpen = dlsym(RTLD_DEFAULT, "il2cpp_domain_assembly_open");
     *(void **)&IL.image_get_name = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
     *(void **)&IL.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
     *(void **)&IL.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
     *(void **)&IL.field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+    // domain_get_assemblies is optional as long as assembly_open exists
+    if (!IL.domain_get_assemblies && gAsmOpen)
+        [miss replaceOccurrencesOfString:@" il2cpp_domain_get_assemblies" withString:@"" options:0 range:NSMakeRange(0, miss.length)];
+    if (miss.length) { gILErr = [@"il2cpp missing:" stringByAppendingString:miss]; return NO; }
     IL.ok = YES; return YES;
 }
 static void *FindClass(const char *ns, const char *name) {
-    size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt);
-    if (!as) return NULL;
-    for (size_t i = 0; i < cnt; i++) {
-        void *img = IL.assembly_get_image(as[i]); if (!img) continue;
-        void *k = IL.class_from_name(img, ns, name); if (k) return k;
+    if (IL.domain_get_assemblies) {
+        size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt);
+        for (size_t i = 0; as && i < cnt; i++) {
+            void *img = IL.assembly_get_image(as[i]); if (!img) continue;
+            void *k = IL.class_from_name(img, ns, name); if (k) return k;
+        }
+    }
+    if (gAsmOpen) {
+        const char *names[] = { "UnityEngine", "Assembly-CSharp", "Assembly-CSharp-firstpass" };
+        for (int i = 0; i < 3; i++) {
+            void *a = gAsmOpen(IL.domain_get(), names[i]); void *img = a ? IL.assembly_get_image(a) : NULL;
+            void *k = img ? IL.class_from_name(img, ns, name) : NULL; if (k) return k;
+        }
     }
     return NULL;
 }
@@ -468,14 +483,28 @@ static NSString *LobbyDump(void) {
 }
 // Lists STATIC string fields of the game's own classes (Assembly-CSharp), e.g. where a name or the keyName key might be kept.
 // Reading a static can run that class's static constructor, so this only runs when you tap the button.
+// Needs domain_get_assemblies (the assembly_open fallback can't enumerate classes of every image).
 static NSString *StaticDump(void) {
     if (!ILInit()) return nil;
-    if (!IL.image_get_name || !IL.image_get_class_count || !IL.image_get_class || !IL.field_static_get_value) return nil;
-    size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt); if (!as) return nil;
+    if (!IL.image_get_name || !IL.image_get_class_count || !IL.image_get_class || !IL.field_static_get_value) { gILErr = @"image_get_class API missing"; return nil; }
+    void *imgs[8]; int ni = 0;
+    if (IL.domain_get_assemblies) {
+        size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt); if (!as) return nil;
+        for (size_t i = 0; i < cnt && ni < 8; i++) {
+            void *img = IL.assembly_get_image(as[i]); const char *nm = img ? IL.image_get_name(img) : NULL;
+            if (nm && strstr(nm, "Assembly-CSharp")) imgs[ni++] = img;
+        }
+    } else if (gAsmOpen) {
+        const char *names[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
+        for (int i = 0; i < 2; i++) {
+            void *a = gAsmOpen(IL.domain_get(), names[i]); void *img = a ? IL.assembly_get_image(a) : NULL;
+            if (img) imgs[ni++] = img;
+        }
+    }
+    if (!ni) { gILErr = @"Assembly-CSharp image not found"; return nil; }
     NSMutableString *s = [NSMutableString string]; int lines = 0;
-    for (size_t i = 0; i < cnt && lines < 400; i++) {
-        void *img = IL.assembly_get_image(as[i]); const char *nm = img ? IL.image_get_name(img) : NULL;
-        if (!nm || !strstr(nm, "Assembly-CSharp")) continue;
+    for (int a = 0; a < ni && lines < 400; a++) {
+        void *img = imgs[a];
         size_t cc = IL.image_get_class_count(img);
         for (size_t j = 0; j < cc && lines < 400; j++) {
             void *k = IL.image_get_class(img, j); if (!k) continue;

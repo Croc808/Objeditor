@@ -1,43 +1,108 @@
-// ObjEditor - in-game object picker/mover/scaler for Unity 5.3 IL2CPP (offline testing only)
-// Calls Unity icalls directly by address (extracted from the 6.5.6 arm64 binary).
+// ObjEditor v2 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <mach/mach.h>
 
 typedef struct { float x, y, z; } V3;
+typedef struct { float x, y, z, w; } Q4;
+typedef struct { float r, g, b, a; } Col;
 typedef struct { V3 origin, dir; } Ray;
-typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void *collider; } RaycastHit; // 5.3 layout: check
+typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void *collider; } RaycastHit;
 
-// Addresses extracted from the arm64 slice of Block City Wars 6.5.6 (standard), vmaddr incl. 0x100000000 base.
-// Valid ONLY for this exact binary. Runtime address = vmaddr + ASLR slide.
 static intptr_t gSlide;
 static void *IcallAddr(const char *n) {
     static const struct { const char *n; uintptr_t a; } T[] = {
-        {"UnityEngine.Camera::get_main",                           0x101828ccc},
-        {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay",     0x101828c74},
-        {"UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast",    0x101663e2c},
-        {"UnityEngine.Transform::INTERNAL_get_position",           0x10182c0e4},
-        {"UnityEngine.Transform::INTERNAL_set_position",           0x10182c12c},
-        {"UnityEngine.Transform::INTERNAL_get_localScale",         0x10182c33c},
-        {"UnityEngine.Transform::INTERNAL_set_localScale",         0x10182c37c},
-        {"UnityEngine.Component::get_transform",                   0x10182abc0},
-        {"UnityEngine.Screen::get_width",                          0x10181f02c},
-        {"UnityEngine.Screen::get_height",                         0x10181f048},
+        {"UnityEngine.Camera::get_main", 0x101828ccc},
+        {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay", 0x101828c74},
+        {"UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast", 0x101663e2c},
+        {"UnityEngine.Transform::INTERNAL_get_position", 0x10182c0e4},
+        {"UnityEngine.Transform::INTERNAL_set_position", 0x10182c12c},
+        {"UnityEngine.Transform::INTERNAL_get_localScale", 0x10182c33c},
+        {"UnityEngine.Transform::INTERNAL_set_localScale", 0x10182c37c},
+        {"UnityEngine.Transform::INTERNAL_get_rotation", 0x10182c258},
+        {"UnityEngine.Transform::INTERNAL_set_rotation", 0x10182c294},
+        {"UnityEngine.Component::get_transform", 0x10182abc0},
+        {"UnityEngine.Component::get_gameObject", 0x10182ac1c},
+        {"UnityEngine.Screen::get_width", 0x10181f02c},
+        {"UnityEngine.Screen::get_height", 0x10181f048},
+        {"UnityEngine.BoxCollider::INTERNAL_get_size", 0x1016651c8},
+        {"UnityEngine.BoxCollider::INTERNAL_set_size", 0x101665208},
+        {"UnityEngine.BoxCollider::INTERNAL_get_center", 0x101665154},
+        {"UnityEngine.BoxCollider::INTERNAL_set_center", 0x101665194},
+        {"UnityEngine.Collider::set_enabled", 0x101664e68},
+        {"UnityEngine.Object::Destroy", 0x10182a768},
+        {"UnityEngine.Object::get_name", 0x10182a7d8},
+        {"UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle", 0x10182a728},
+        {"UnityEngine.GameObject::SetActive", 0x10182b798},
+        {"UnityEngine.Time::set_timeScale", 0x10182ce50},
+        {"UnityEngine.RenderSettings::set_fogDensity", 0x10181c374},
+        {"UnityEngine.RenderSettings::INTERNAL_set_fogColor", 0x10181c338},
+        {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight", 0x10181c440},
     };
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (!strcmp(T[i].n, n)) return (void *)(T[i].a + gSlide);
     return NULL;
 }
 #define ICALL(var, name) static void *var; if (!var) var = IcallAddr(name)
 
-static void *MainCam(void)      { ICALL(f, "UnityEngine.Camera::get_main"); return f ? ((void *(*)(void))f)() : NULL; }
-static int ScreenW(void)        { ICALL(f, "UnityEngine.Screen::get_width");  return f ? ((int (*)(void))f)() : 0; }
-static int ScreenH(void)        { ICALL(f, "UnityEngine.Screen::get_height"); return f ? ((int (*)(void))f)() : 0; }
-static void *GetTransform(void *comp) { ICALL(f, "UnityEngine.Component::get_transform"); return f ? ((void *(*)(void *))f)(comp) : NULL; }
+static void *MainCam(void) { ICALL(f, "UnityEngine.Camera::get_main"); return f ? ((void *(*)(void))f)() : NULL; }
+static int ScreenW(void) { ICALL(f, "UnityEngine.Screen::get_width"); return f ? ((int (*)(void))f)() : 0; }
+static int ScreenH(void) { ICALL(f, "UnityEngine.Screen::get_height"); return f ? ((int (*)(void))f)() : 0; }
+static void *GetTransform(void *c) { ICALL(f, "UnityEngine.Component::get_transform"); return f ? ((void *(*)(void *))f)(c) : NULL; }
+static void *GOOf(void *c) { ICALL(f, "UnityEngine.Component::get_gameObject"); return f ? ((void *(*)(void *))f)(c) : NULL; }
 
-static BOOL Pick(CGPoint p, void **outTransform) {
+static V3 GetPos(void *t) { ICALL(f, "UnityEngine.Transform::INTERNAL_get_position"); V3 v = {0}; if (f) ((void (*)(void *, V3 *))f)(t, &v); return v; }
+static void SetPos(void *t, V3 v) { ICALL(f, "UnityEngine.Transform::INTERNAL_set_position"); if (f) ((void (*)(void *, V3 *))f)(t, &v); }
+static V3 GetScale(void *t) { ICALL(f, "UnityEngine.Transform::INTERNAL_get_localScale"); V3 v = {1,1,1}; if (f) ((void (*)(void *, V3 *))f)(t, &v); return v; }
+static void SetScale(void *t, V3 v) { ICALL(f, "UnityEngine.Transform::INTERNAL_set_localScale"); if (f) ((void (*)(void *, V3 *))f)(t, &v); }
+static Q4 GetRot(void *t) { ICALL(f, "UnityEngine.Transform::INTERNAL_get_rotation"); Q4 q = {0,0,0,1}; if (f) ((void (*)(void *, Q4 *))f)(t, &q); return q; }
+static void SetRot(void *t, Q4 q) { ICALL(f, "UnityEngine.Transform::INTERNAL_set_rotation"); if (f) ((void (*)(void *, Q4 *))f)(t, &q); }
+static Q4 QMul(Q4 a, Q4 b) {
+    Q4 r = { a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y, a.w*b.y + a.y*b.w + a.z*b.x - a.x*b.z,
+             a.w*b.z + a.z*b.w + a.x*b.y - a.y*b.x, a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z };
+    return r;
+}
+static Q4 QAxis(int axis, float deg) {
+    float h = deg * (float)M_PI / 360.f, s = sinf(h);
+    Q4 q = { axis == 0 ? s : 0, axis == 1 ? s : 0, axis == 2 ? s : 0, cosf(h) };
+    return q;
+}
+
+static BOOL SafeRead(const void *addr, void *buf, size_t n) {
+    vm_size_t out = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, n, (vm_address_t)buf, &out) == KERN_SUCCESS && out == n;
+}
+static void ClassName(void *obj, char *out) {
+    out[0] = 0; void *k = NULL; const char *np = NULL; char b[16] = {0};
+    if (!obj || !SafeRead(obj, &k, 8) || !k) return;
+    if (!SafeRead((char *)k + 0x10, &np, 8) || !np) return;
+    if (!SafeRead(np, b, 15)) return;
+    strncpy(out, b, 15); out[15] = 0;
+}
+static BOOL IsBox(void *c) { char n[16]; ClassName(c, n); return !strcmp(n, "BoxCollider"); }
+static V3 BoxGet(void *c, const char *nm) { void *f = IcallAddr(nm); V3 v = {0}; if (f) ((void (*)(void *, V3 *))f)(c, &v); return v; }
+static void BoxSet(void *c, const char *nm, V3 v) { void *f = IcallAddr(nm); if (f) ((void (*)(void *, V3 *))f)(c, &v); }
+static NSString *NameOf(void *go) {
+    ICALL(f, "UnityEngine.Object::get_name"); if (!f || !go) return @"?";
+    void *s = ((void *(*)(void *))f)(go); int len = 0; unichar b[41];
+    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len <= 0 || len > 40 || !SafeRead((char *)s + 0x14, b, len * 2)) return @"?";
+    return [NSString stringWithCharacters:b length:len];
+}
+
+static void *gCollider; static BOOL gColOn = YES;
+static NSMutableArray *gUndo, *gHidden;
+typedef struct { void *t; V3 p, s; Q4 r; } Snap;
+static void Push(void *t) {
+    if (!gUndo) gUndo = [NSMutableArray array];
+    Snap s = { t, GetPos(t), GetScale(t), GetRot(t) };
+    [gUndo addObject:[NSData dataWithBytes:&s length:sizeof s]];
+    if (gUndo.count > 40) [gUndo removeObjectAtIndex:0];
+}
+
+static BOOL Pick(CGPoint p, void **outT) {
     void *cam = MainCam(); if (!cam) return NO;
     ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
-    ICALL(rc,  "UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast");
+    ICALL(rc, "UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast");
     if (!s2r || !rc) return NO;
     float sx = (float)ScreenW() / UIScreen.mainScreen.bounds.size.width;
     float sy = (float)ScreenH() / UIScreen.mainScreen.bounds.size.height;
@@ -46,30 +111,34 @@ static BOOL Pick(CGPoint p, void **outTransform) {
     ((void (*)(void *, V3 *, Ray *))s2r)(cam, &sp, &ray);
     BOOL ok = ((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -5, 0);
     if (!ok || !hit.collider) return NO;
-    *outTransform = GetTransform(hit.collider);
-    return *outTransform != NULL;
+    gCollider = hit.collider; gColOn = YES;
+    *outT = GetTransform(hit.collider);
+    return *outT != NULL;
 }
 
-static V3 GetPos(void *t)   { ICALL(f, "UnityEngine.Transform::INTERNAL_get_position"); V3 v = {0}; if (f) ((void (*)(void *, V3 *))f)(t, &v); return v; }
-static void SetPos(void *t, V3 v)   { ICALL(f, "UnityEngine.Transform::INTERNAL_set_position"); if (f) ((void (*)(void *, V3 *))f)(t, &v); }
-static V3 GetScale(void *t) { ICALL(f, "UnityEngine.Transform::INTERNAL_get_localScale"); V3 v = {1,1,1}; if (f) ((void (*)(void *, V3 *))f)(t, &v); return v; }
-static void SetScale(void *t, V3 v) { ICALL(f, "UnityEngine.Transform::INTERNAL_set_localScale"); if (f) ((void (*)(void *, V3 *))f)(t, &v); }
-
 // ---------------- UI ----------------
+static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
+static BOOL gDark;
+
+@interface OEBtn : UIButton @property (nonatomic, copy) void (^act)(void); @end
+@implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
+@interface OESld : UISlider @property (nonatomic, copy) void (^act)(float); @end
+@implementation OESld - (void)changed { if (self.act) self.act(self.value); } @end
+
 @interface OEPickLayer : UIView @end
-@interface OEPanel : UIView
-@property (nonatomic) void *sel;
-@property (nonatomic) float step;
-@property (nonatomic, strong) UILabel *info;
-@property (nonatomic, strong) OEPickLayer *pick;
+@interface OEPanel : UIView {
+    void *_sel; float _step; int _page;
+    NSMutableArray *_pages, *_colSliders, *_btns, *_labels, *_tabs;
+    UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
+}
 + (instancetype)shared;
-- (void)refresh;
+- (void)selectTransform:(void *)t;
 @end
 
 @implementation OEPickLayer
 - (void)touchesEnded:(NSSet *)t withEvent:(UIEvent *)e {
-    OEPanel *p = [OEPanel shared]; void *tr = NULL;
-    if (Pick([t.anyObject locationInView:self], &tr)) { p.sel = tr; [p refresh]; }
+    void *tr = NULL;
+    if (Pick([t.anyObject locationInView:self], &tr)) [[OEPanel shared] selectTransform:tr];
     [self removeFromSuperview];
 }
 @end
@@ -77,83 +146,270 @@ static void SetScale(void *t, V3 v) { ICALL(f, "UnityEngine.Transform::INTERNAL_
 @implementation OEPanel
 + (instancetype)shared {
     static OEPanel *m; static dispatch_once_t o;
-    dispatch_once(&o, ^{ m = [[OEPanel alloc] initWithFrame:CGRectMake(10, 60, 250, 240)]; });
+    dispatch_once(&o, ^{ m = [[OEPanel alloc] initWithFrame:CGRectMake(60, 20, 444, 300)]; });
     return m;
 }
+- (UIView *)add:(UIView *)v pg:(int)pg { [self addSubview:v]; [_pages[pg] addObject:v]; return v; }
+- (OEBtn *)btn:(NSString *)t pg:(int)pg c:(int)c r:(int)r span:(int)sp act:(void (^)(void))a {
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(60 + c * 94, 62 + r * 32, 90 * sp + 4 * (sp - 1), 28);
+    b.layer.cornerRadius = 7; b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    [b setTitle:t forState:UIControlStateNormal]; b.act = a;
+    [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    [_btns addObject:b]; [self add:b pg:pg]; return b;
+}
+- (OESld *)slider:(NSString *)name pg:(int)pg r:(int)r min:(float)mn max:(float)mx val:(float)v act:(void (^)(float))a {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(60, 62 + r * 32, 56, 28)];
+    l.text = name; l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; [_labels addObject:l]; [self add:l pg:pg];
+    OESld *s = [[OESld alloc] initWithFrame:CGRectMake(118, 62 + r * 32, 312, 28)];
+    s.minimumValue = mn; s.maximumValue = mx; s.value = v; s.act = a; s.minimumTrackTintColor = RGB(0x2B4A8B);
+    [s addTarget:s action:@selector(changed) forControlEvents:UIControlEventValueChanged];
+    [self add:s pg:pg]; return s;
+}
 - (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:f])) {
-        self.step = 0.5f;
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.9];
-        self.layer.cornerRadius = 12;
-        self.info = [[UILabel alloc] initWithFrame:CGRectMake(8, 4, 234, 40)];
-        self.info.numberOfLines = 2; self.info.font = [UIFont systemFontOfSize:11];
-        self.info.textColor = UIColor.whiteColor; self.info.text = @"Tap Select, then tap an object";
-        [self addSubview:self.info];
-        [self btn:@"Select" x:8 y:48 w:234 sel:@selector(startPick)];
-        NSArray *ax = @[@"X", @"Y", @"Z"];
-        for (int i = 0; i < 3; i++) {
-            CGFloat y = 84 + i * 34;
-            [self btn:[ax[i] stringByAppendingString:@"-"] x:8 y:y w:56 tag:i*2 sel:@selector(move:)];
-            [self btn:[ax[i] stringByAppendingString:@"+"] x:68 y:y w:56 tag:i*2+1 sel:@selector(move:)];
-        }
-        [self btn:@"Size -" x:132 y:84 w:110 sel:@selector(shrink)];
-        [self btn:@"Size +" x:132 y:118 w:110 sel:@selector(grow)];
-        [self btn:@"Step x2" x:132 y:152 w:110 sel:@selector(stepUp)];
-        [self btn:@"Step /2" x:8 y:190 w:116 sel:@selector(stepDown)];
-        [self btn:@"Close" x:132 y:190 w:110 sel:@selector(closeMe)];
-        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    if (!(self = [super initWithFrame:f])) return nil;
+    _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array];
+    _btns = [NSMutableArray array]; _labels = [NSMutableArray array]; _tabs = [NSMutableArray array];
+    for (int i = 0; i < 5; i++) [_pages addObject:[NSMutableArray array]];
+    self.layer.cornerRadius = 10; self.clipsToBounds = YES;
+    // title bar
+    _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 444, 24)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
+    _ttl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 200, 24)]; _ttl.text = @"ObjEditor"; _ttl.textColor = UIColor.whiteColor;
+    _ttl.font = [UIFont boldSystemFontOfSize:11]; [_title addSubview:_ttl];
+    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem]; x.frame = CGRectMake(414, 0, 30, 24);
+    [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
+    // sidebar
+    _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 264)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
+    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear"];
+    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*"];
+    __unsafe_unretained OEPanel *me = self;
+    for (int i = 0; i < 5; i++) {
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 4 + i * 46, 40, 40); t.layer.cornerRadius = 8;
+        UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
+        t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [_side addSubview:t]; [_tabs addObject:t];
     }
+    _info = [[UILabel alloc] initWithFrame:CGRectMake(60, 28, 376, 32)]; _info.numberOfLines = 2; _info.font = [UIFont systemFontOfSize:10];
+    [self addSubview:_info];
+    // ---- Page 0: Edit ----
+    [self btn:@"Select" pg:0 c:0 r:0 span:2 act:^{ [me startPick]; }];
+    [self btn:@"Undo" pg:0 c:2 r:0 span:1 act:^{ [me undo]; }];
+    [self btn:@"Duplicate" pg:0 c:3 r:0 span:1 act:^{ [me dup]; }];
+    NSArray *ax = @[@"X", @"Y", @"Z"];
+    for (int i = 0; i < 3; i++) {
+        int c = (i % 2) * 2, r = 1 + i / 2;
+        [self btn:[ax[i] stringByAppendingString:@"-"] pg:0 c:c r:r span:1 act:^{ [me move:i d:-1]; }];
+        [self btn:[ax[i] stringByAppendingString:@"+"] pg:0 c:c + 1 r:r span:1 act:^{ [me move:i d:1]; }];
+    }
+    [self btn:@"Size -" pg:0 c:2 r:2 span:1 act:^{ [me scale:0.9f]; }];
+    [self btn:@"Size +" pg:0 c:3 r:2 span:1 act:^{ [me scale:1.1f]; }];
+    for (int i = 0; i < 3; i++) {
+        int c = (i % 2) * 2, r = 3 + i / 2;
+        [self btn:[@"Rot " stringByAppendingString:[ax[i] stringByAppendingString:@"-"]] pg:0 c:c r:r span:1 act:^{ [me rot:i d:-1]; }];
+        [self btn:[@"Rot " stringByAppendingString:[ax[i] stringByAppendingString:@"+"]] pg:0 c:c + 1 r:r span:1 act:^{ [me rot:i d:1]; }];
+    }
+    [self btn:@"Step x2" pg:0 c:2 r:4 span:1 act:^{ [me setStep:me->_step * 2]; }];
+    [self btn:@"Step /2" pg:0 c:3 r:4 span:1 act:^{ [me setStep:me->_step / 2]; }];
+    [self btn:@"Hide" pg:0 c:0 r:5 span:1 act:^{ [me hide]; }];
+    [self btn:@"Unhide" pg:0 c:1 r:5 span:1 act:^{ [me unhide]; }];
+    [self btn:@"Delete" pg:0 c:2 r:5 span:1 act:^{ [me del]; }];
+    [self btn:@"Col on/off" pg:0 c:3 r:5 span:1 act:^{
+        ICALL(f, "UnityEngine.Collider::set_enabled");
+        if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn); }
+    }];
+    // ---- Page 1: Collider sliders ----
+    NSArray *cn = @[@"Size X", @"Size Y", @"Size Z", @"Ctr X", @"Ctr Y", @"Ctr Z"];
+    for (int i = 0; i < 6; i++) {
+        OESld *s = [self slider:cn[i] pg:1 r:i min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) val:(i < 3 ? 1.f : 0.f) act:^(float v) { [me colChanged]; }];
+        [_colSliders addObject:s];
+    }
+    // ---- Page 2: World ----
+    [self slider:@"Time" pg:2 r:0 min:0.05f max:3.f val:1.f act:^(float v) {
+        ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
+    [self slider:@"Fog" pg:2 r:1 min:0.f max:0.1f val:0.f act:^(float v) {
+        ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
+    [self slider:@"Light" pg:2 r:2 min:0.f max:2.f val:1.f act:^(float v) {
+        ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1};
+        if (f) ((void (*)(Col *))f)(&c); }];
+    for (int i = 0; i < 3; i++) {
+        int c = (i % 2) * 2, r = 3 + i / 2;
+        [self btn:[@"Cam " stringByAppendingString:[ax[i] stringByAppendingString:@"-"]] pg:2 c:c r:r span:1 act:^{ [me cam:i d:-1]; }];
+        [self btn:[@"Cam " stringByAppendingString:[ax[i] stringByAppendingString:@"+"]] pg:2 c:c + 1 r:r span:1 act:^{ [me cam:i d:1]; }];
+    }
+    [self btn:@"FPS/Pos" pg:2 c:2 r:4 span:1 act:^{ [me toggleHud]; }];
+    [self btn:@"Step x2" pg:2 c:3 r:4 span:1 act:^{ [me setStep:me->_step * 2]; }];
+    [self btn:@"Step /2" pg:2 c:0 r:5 span:1 act:^{ [me setStep:me->_step / 2]; }];
+    // ---- Page 3: Slots ----
+    for (int i = 0; i < 4; i++) {
+        [self btn:[NSString stringWithFormat:@"Save %d", i + 1] pg:3 c:i r:0 span:1 act:^{ [me saveSlot:i]; }];
+        [self btn:[NSString stringWithFormat:@"Load %d", i + 1] pg:3 c:i r:1 span:1 act:^{ [me loadSlot:i]; }];
+    }
+    // ---- Page 4: Settings ----
+    [self btn:@"Dark theme" pg:4 c:0 r:0 span:2 act:^{ gDark = !gDark; [me applyTheme]; }];
+    [self btn:@"Close menu" pg:4 c:2 r:0 span:2 act:^{ [me closeMenu]; }];
+    [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    [self applyTheme]; [self showPage:0];
     return self;
 }
-- (UIButton *)btn:(NSString *)t x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w sel:(SEL)s { return [self btn:t x:x y:y w:w tag:0 sel:s]; }
-- (UIButton *)btn:(NSString *)t x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w tag:(NSInteger)tag sel:(SEL)s {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(x, y, w, 30); b.tag = tag;
-    b.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1]; b.layer.cornerRadius = 6;
-    [b setTitle:t forState:UIControlStateNormal];
-    [b addTarget:self action:s forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:b]; return b;
+- (void)applyTheme {
+    self.backgroundColor = gDark ? RGB(0x101312) : RGB(0xDDE1EA);
+    _side.backgroundColor = gDark ? RGB(0x181B1A) : RGB(0xEEF0F7);
+    UIColor *txt = gDark ? RGB(0x9AA0AD) : RGB(0x6B7080);
+    _info.textColor = txt;
+    for (UILabel *l in _labels) l.textColor = txt;
+    for (OEBtn *b in _btns) { b.backgroundColor = gDark ? RGB(0x25262B) : RGB(0xF6F7FB); [b setTitleColor:txt forState:UIControlStateNormal]; }
+    [self styleTabs];
 }
+- (void)styleTabs {
+    for (int i = 0; i < 5; i++) {
+        OEBtn *t = _tabs[i]; BOOL on = (i == _page);
+        t.backgroundColor = on ? (gDark ? RGB(0x2A2B31) : UIColor.whiteColor) : UIColor.clearColor;
+        UIColor *c = on ? (gDark ? RGB(0xE2E5EE) : RGB(0x3A3F4E)) : RGB(0x8A90A0);
+        t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
+    }
+}
+- (void)closeMenu { [self removeFromSuperview]; }
 - (void)drag:(UIPanGestureRecognizer *)g {
     CGPoint p = [g translationInView:self.superview];
     self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
     [g setTranslation:CGPointZero inView:self.superview];
 }
-- (void)refresh {
-    if (!self.sel) { self.info.text = @"Nothing selected"; return; }
-    V3 p = GetPos(self.sel), s = GetScale(self.sel);
-    self.info.text = [NSString stringWithFormat:@"pos %.1f %.1f %.1f\nscale %.2f %.2f %.2f  step %.2f", p.x,p.y,p.z,s.x,s.y,s.z,self.step];
+- (void)showPage:(int)pg {
+    _page = pg; [self styleTabs];
+    for (int i = 0; i < 5; i++) for (UIView *v in _pages[i]) v.hidden = (i != pg);
+    if (pg == 1) [self loadCol];
+    else if (pg == 2) _info.text = @"World: time scale, fog, ambient light, free-cam (moves the main camera; the game may override it), FPS/Pos overlay.";
+    else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
+    else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
+    else [self refresh];
 }
+- (void)selectTransform:(void *)t { _sel = t; [self refresh]; }
+- (void)refresh {
+    if (_page != 0) return;
+    if (!_sel) { _info.text = @"Nothing selected. Tap Select, then tap an object."; return; }
+    V3 p = GetPos(_sel), s = GetScale(_sel);
+    _info.text = [NSString stringWithFormat:@"%@  |  pos %.2f %.2f %.2f\nscale %.2f %.2f %.2f   step %.2f", NameOf(GOOf(_sel)), p.x, p.y, p.z, s.x, s.y, s.z, _step];
+}
+- (void)setStep:(float)s { _step = s; [self refresh]; }
 - (void)startPick {
     OEPickLayer *l = [[OEPickLayer alloc] initWithFrame:self.superview.bounds];
     l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
     [self.superview insertSubview:l belowSubview:self];
 }
-- (void)move:(UIButton *)b {
-    if (!self.sel) return;
-    V3 p = GetPos(self.sel); float d = (b.tag % 2) ? self.step : -self.step;
-    switch (b.tag / 2) { case 0: p.x += d; break; case 1: p.y += d; break; default: p.z += d; }
-    SetPos(self.sel, p); [self refresh];
+- (void)move:(int)i d:(float)d {
+    if (!_sel) return; Push(_sel); V3 p = GetPos(_sel); float v = d * _step;
+    if (i == 0) p.x += v; else if (i == 1) p.y += v; else p.z += v;
+    SetPos(_sel, p); [self refresh];
 }
-- (void)grow   { [self scale:1.1f]; }
-- (void)shrink { [self scale:0.9f]; }
-- (void)scale:(float)k { if (!self.sel) return; V3 s = GetScale(self.sel); s.x*=k; s.y*=k; s.z*=k; SetScale(self.sel, s); [self refresh]; }
-- (void)stepUp   { self.step *= 2; [self refresh]; }
-- (void)stepDown { self.step /= 2; [self refresh]; }
-- (void)closeMe { [self removeFromSuperview]; }
+- (void)scale:(float)k {
+    if (!_sel) return; Push(_sel); V3 s = GetScale(_sel); s.x *= k; s.y *= k; s.z *= k; SetScale(_sel, s); [self refresh];
+}
+- (void)rot:(int)i d:(float)d {
+    if (!_sel) return; Push(_sel); SetRot(_sel, QMul(QAxis(i, d * 15.f), GetRot(_sel))); [self refresh];
+}
+- (void)undo {
+    if (!gUndo.count) return; Snap s; [gUndo.lastObject getBytes:&s length:sizeof s]; [gUndo removeLastObject];
+    SetPos(s.t, s.p); SetScale(s.t, s.s); SetRot(s.t, s.r); _sel = s.t; [self refresh];
+}
+- (void)dup {
+    if (!_sel) return; ICALL(f, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!f) return;
+    V3 p = GetPos(_sel); p.x += _step; Q4 q = GetRot(_sel);
+    ((void *(*)(void *, V3 *, Q4 *))f)(GOOf(_sel), &p, &q);
+    _info.text = @"Duplicate placed +X from the original. Tap Select on it to edit it.";
+}
+- (void)del {
+    if (!_sel) return; ICALL(f, "UnityEngine.Object::Destroy"); if (!f) return;
+    ((void (*)(void *, float))f)(GOOf(_sel), 0.f); _sel = NULL; gCollider = NULL; [self refresh];
+}
+- (void)hide {
+    if (!_sel) return; ICALL(f, "UnityEngine.GameObject::SetActive"); if (!f) return;
+    if (!gHidden) gHidden = [NSMutableArray array];
+    void *go = GOOf(_sel); [gHidden addObject:[NSValue valueWithPointer:go]];
+    ((void (*)(void *, BOOL))f)(go, NO); _sel = NULL; [self refresh];
+}
+- (void)unhide {
+    if (!gHidden.count) return; ICALL(f, "UnityEngine.GameObject::SetActive"); if (!f) return;
+    void *go = [gHidden.lastObject pointerValue]; [gHidden removeLastObject];
+    ((void (*)(void *, BOOL))f)(go, YES);
+}
+- (void)cam:(int)i d:(float)d {
+    void *t = GetTransform(MainCam()); if (!t) return;
+    V3 p = GetPos(t); float v = d * _step;
+    if (i == 0) p.x += v; else if (i == 1) p.y += v; else p.z += v;
+    SetPos(t, p);
+}
+- (void)toggleHud {
+    if (_hud) { [_dl invalidate]; _dl = nil; [_hud removeFromSuperview]; _hud = nil; return; }
+    _hud = [[UILabel alloc] initWithFrame:CGRectMake(70, 4, 300, 32)];
+    _hud.numberOfLines = 2; _hud.font = [UIFont boldSystemFontOfSize:11]; _hud.textColor = UIColor.greenColor;
+    _hud.userInteractionEnabled = NO; [self.superview addSubview:_hud];
+    _frames = 0; _last = CACurrentMediaTime();
+    _dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)]; [_dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (void)tick {
+    _frames++; CFTimeInterval now = CACurrentMediaTime();
+    if (now - _last < 0.5) return;
+    void *t = GetTransform(MainCam()); V3 p = t ? GetPos(t) : (V3){0};
+    _hud.text = [NSString stringWithFormat:@"FPS %.0f\ncam %.1f %.1f %.1f", _frames / (now - _last), p.x, p.y, p.z];
+    _frames = 0; _last = now;
+}
+- (NSString *)key:(int)i { return [NSString stringWithFormat:@"oe_slot_%d", i]; }
+- (void)saveSlot:(int)i {
+    if (!_sel) return; V3 p = GetPos(_sel), s = GetScale(_sel); Q4 r = GetRot(_sel);
+    [NSUserDefaults.standardUserDefaults setObject:@[@(p.x), @(p.y), @(p.z), @(s.x), @(s.y), @(s.z), @(r.x), @(r.y), @(r.z), @(r.w)] forKey:[self key:i]];
+    _info.text = [NSString stringWithFormat:@"Saved slot %d", i + 1];
+}
+- (void)loadSlot:(int)i {
+    NSArray *a = [NSUserDefaults.standardUserDefaults objectForKey:[self key:i]];
+    if (!_sel || a.count != 10) { _info.text = @"Select an object (Edit tab) and pick a saved slot"; return; }
+    Push(_sel);
+    V3 p = { [a[0] floatValue], [a[1] floatValue], [a[2] floatValue] }, s = { [a[3] floatValue], [a[4] floatValue], [a[5] floatValue] };
+    Q4 r = { [a[6] floatValue], [a[7] floatValue], [a[8] floatValue], [a[9] floatValue] };
+    SetPos(_sel, p); SetScale(_sel, s); SetRot(_sel, r);
+    _info.text = [NSString stringWithFormat:@"Loaded slot %d", i + 1];
+}
+- (void)loadCol {
+    char n[16]; ClassName(gCollider, n);
+    if (!gCollider) { _info.text = @"Select an object first (Edit tab)"; return; }
+    if (!IsBox(gCollider)) { _info.text = [NSString stringWithFormat:@"Collider type '%s' - need BoxCollider", n]; return; }
+    _info.text = @"BoxCollider selected: drag sliders to change size/center";
+    V3 sz = BoxGet(gCollider, "UnityEngine.BoxCollider::INTERNAL_get_size"), c = BoxGet(gCollider, "UnityEngine.BoxCollider::INTERNAL_get_center");
+    float v[6] = { sz.x, sz.y, sz.z, c.x, c.y, c.z };
+    for (int i = 0; i < 6; i++) ((UISlider *)_colSliders[i]).value = v[i];
+}
+- (void)colChanged {
+    if (!gCollider || !IsBox(gCollider)) return;
+    float v[6]; for (int i = 0; i < 6; i++) v[i] = ((UISlider *)_colSliders[i]).value;
+    V3 sz = { v[0], v[1], v[2] }, c = { v[3], v[4], v[5] };
+    BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_size", sz);
+    BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_center", c);
+}
 @end
 
 @interface OEToggle : UIView @end
 @implementation OEToggle
-- (void)touchesEnded:(NSSet *)t withEvent:(UIEvent *)e {
-    OEPanel *p = [OEPanel shared];
-    if (p.superview) [p removeFromSuperview]; else [self.superview addSubview:p];
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        UILabel *l = [[UILabel alloc] initWithFrame:self.bounds];
+        l.text = @"\U0001F480"; l.textAlignment = NSTextAlignmentCenter; l.font = [UIFont systemFontOfSize:26];
+        [self addSubview:l];
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap)]];
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    }
+    return self;
+}
+- (void)tap { OEPanel *p = [OEPanel shared]; if (p.superview) [p removeFromSuperview]; else [self.superview addSubview:p]; }
+- (void)drag:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.superview];
+    self.center = CGPointMake(self.center.x + t.x, self.center.y + t.y);
+    [g setTranslation:CGPointZero inView:self.superview];
 }
 @end
 
 %ctor {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        // Under LiveContainer the game is a loaded image, not image 0: find it by name.
         BOOL found = NO;
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char *p = _dyld_get_image_name(i);
@@ -161,8 +417,8 @@ static void SetScale(void *t, V3 v) { ICALL(f, "UnityEngine.Transform::INTERNAL_
         }
         if (!found) return;
         UIWindow *w = UIApplication.sharedApplication.windows.firstObject;
-        OEToggle *b = [[OEToggle alloc] initWithFrame:CGRectMake(10, 10, 44, 44)];
-        b.backgroundColor = [UIColor colorWithRed:0.1 green:0.5 blue:0.9 alpha:0.8]; b.layer.cornerRadius = 22;
+        OEToggle *b = [[OEToggle alloc] initWithFrame:CGRectMake(10, 10, 48, 48)];
+        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6]; b.layer.cornerRadius = 24;
         [w addSubview:b];
     });
 }

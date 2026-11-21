@@ -1,5 +1,5 @@
-// ObjEditor v9 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
-// v9: jump via ThirdPersonController.jumpHeight, infinite ammo on the selected weapon, name also saved to the keyName PlayerPref.
+// ObjEditor v10 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// v10: speed/jump are 0.1x-100x multipliers, speed uses the controller's walk/trot/run speeds, lobby rename via il2cpp reflection.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <ctype.h>
@@ -157,13 +157,14 @@ static void *FindFields(void *k, int *stride) {
     return NULL;
 }
 
-// ---- General mods ----
-// A mod is a float at [object + off]. base < 0: the object is the player itself.
-// base >= 0: the object is the pointer stored at player+base (e.g. 544 = ThirdPersonController).
-// Speed: PlayerBehavior.speedModifier @876. Jump: ThirdPersonController.jumpHeight @196 (default ~1.05).
-typedef struct { int base, off; BOOL on; float val, orig; } FMod;
-static FMod gMod[2] = { { -1,  876, NO, 0, 0 },    // 0 = speed
-                        { 544, 196, NO, 0, 0 } };  // 1 = jump height
+// ---- General mods: speed and jump are MULTIPLIERS of the original values (0.1x - 100x) ----
+// base = offset on the player of the object holding the floats (544 = ThirdPersonController).
+// Speed: walkSpeed @172, trotSpeed @176, runSpeed @180. Jump: jumpHeight @196.
+typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
+static FMod gMod[2] = {
+    { 544, 3, { 172, 176, 180 }, NO, 1, { 0, 0, 0 } },   // 0 = speed
+    { 544, 1, { 196, 0, 0 },     NO, 1, { 0, 0, 0 } },   // 1 = jump height
+};
 static BOOL gGod, gAmmo;
 static NSString *gName;
 
@@ -176,7 +177,7 @@ static NSString *gName;
 // Name: PlayerBehavior.playerNickLableScript @864 -> PlayerNick.nickname @224 (managed string)
 #define OFF_NICKSCRIPT 864
 #define OFF_NICKNAME 224
-// Ammo (BaseWeapon, from the dump): _chargerAmmo @136, _ammo @140, maxChargerAmmo @144, maxAmmo @148
+// Ammo (BaseWeapon): _chargerAmmo @136, _ammo @140, maxChargerAmmo @144, maxAmmo @148
 // Weapon lookup: player+560 = WeaponManager, +104 = slots Dictionary, valueSlots @40, count @56; WeaponSlot.weapon @40, selected @64
 #define OFF_WM 560
 #define OFF_WM_SLOTS 104
@@ -185,20 +186,26 @@ static NSString *gName;
 #define OFF_MAXCHARGER 144
 #define OFF_MAXAMMO 148
 
+static float S2M(float s) { return 0.1f * powf(1000.f, s); }                       // slider 0..1 -> 0.1x..100x
+static float M2S(float m) { m = MIN(MAX(m, 0.1f), 100.f); return log10f(m / 0.1f) / 3.f; }
+
 static void *ModObj(int base) {
     void *p = MyPlayer(); if (!p) return NULL;
-    if (base < 0) return p;
     void *c = NULL;
     return (SafeRead((char *)p + base, &c, 8) && c) ? c : NULL;
 }
-static BOOL FGet(FMod *f, float *out) {
-    void *o = ModObj(f->base); if (!o || f->off < 0) return NO;
-    return SafeRead((char *)o + f->off, out, 4);
+static BOOL FRead(FMod *f, float *out) {
+    void *o = ModObj(f->base); if (!o) return NO;
+    for (int i = 0; i < f->n; i++) if (!SafeRead((char *)o + f->off[i], &out[i], 4)) return NO;
+    return YES;
 }
-static BOOL FSet(FMod *f, float v) {
-    void *o = ModObj(f->base); float t;
-    if (!o || f->off < 0 || !SafeRead((char *)o + f->off, &t, 4)) return NO;
-    *(float *)((char *)o + f->off) = v; return YES;
+static BOOL FApply(FMod *f, float mult) {
+    void *o = ModObj(f->base); float t; if (!o) return NO;
+    for (int i = 0; i < f->n; i++) {
+        if (!SafeRead((char *)o + f->off[i], &t, 4)) return NO;
+        *(float *)((char *)o + f->off[i]) = f->orig[i] * mult;
+    }
+    return YES;
 }
 static void *PlayerAt(int off) {
     void *p = MyPlayer(); char t;
@@ -285,10 +292,119 @@ static void NameTick(void) {
     if (!cur || ![cur isEqualToString:gName]) SetNick(gName);
 }
 
+// ---- il2cpp reflection (used for the lobby, where there is no player object) ----
+static struct {
+    void *(*domain_get)(void);
+    void **(*domain_get_assemblies)(void *, size_t *);
+    void *(*assembly_get_image)(void *);
+    void *(*class_from_name)(void *, const char *, const char *);
+    void *(*class_get_fields)(void *, void **);
+    void *(*class_get_parent)(void *);
+    void *(*class_get_type)(void *);
+    void *(*class_get_method_from_name)(void *, const char *, int);
+    const char *(*class_get_name)(void *);
+    const char *(*field_get_name)(void *);
+    void *(*field_get_type)(void *);
+    int (*field_get_flags)(void *);
+    size_t (*field_get_offset)(void *);
+    int (*type_get_type)(void *);
+    void *(*type_get_object)(void *);
+    void *(*string_new)(const char *);
+    void *(*resolve_icall)(const char *);
+    BOOL ok;
+} IL;
+static BOOL ILInit(void) {
+    if (IL.ok) return YES;
+#define L(m, s) *(void **)&IL.m = dlsym(RTLD_DEFAULT, "il2cpp_" #s); if (!IL.m) return NO;
+    L(domain_get, domain_get) L(domain_get_assemblies, domain_get_assemblies) L(assembly_get_image, assembly_get_image)
+    L(class_from_name, class_from_name) L(class_get_fields, class_get_fields) L(class_get_parent, class_get_parent)
+    L(class_get_type, class_get_type) L(class_get_method_from_name, class_get_method_from_name) L(class_get_name, class_get_name)
+    L(field_get_name, field_get_name) L(field_get_type, field_get_type) L(field_get_flags, field_get_flags)
+    L(field_get_offset, field_get_offset) L(type_get_type, type_get_type) L(type_get_object, type_get_object)
+    L(string_new, string_new) L(resolve_icall, resolve_icall)
+#undef L
+    IL.ok = YES; return YES;
+}
+static void *FindClass(const char *ns, const char *name) {
+    size_t cnt = 0; void **as = IL.domain_get_assemblies(IL.domain_get(), &cnt);
+    if (!as) return NULL;
+    for (size_t i = 0; i < cnt; i++) {
+        void *img = IL.assembly_get_image(as[i]); if (!img) continue;
+        void *k = IL.class_from_name(img, ns, name); if (k) return k;
+    }
+    return NULL;
+}
+// All live (active) MonoBehaviours as a managed array; *n = count.
+static void *LiveBehaviours(long long *n) {
+    *n = 0; if (!ILInit()) return NULL;
+    static void *mb; static void *(*find)(void *);
+    if (!mb) mb = FindClass("UnityEngine", "MonoBehaviour");
+    if (!mb) return NULL;
+    if (!find) *(void **)&find = IL.resolve_icall("UnityEngine.Object::FindObjectsOfType");
+    if (!find) return NULL;
+    void *t = IL.type_get_object(IL.class_get_type(mb)); if (!t) return NULL;
+    void *arr = find(t); long long len = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 20000) return NULL;
+    *n = len; return arr;
+}
+typedef void (^StrFieldCB)(void *obj, void *klass, const char *fname, size_t off, void *strPtr);
+static void EachStringField(void *obj, StrFieldCB cb) {
+    void *k = NULL; if (!SafeRead(obj, &k, 8) || !k) return;
+    for (int depth = 0; k && depth < 10; depth++, k = IL.class_get_parent(k)) {
+        void *iter = NULL, *fi;
+        while ((fi = IL.class_get_fields(k, &iter))) {
+            if (IL.field_get_flags(fi) & 0x10) continue;                 // static
+            void *ty = IL.field_get_type(fi); if (!ty || IL.type_get_type(ty) != 14) continue;   // 14 = string
+            size_t off = IL.field_get_offset(fi); if (off > 8192) continue;
+            void *sp = NULL; if (!SafeRead((char *)obj + off, &sp, 8) || !sp) continue;
+            cb(obj, k, IL.field_get_name(fi), off, sp);
+        }
+    }
+}
+// Replaces every string field equal to one of `olds` (on any live MonoBehaviour) with newName, then calls
+// set_text / set_value so labels and inputs redraw. Returns the number of fields changed, or -1 if il2cpp reflection isn't available.
+static int LobbyRename(NSSet *olds, NSString *newName, int *objs) {
+    *objs = 0; long long n = 0; void *arr = LiveBehaviours(&n); if (!arr) return -1;
+    void *ns = IL.string_new(newName.UTF8String); if (!ns) return -1;
+    __block int hits = 0;
+    for (long long i = 0; i < n; i++) {
+        void *o = ArrAt(arr, i); if (!o) continue;
+        __block BOOL any = NO;
+        EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
+            NSString *cur = ReadMStr(sp);
+            if (!cur || ![olds containsObject:cur]) return;
+            *(void **)((char *)obj + off) = ns; hits++; any = YES;
+            NSString *f = [NSString stringWithUTF8String:fn ? fn : ""];
+            const char *setter = NULL;
+            if ([f rangeOfString:@"alue"].location != NSNotFound) setter = "set_value";
+            else if ([f rangeOfString:@"ext"].location != NSNotFound) setter = "set_text";
+            if (setter) {
+                void *mi = IL.class_get_method_from_name(k, setter, 1), *mp = NULL;
+                if (mi && SafeRead(mi, &mp, 8) && mp) ((void (*)(void *, void *, void *))mp)(obj, ns, mi);
+            }
+        });
+        if (any) (*objs)++;
+    }
+    return hits;
+}
+// Lists short string fields on live MonoBehaviours so the place the lobby keeps the name can be found.
+static NSString *LobbyDump(void) {
+    long long n = 0; void *arr = LiveBehaviours(&n); if (!arr) return nil;
+    NSMutableString *s = [NSMutableString string]; __block int lines = 0;
+    for (long long i = 0; i < n && lines < 400; i++) {
+        void *o = ArrAt(arr, i); if (!o) continue;
+        EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
+            NSString *v = ReadMStr(sp); if (!v.length || lines >= 400) return;
+            [s appendFormat:@"%s.%s = '%@'\n", IL.class_get_name(k), fn ? fn : "?", v]; lines++;
+        });
+    }
+    return s.length ? s : @"(no string fields found)\n";
+}
+
 // Runs ~10x per second so the game can't quietly put the values back.
 static void Enforce(void) {
     static int tick;
-    for (int m = 0; m < 2; m++) if (gMod[m].on && gMod[m].off >= 0) FSet(&gMod[m], gMod[m].val);
+    for (int m = 0; m < 2; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
     if (gGod) GodTick();
     if (gAmmo) AmmoTick();
     if (++tick % 10 == 0) NameTick();
@@ -587,13 +703,13 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     for (int i = 0; i < 8; i++)
         [self btn:[NSString stringWithUTF8String:kSky[i].n] pg:7 c:i % 4 r:i / 4 span:1 act:^{ [me sky:i]; }];
     [self btn:@"Reset sky + fog" pg:7 c:0 r:2 span:2 act:^{ [me skyReset]; }];
-    // ---- Page 8: General ----
-    [_mSl addObject:[self slider:@"Speed" pg:8 r:0 min:0.1f max:10.f val:1.3f act:^(float v) { [me setMod:0 value:v]; }]];
-    [_mTf addObject:[self field:@"speed" pg:8 c:0 r:1 span:1 tag:10]];
+    // ---- Page 8: General (speed and jump sliders are log-scale multipliers, 0.1x - 100x) ----
+    [_mSl addObject:[self slider:@"Speed x" pg:8 r:0 min:0 max:1 val:M2S(1) act:^(float s) { [me setMod:0 value:S2M(s)]; }]];
+    [_mTf addObject:[self field:@"speed x" pg:8 c:0 r:1 span:1 tag:10]];
     [self btn:@"Apply" pg:8 c:1 r:1 span:1 act:^{ [me applyMod:0]; }];
     [self btn:@"Reset speed" pg:8 c:2 r:1 span:2 act:^{ [me resetMod:0]; }];
-    [_mSl addObject:[self slider:@"Jump" pg:8 r:2 min:0.1f max:10.f val:1.05f act:^(float v) { [me setMod:1 value:v]; }]];
-    [_mTf addObject:[self field:@"jump" pg:8 c:0 r:3 span:1 tag:11]];
+    [_mSl addObject:[self slider:@"Jump x" pg:8 r:2 min:0 max:1 val:M2S(1) act:^(float s) { [me setMod:1 value:S2M(s)]; }]];
+    [_mTf addObject:[self field:@"jump x" pg:8 c:0 r:3 span:1 tag:11]];
     [self btn:@"Apply" pg:8 c:1 r:3 span:1 act:^{ [me applyMod:1]; }];
     [self btn:@"Reset jump" pg:8 c:2 r:3 span:2 act:^{ [me resetMod:1]; }];
     _godB = [self btn:@"God mode: off" pg:8 c:0 r:4 span:2 act:^{ [me toggleGod]; }];
@@ -601,6 +717,7 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     _nameTf = [self field:@"keyName: type a name" pg:8 c:0 r:5 span:2 tag:12];
     [self btn:@"Set name" pg:8 c:2 r:5 span:2 act:^{ [me nameApply]; }];
     [self btn:@"Copy field dump" pg:8 c:0 r:6 span:2 act:^{ [me copyDump]; }];
+    [self btn:@"Lobby strings" pg:8 c:2 r:6 span:2 act:^{ [me copyLobby]; }];
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     if (gName.length) _nameTf.text = gName;
     [self applyTheme]; [self showPage:8];
@@ -641,32 +758,34 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
     else if (pg == 5 || pg == 6) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
     else if (pg == 7) _info.text = @"Sky: a preset sets the sky background and fog color together. Raise Fog (World tab) to see fog. Reset restores the originals.";
-    else if (pg == 8) _info.text = @"General: use a slider or type a value and tap Apply. Reset restores the original. Start a mission first.";
+    else if (pg == 8) _info.text = @"General: speed/jump are multipliers (0.1x-100x) - slider or type a value + Apply. Needs a mission. Name works in the lobby too.";
     else [self refresh];
 }
-// ---- general mods ----
+// ---- general mods (multipliers of the original values) ----
 - (void)syncMod:(int)m {
-    ((UISlider *)_mSl[m]).value = gMod[m].val;
+    ((UISlider *)_mSl[m]).value = M2S(gMod[m].val);
     ((UITextField *)_mTf[m]).text = [NSString stringWithFormat:@"%.3g", gMod[m].val];
 }
 - (void)setMod:(int)m value:(float)v {
     FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed";
-    if (f->off < 0) { _info.text = [NSString stringWithFormat:@"%@: no field offset set", nm]; return; }
-    float cur; if (!FGet(f, &cur)) { _info.text = @"No player yet - start a mission first"; return; }
-    if (!f->on) { f->orig = cur; f->on = YES; }
-    f->val = v; FSet(f, v); [self syncMod:m];
-    _info.text = [NSString stringWithFormat:@"%@ set to %.3g (original %.3g)", nm, v, f->orig];
+    if (!f->on) {
+        float cur[3] = {0, 0, 0};
+        if (!FRead(f, cur)) { _info.text = @"No player yet - start a mission first"; return; }
+        memcpy(f->orig, cur, sizeof cur); f->on = YES;
+    }
+    f->val = v; FApply(f, v); [self syncMod:m];
+    _info.text = [NSString stringWithFormat:@"%@ x%.3g (original %.3g)", nm, v, f->orig[0]];
 }
 - (void)applyMod:(int)m {
     float v = [((UITextField *)_mTf[m]).text floatValue]; [self endEditing:YES];
-    if (v <= 0) { _info.text = @"Type a number above 0"; return; }
-    [self setMod:m value:MIN(v, 100.f)];
+    if (v <= 0) { _info.text = @"Type a number above 0 (max 100)"; return; }
+    [self setMod:m value:MIN(MAX(v, 0.1f), 100.f)];
 }
 - (void)resetMod:(int)m {
     FMod *f = &gMod[m]; NSString *nm = m ? @"Jump" : @"Speed"; [self endEditing:YES];
     if (!f->on) { _info.text = [NSString stringWithFormat:@"%@ is already normal", nm]; return; }
-    FSet(f, f->orig); f->on = NO; f->val = f->orig; [self syncMod:m];
-    _info.text = [NSString stringWithFormat:@"%@ reset to normal (%.3g)", nm, f->orig];
+    FApply(f, 1.f); f->on = NO; f->val = 1.f; [self syncMod:m];
+    _info.text = [NSString stringWithFormat:@"%@ reset to normal", nm];
 }
 - (void)toggleGod {
     gGod = !gGod; [_godB setTitle:(gGod ? @"God mode: on" : @"God mode: off") forState:UIControlStateNormal];
@@ -682,17 +801,36 @@ static const int kOrder[NPAGES] = { 8, 0, 1, 2, 3, 4, 5, 6, 7 };
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { _info.text = @"Type a name first"; return; }
     if (n.length > 60) n = [n substringToIndex:60];
+    // Names the game might currently be showing (used to find the lobby label/input).
+    NSMutableSet *olds = [NSMutableSet set];
+    NSString *k0 = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
+    if (k0.length) [olds addObject:k0];
+    if (gName.length) [olds addObject:gName];
+    void *pp = MyPlayer(), *pn = NULL, *oo = NULL;
+    if (pp && SafeRead((char *)pp + OFF_NICKSCRIPT, &pn, 8) && pn && SafeRead((char *)pn + OFF_NICKNAME, &oo, 8)) {
+        NSString *c = ReadMStr(oo); if (c.length) [olds addObject:c];
+    }
+    [olds removeObject:n];
     WriteKeyName(n);   // saved even with no player yet, so the game loads it next time
     gName = n;
-    NSString *err = SetNick(n);
-    if (err) { _info.text = [NSString stringWithFormat:@"keyName saved. In-game label: %@", err]; return; }
-    _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName and applied to the label (re-applied every second).", n];
+    NSString *err = SetNick(n);                      // in a mission: the label above the player
+    int objs = 0; int hits = LobbyRename(olds, n, &objs);   // lobby / menus: any string field holding the old name
+    if (hits < 0) _info.text = [NSString stringWithFormat:@"keyName saved. Label scan unavailable (il2cpp API not found). %@", err ?: @""];
+    else if (hits > 0) _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName; changed %d field(s) in %d object(s).", n, hits, objs];
+    else if (!err) _info.text = [NSString stringWithFormat:@"Name '%@' saved to keyName and applied to the in-game label.", n];
+    else _info.text = @"keyName saved, but no lobby field held the old name. Tap Lobby strings and send me the output.";
 }
 - (void)copyDump {
     int total = 0; NSString *d = Dump(&total);
     if (!d) { _info.text = @"No player yet - start a mission first"; return; }
     UIPasteboard.generalPasteboard.string = d;
     _info.text = [NSString stringWithFormat:@"Copied %d fields to the clipboard - paste them into the chat", total];
+}
+- (void)copyLobby {
+    NSString *d = LobbyDump();
+    if (!d) { _info.text = @"il2cpp reflection not available here"; return; }
+    UIPasteboard.generalPasteboard.string = d;
+    _info.text = @"Copied the string fields of all live scripts to the clipboard - paste them into the chat";
 }
 // ---- sky ----
 - (void)sky:(int)i {

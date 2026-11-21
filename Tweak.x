@@ -1,4 +1,4 @@
-// ObjEditor v3 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
+// ObjEditor v5 - in-game editor for Unity 5.3 IL2CPP (BCW 6.5.6 arm64). Offline single-player only.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -90,23 +90,30 @@ static NSString *NameOf(void *go) {
     return [NSString stringWithCharacters:b length:len];
 }
 
-// Sets the size of EVERY live BoxCollider whose GameObject is named `want` (case-insensitive, "(Clone)" ok).
-// Enumerates colliders with Physics.OverlapSphere around the camera (huge radius). Returns how many were changed.
-static int ApplyNamedBox(NSString *want, V3 sz) {
+// Hitbox groups: 0 = collidePointHead (7 boxes), 1 = collidePoint (6 boxes). Sizes are X,Y,Z.
+static const float gDef[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
+static float gSz[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
+static BOOL gAuto = YES;
+// One pass over every live collider (Physics.OverlapSphere, huge radius around the camera):
+// every BoxCollider named like a group gets that group's size. counts[g] = how many were set.
+static void ApplyBoxes(int counts[2]) {
+    counts[0] = counts[1] = 0;
     ICALL(f, "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere"); void *cam = MainCam();
-    if (!f || !cam) return 0;
+    if (!f || !cam) return;
     V3 c = GetPos(GetTransform(cam));
     void *arr = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2);
     long long len = 0;
-    if (!arr || !SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 4000) return 0;
-    NSString *w = want.lowercaseString, *wc = [w stringByAppendingString:@"(clone)"]; int n = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &len, 8) || len <= 0 || len > 4000) return;
     for (long long i = 0; i < len; i++) {
         void *col = NULL;
         if (!SafeRead((char *)arr + 0x20 + i * 8, &col, 8) || !col || !IsBox(col)) continue;
-        NSString *nm = NameOf(GOOf(col)).lowercaseString;
-        if ([nm isEqualToString:w] || [nm isEqualToString:wc]) { BoxSet(col, "UnityEngine.BoxCollider::INTERNAL_set_size", sz); n++; }
+        NSString *nm = NameOf(GOOf(col)).lowercaseString; int g = -1;
+        if ([nm isEqualToString:@"collidepointhead"] || [nm isEqualToString:@"collidepointhead(clone)"]) g = 0;
+        else if ([nm isEqualToString:@"collidepoint"] || [nm isEqualToString:@"collidepoint(clone)"]) g = 1;
+        if (g < 0) continue;
+        V3 sz = { gSz[g][0], gSz[g][1], gSz[g][2] };
+        BoxSet(col, "UnityEngine.BoxCollider::INTERNAL_set_size", sz); counts[g]++;
     }
-    return n;
 }
 
 static void *gCollider; static BOOL gColOn = YES;
@@ -119,6 +126,7 @@ static void Push(void *t) {
     if (gUndo.count > 40) [gUndo removeObjectAtIndex:0];
 }
 
+// Raycast against ALL layers (invisible barriers are often on "Ignore Raycast") and include trigger colliders.
 static BOOL Pick(CGPoint p, void **outT) {
     void *cam = MainCam(); if (!cam) return NO;
     ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
@@ -129,7 +137,7 @@ static BOOL Pick(CGPoint p, void **outT) {
     V3 sp = { p.x * sx, ScreenH() - p.y * sy, 0 };
     Ray ray; RaycastHit hit; memset(&hit, 0, sizeof hit);
     ((void (*)(void *, V3 *, Ray *))s2r)(cam, &sp, &ray);
-    BOOL ok = ((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -5, 0);
+    BOOL ok = ((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -1, 2);
     if (!ok || !hit.collider) return NO;
     gCollider = hit.collider; gColOn = YES;
     *outT = GetTransform(hit.collider);
@@ -139,7 +147,7 @@ static BOOL Pick(CGPoint p, void **outT) {
 // ---------------- UI ----------------
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 static BOOL gDark;
-#define NPAGES 6
+#define NPAGES 7
 
 @interface OEBtn : UIButton @property (nonatomic, copy) void (^act)(void); @end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
@@ -147,9 +155,9 @@ static BOOL gDark;
 @implementation OESld - (void)changed { if (self.act) self.act(self.value); } @end
 
 @interface OEPickLayer : UIView @end
-@interface OEPanel : UIView {
+@interface OEPanel : UIView <UITextFieldDelegate> {
     void *_sel; float _step; int _page;
-    NSMutableArray *_pages, *_colSliders, *_headSliders, *_btns, *_labels, *_tabs;
+    NSMutableArray *_pages, *_colSliders, *_hSl, *_hFl, *_fields, *_btns, *_labels, *_tabs;
     UILabel *_info, *_ttl, *_hud; UIView *_side, *_title; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -189,7 +197,8 @@ static BOOL gDark;
 }
 - (instancetype)initWithFrame:(CGRect)f {
     if (!(self = [super initWithFrame:f])) return nil;
-    _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array]; _headSliders = [NSMutableArray array];
+    _step = 0.5f; _pages = [NSMutableArray array]; _colSliders = [NSMutableArray array];
+    _hSl = [NSMutableArray array]; _hFl = [NSMutableArray array]; _fields = [NSMutableArray array];
     _btns = [NSMutableArray array]; _labels = [NSMutableArray array]; _tabs = [NSMutableArray array];
     for (int i = 0; i < NPAGES; i++) [_pages addObject:[NSMutableArray array]];
     self.layer.cornerRadius = 10; self.clipsToBounds = YES;
@@ -202,11 +211,11 @@ static BOOL gDark;
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
     // sidebar
     _side = [[UIView alloc] initWithFrame:CGRectMake(6, 30, 44, 264)]; _side.layer.cornerRadius = 8; [self addSubview:_side];
-    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"person.fill"];
-    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H"];
+    NSArray *sym = @[@"pencil", @"square.on.square", @"sun.max.fill", @"bookmark.fill", @"gear", @"circle.fill", @"square.fill"];
+    NSArray *fb = @[@"E", @"C", @"W", @"S", @"*", @"H", @"B"];
     __unsafe_unretained OEPanel *me = self;
     for (int i = 0; i < NPAGES; i++) {
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 4 + i * 42, 40, 38); t.layer.cornerRadius = 8;
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(2, 4 + i * 36, 40, 34); t.layer.cornerRadius = 8;
         UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
@@ -238,7 +247,8 @@ static BOOL gDark;
     [self btn:@"Delete" pg:0 c:2 r:5 span:1 act:^{ [me del]; }];
     [self btn:@"Col on/off" pg:0 c:3 r:5 span:1 act:^{
         ICALL(f, "UnityEngine.Collider::set_enabled");
-        if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn); }
+        if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn);
+            [me setInfo:(gColOn ? @"Collider ON (collides again)" : @"Collider OFF (you can walk through it)")]; }
     }];
     // ---- Page 1: Collider sliders (picked collider) ----
     NSArray *cn = @[@"Size X", @"Size Y", @"Size Z", @"Ctr X", @"Ctr Y", @"Ctr Z"];
@@ -270,16 +280,32 @@ static BOOL gDark;
     // ---- Page 4: Settings ----
     [self btn:@"Dark theme" pg:4 c:0 r:0 span:2 act:^{ gDark = !gDark; [me applyTheme]; }];
     [self btn:@"Close menu" pg:4 c:2 r:0 span:2 act:^{ [me closeMenu]; }];
-    // ---- Page 5: Hitbox (all collidePointHead boxes at once) ----
-    NSArray *hn = @[@"Head X", @"Head Y", @"Head Z"]; float hd[3] = { 0.55f, 0.5f, 0.55f };
-    for (int i = 0; i < 3; i++) {
-        OESld *s = [self slider:hn[i] pg:5 r:i min:0.1f max:55.f val:hd[i] act:^(float v) { [me headBox]; }];
-        [_headSliders addObject:s];
+    // ---- Pages 5 (Head) and 6 (Body): typed values, sliders, Apply / Reset / Auto ----
+    for (int g = 0; g < 2; g++) {
+        int pg = 5 + g; NSMutableArray *sl = [NSMutableArray array], *fl = [NSMutableArray array];
+        for (int i = 0; i < 3; i++) {
+            UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(60 + i * 94, 62, 90, 28)];
+            tf.borderStyle = UITextBorderStyleNone; tf.layer.cornerRadius = 7; tf.font = [UIFont systemFontOfSize:12];
+            tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)]; tf.leftViewMode = UITextFieldViewModeAlways;
+            tf.placeholder = ax[i]; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; tf.returnKeyType = UIReturnKeyDone;
+            tf.delegate = self; tf.tag = g; [self add:tf pg:pg]; [fl addObject:tf]; [_fields addObject:tf];
+            NSString *nm = [NSString stringWithFormat:@"%@ %@", g ? @"Body" : @"Head", ax[i]];
+            OESld *s = [self slider:nm pg:pg r:1 + i min:0.1f max:55.f val:gSz[g][i] act:^(float v) { [me sliderChanged:g]; }];
+            [sl addObject:s];
+        }
+        [_hSl addObject:sl]; [_hFl addObject:fl];
+        [self btn:@"Apply" pg:pg c:0 r:4 span:1 act:^{ [me commit:g]; }];
+        [self btn:@"Reset" pg:pg c:1 r:4 span:1 act:^{ [me reset:g]; }];
+        __block OEBtn *ab = nil;
+        ab = [self btn:@"Auto: on" pg:pg c:2 r:4 span:2 act:^{
+            gAuto = !gAuto; [ab setTitle:(gAuto ? @"Auto: on" : @"Auto: off") forState:UIControlStateNormal]; }];
+        [self syncGroup:g];
     }
     [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     [self applyTheme]; [self showPage:0];
     return self;
 }
+- (void)setInfo:(NSString *)s { _info.text = s; }
 - (void)applyTheme {
     self.backgroundColor = gDark ? RGB(0x101312) : RGB(0xDDE1EA);
     _side.backgroundColor = gDark ? RGB(0x181B1A) : RGB(0xEEF0F7);
@@ -287,6 +313,7 @@ static BOOL gDark;
     _info.textColor = txt;
     for (UILabel *l in _labels) l.textColor = txt;
     for (OEBtn *b in _btns) { b.backgroundColor = gDark ? RGB(0x25262B) : RGB(0xF6F7FB); [b setTitleColor:txt forState:UIControlStateNormal]; }
+    for (UITextField *t in _fields) { t.backgroundColor = gDark ? RGB(0x25262B) : RGB(0xF6F7FB); t.textColor = gDark ? RGB(0xE2E5EE) : RGB(0x333844); }
     [self styleTabs];
 }
 - (void)styleTabs {
@@ -297,33 +324,60 @@ static BOOL gDark;
         t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
     }
 }
-- (void)closeMenu { [self removeFromSuperview]; }
+- (void)closeMenu { [self endEditing:YES]; [self removeFromSuperview]; }
 - (void)drag:(UIPanGestureRecognizer *)g {
     CGPoint p = [g translationInView:self.superview];
     self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
     [g setTranslation:CGPointZero inView:self.superview];
 }
 - (void)showPage:(int)pg {
+    [self endEditing:YES];
     _page = pg; [self styleTabs];
     for (int i = 0; i < NPAGES; i++) for (UIView *v in _pages[i]) v.hidden = (i != pg);
     if (pg == 1) [self loadCol];
     else if (pg == 2) _info.text = @"World: time scale, fog, ambient light, free-cam (moves the main camera; the game may override it), FPS/Pos overlay.";
     else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
     else if (pg == 4) _info.text = @"Settings: switch between light and dark theme.";
-    else if (pg == 5) _info.text = @"Hitbox: sets the box size of every collidePointHead in the scene at once (offline testing). Move a slider to apply.";
+    else if (pg >= 5) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
     else [self refresh];
 }
-- (void)headBox {
-    V3 sz = { ((UISlider *)_headSliders[0]).value, ((UISlider *)_headSliders[1]).value, ((UISlider *)_headSliders[2]).value };
-    int n = ApplyNamedBox(@"collidePointHead", sz);
-    _info.text = [NSString stringWithFormat:@"Applied %.2f x %.2f x %.2f to %d head box(es)", sz.x, sz.y, sz.z, n];
+// ---- hitbox groups ----
+- (void)syncGroup:(int)g {
+    for (int i = 0; i < 3; i++) {
+        ((UISlider *)_hSl[g][i]).value = gSz[g][i];
+        ((UITextField *)_hFl[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]];
+    }
 }
+- (void)applyGroup:(int)g {
+    int c[2]; ApplyBoxes(c);
+    _info.text = [NSString stringWithFormat:@"%@: %.3g x %.3g x %.3g applied to %d box(es)", g ? @"Body" : @"Head", gSz[g][0], gSz[g][1], gSz[g][2], c[g]];
+}
+- (void)sliderChanged:(int)g {
+    for (int i = 0; i < 3; i++) {
+        gSz[g][i] = ((UISlider *)_hSl[g][i]).value;
+        ((UITextField *)_hFl[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]];
+    }
+    [self applyGroup:g];
+}
+- (void)commit:(int)g {
+    for (int i = 0; i < 3; i++) {
+        float v = [((UITextField *)_hFl[g][i]).text floatValue];
+        if (v > 0) gSz[g][i] = MIN(MAX(v, 0.01f), 200.f);
+    }
+    [self endEditing:YES]; [self syncGroup:g]; [self applyGroup:g];
+}
+- (void)reset:(int)g {
+    for (int i = 0; i < 3; i++) gSz[g][i] = gDef[g][i];
+    [self endEditing:YES]; [self syncGroup:g]; [self applyGroup:g];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)tf { [self commit:(int)tf.tag]; return YES; }
+// ---- editing ----
 - (void)selectTransform:(void *)t { _sel = t; [self refresh]; }
 - (void)refresh {
     if (_page != 0) return;
-    if (!_sel) { _info.text = @"Nothing selected. Tap Select, then tap an object."; return; }
-    V3 p = GetPos(_sel), s = GetScale(_sel);
-    _info.text = [NSString stringWithFormat:@"%@  |  pos %.2f %.2f %.2f\nscale %.2f %.2f %.2f   step %.2f", NameOf(GOOf(_sel)), p.x, p.y, p.z, s.x, s.y, s.z, _step];
+    if (!_sel) { _info.text = @"Nothing selected. Tap Select, then tap an object (invisible barriers too)."; return; }
+    V3 p = GetPos(_sel), s = GetScale(_sel); char ct[16]; ClassName(gCollider, ct);
+    _info.text = [NSString stringWithFormat:@"%@ [%s]  |  pos %.2f %.2f %.2f\nscale %.2f %.2f %.2f   step %.2f", NameOf(GOOf(_sel)), ct, p.x, p.y, p.z, s.x, s.y, s.z, _step];
 }
 - (void)setStep:(float)s { _step = s; [self refresh]; }
 - (void)startPick {
@@ -354,7 +408,9 @@ static BOOL gDark;
 }
 - (void)del {
     if (!_sel) return; ICALL(f, "UnityEngine.Object::Destroy"); if (!f) return;
-    ((void (*)(void *, float))f)(GOOf(_sel), 0.f); _sel = NULL; gCollider = NULL; [self refresh];
+    NSString *nm = NameOf(GOOf(_sel));
+    ((void (*)(void *, float))f)(GOOf(_sel), 0.f); _sel = NULL; gCollider = NULL;
+    _info.text = [NSString stringWithFormat:@"Deleted '%@' (reloads with the map)", nm];
 }
 - (void)hide {
     if (!_sel) return; ICALL(f, "UnityEngine.GameObject::SetActive"); if (!f) return;
@@ -453,5 +509,9 @@ static BOOL gDark;
         OEToggle *b = [[OEToggle alloc] initWithFrame:CGRectMake(10, 10, 48, 48)];
         b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6]; b.layer.cornerRadius = 24;
         [w addSubview:b];
+        // Auto-apply the head/body sizes to every live box, repeatedly, so new spawns are covered.
+        [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
+            if (gAuto) { int c[2]; ApplyBoxes(c); }
+        }];
     });
 }

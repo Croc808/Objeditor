@@ -1,8 +1,9 @@
-// ObjEditor v15 - in-game editor for Unity 5.3 IL2CPP (BCW 4.4.1 + 6.5.x, arm64). Offline single-player only.
+// ObjEditor v15.2 - in-game editor for Unity 5.3 IL2CPP (BCW 4.4.1 + 6.5.x, arm64). Offline single-player only.
 // v15: loads on ANY executable name (4.4.1's binary is "qwe.qwe.sdd", not "standard"); 3-finger tap opens the menu.
 //      No il2cpp_* exports are needed (4.4.1 doesn't export them): Unity icalls use real per-version address tables,
 //      the player/classes are found by scanning memory for the class name, fields are read from the runtime class tables.
-// v15.1: fixed the build error (both icall tables now share one named struct type, IcEnt).
+// v15.2: removed unverified Material (skybox texture) calls that could crash the game; Sky tab now uses only
+//        verified Camera/RenderSettings calls with safe color presets.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <ctype.h>
@@ -79,8 +80,7 @@ static void *IcallAddr(const char *n) {
         {"UnityEngine.BoxCollider::INTERNAL_set_center",0x100f4f670}, {"UnityEngine.Collider::set_enabled",0x100f4f378}, {"UnityEngine.Object::Destroy",0x1010d9318}, {"UnityEngine.Object::get_name",0x1010d9388},
         {"UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle",0x1010d92d8}, {"UnityEngine.GameObject::SetActive",0x1010da0c0}, {"UnityEngine.Time::set_timeScale",0x1010db718},
         {"UnityEngine.RenderSettings::set_fogDensity",0x1010cade4}, {"UnityEngine.RenderSettings::INTERNAL_get_fogColor",0x1010cad74}, {"UnityEngine.RenderSettings::INTERNAL_set_fogColor",0x1010cada8},
-        {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight",0x1010caeb0}, {"UnityEngine.Material::GetTexture",0x1010d4b5c}, {"UnityEngine.Material::SetTexture",0x1010d4afc},
-        {"UnityEngine.Material::HasProperty",0x1010d4d70}, {"UnityEngine.Material::get_shader",0x1010d4a04}, {"UnityEngine.Material::INTERNAL_CALL_GetColor",0x1010d4ab8},
+        {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight",0x1010caeb0},
     };
     const IcEnt *T = gV65 ? T65 : T44;
     size_t cnt = gV65 ? sizeof T65 / sizeof T65[0] : sizeof T44 / sizeof T44[0];
@@ -150,16 +150,6 @@ static long long Overlap(V3 c, void **arr) {
     void *a = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2); long long len = 0;
     if (!a || !SafeRead((char *)a + 0x18, &len, 8) || len <= 0 || len > 4000) return 0;
     *arr = a; return len;
-}
-// materials (4.4.1 table only)
-static BOOL MatAvail(void) { return IcallAddr("UnityEngine.Material::GetTexture") != NULL; }
-static BOOL MatHas(void *m, const char *p) { ICALL(f, "UnityEngine.Material::HasProperty"); void *s = FakeStr(p); return f && s && ((BOOL (*)(void *, void *))f)(m, s); }
-static void *MatTex(void *m, const char *p) { ICALL(f, "UnityEngine.Material::GetTexture"); void *s = FakeStr(p); return (f && s) ? ((void *(*)(void *, void *))f)(m, s) : NULL; }
-static void MatSetTex(void *m, const char *p, void *t) { ICALL(f, "UnityEngine.Material::SetTexture"); void *s = FakeStr(p); if (f && s) ((void (*)(void *, void *, void *))f)(m, s, t); }
-static void *MatShader(void *m) { ICALL(f, "UnityEngine.Material::get_shader"); return f ? ((void *(*)(void *))f)(m) : NULL; }
-static BOOL MatColor(void *m, const char *p, Col *out) {
-    ICALL(f, "UnityEngine.Material::INTERNAL_CALL_GetColor"); void *s = FakeStr(p);
-    if (!f || !s || !MatHas(m, p)) return NO; ((void (*)(void *, void *, Col *))f)(m, s, out); return YES;
 }
 
 // Hitbox groups: 0 = collidePointHead (7 boxes), 1 = collidePoint (6 boxes). Sizes are X,Y,Z.
@@ -619,97 +609,40 @@ static NSString *SnapDiff(NSArray *a) {
     }
     return s.length ? s : @"(nothing changed in the watched objects)\n";
 }
-// ======================= sky: the game's own skybox materials (4.4.1) / color presets (6.5.x) =======================
+// ======================= sky: safe color presets (fog follows the chosen color), with a reset ======================
 static const struct { const char *n; Col c; } kSky[8] = {
     {"Day", {0.45f, 0.70f, 1.00f, 1}}, {"Sunset", {1.00f, 0.55f, 0.30f, 1}}, {"Night", {0.03f, 0.04f, 0.12f, 1}}, {"Overcast", {0.60f, 0.65f, 0.70f, 1}},
     {"Dawn", {0.95f, 0.60f, 0.70f, 1}}, {"Toxic", {0.40f, 0.80f, 0.30f, 1}}, {"Void", {0.0f, 0.0f, 0.0f, 1}}, {"Snow", {0.90f, 0.93f, 0.97f, 1}},
 };
 static BOOL gSkySaved; static int gOrigClear; static Col gOrigBg, gOrigFog;
-static NSMutableArray *gSkies;        // game: @{m, n, s, f:[r,g,b]}   preset: @{p:idx, n, f}
-static NSMutableDictionary *gSkyOrig; // "mat|prop" -> original texture pointer
+static NSMutableArray *gSkies;        // @{p: idx, n, f:[r,g,b]}
 static int gSkyIdx = -1;
-static const char *kSkyProps[] = { "_FrontTex", "_BackTex", "_LeftTex", "_RightTex", "_UpTex", "_DownTex", "_Tex", NULL };
 static void SkySave(void) {
     if (gSkySaved) return; void *cam = MainCam(); if (!cam) return;
     gOrigClear = ClearGet(cam); gOrigBg = BgGet(cam); gOrigFog = FogGet(); gSkySaved = YES;
 }
-static void NameColor(NSString *name, float rgb[3]) {
-    NSString *l = name.lowercaseString;
-    static const struct { const char *k; float c[3]; } T[] = {
-        {"night", {0.03f, 0.04f, 0.12f}}, {"dark", {0.03f, 0.04f, 0.12f}}, {"star", {0.03f, 0.04f, 0.12f}}, {"moon", {0.03f, 0.04f, 0.12f}},
-        {"sunset", {0.95f, 0.50f, 0.30f}}, {"dusk", {0.95f, 0.50f, 0.30f}}, {"evening", {0.95f, 0.50f, 0.30f}}, {"orange", {0.95f, 0.50f, 0.30f}}, {"red", {0.85f, 0.30f, 0.25f}},
-        {"dawn", {0.95f, 0.60f, 0.70f}}, {"sunrise", {0.95f, 0.60f, 0.70f}}, {"pink", {0.95f, 0.60f, 0.70f}},
-        {"overcast", {0.60f, 0.65f, 0.70f}}, {"cloud", {0.60f, 0.65f, 0.70f}}, {"gray", {0.60f, 0.65f, 0.70f}}, {"storm", {0.45f, 0.50f, 0.55f}},
-        {"toxic", {0.40f, 0.80f, 0.30f}}, {"green", {0.40f, 0.75f, 0.35f}}, {"snow", {0.90f, 0.93f, 0.97f}}, {"white", {0.90f, 0.93f, 0.97f}},
-        {"space", {0.0f, 0.0f, 0.0f}}, {"black", {0.0f, 0.0f, 0.0f}}, {"day", {0.45f, 0.70f, 1.00f}}, {"blue", {0.40f, 0.62f, 0.95f}}, {"sky", {0.45f, 0.70f, 1.00f}},
-    };
-    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if ([l rangeOfString:[NSString stringWithUTF8String:T[i].k]].location != NSNotFound) { memcpy(rgb, T[i].c, 12); return; }
-    rgb[0] = 0.50f; rgb[1] = 0.62f; rgb[2] = 0.80f;
-}
-// Game skyboxes = live Material objects with a Skybox shader or "sky" in the name (found by a memory scan). Falls back to color presets.
 static int ScanSkies(void) {
     NSMutableArray *found = [NSMutableArray array];
-    if (MatAvail()) {
-        void *cam = MainCam(); if (cam) ObjName(GOOf(cam));          // makes sure the String class is known
-        void *mk = FindClassScan("UnityEngine", "Material");
-        if (mk && gStrKlass) {
-            uint64_t *c = malloc(sizeof(uint64_t) * 4000); int n = ScanQ((uint64_t)mk, YES, c, 4000); NSMutableSet *seen = [NSMutableSet set];
-            for (int i = 0; i < n; i++) {
-                void *m = (void *)c[i]; void *mon = NULL, *cp = PtrAt(m, 0x10); SafeRead((char *)m + 8, &mon, 8);
-                if (mon || !cp || [seen containsObject:@(c[i])]) continue;
-                char t[8]; if (SafeRead(cp, t, 8)) { int ascii = 0; for (int j = 0; j < 8; j++) if (t[j] >= 32 && t[j] < 127) ascii++; if (ascii >= 7) continue; }   // field-table false hit
-                [seen addObject:@(c[i])];
-                NSString *name = ObjName(m); void *sh = MatShader(m); NSString *shn = sh ? ObjName(sh) : @"";
-                BOOL isSky = [shn rangeOfString:@"Skybox" options:NSCaseInsensitiveSearch].location != NSNotFound || [name rangeOfString:@"sky" options:NSCaseInsensitiveSearch].location != NSNotFound;
-                if (!isSky) continue;
-                float fog[3]; Col col = {0}; BOOL got = NO;
-                const char *props[] = { "_SkyTint", "_Tint", "_TintColor", "_Color", NULL };
-                for (int p = 0; props[p] && !got; p++) got = MatColor(m, props[p], &col);
-                BOOL neutral = got && fabsf(col.r - col.g) < 0.06f && fabsf(col.g - col.b) < 0.06f;
-                if (got && !neutral) { fog[0] = MIN(col.r * 2.f, 1.f); fog[1] = MIN(col.g * 2.f, 1.f); fog[2] = MIN(col.b * 2.f, 1.f); } else NameColor(name, fog);
-                [found addObject:@{ @"m": @(c[i]), @"n": name, @"s": shn, @"f": @[@(fog[0]), @(fog[1]), @(fog[2])] }];
-            }
-            free(c);
-        }
-    }
-    if (!found.count)
-        for (int i = 0; i < 8; i++) [found addObject:@{ @"p": @(i), @"n": [NSString stringWithUTF8String:kSky[i].n], @"f": @[@(kSky[i].c.r), @(kSky[i].c.g), @(kSky[i].c.b)] }];
-    [found sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"n"] compare:b[@"n"]]; }];
-    gSkies = found; gSkyOrig = nil; return (int)found.count;
+    for (int i = 0; i < 8; i++) [found addObject:@{ @"p": @(i), @"n": [NSString stringWithUTF8String:kSky[i].n], @"f": @[@(kSky[i].c.r), @(kSky[i].c.g), @(kSky[i].c.b)] }];
+    gSkies = found; return (int)found.count;
 }
 static NSString *ApplySky(int i) {
     if (i < 0 || i >= (int)gSkies.count) return @"No such skybox";
     SkySave(); void *cam = MainCam(); if (!cam) return @"No camera yet - load into a map first";
     NSDictionary *e = gSkies[i]; NSArray *f = e[@"f"]; Col fc = { [f[0] floatValue], [f[1] floatValue], [f[2] floatValue], 1 };
-    if (e[@"p"]) { ClearSet(cam, 2); BgSet(cam, fc); FogSet(fc); gSkyIdx = i; return [NSString stringWithFormat:@"Sky %d/%d: %@ (color preset, fog matched)", i + 1, (int)gSkies.count, e[@"n"]]; }
-    if (!gSkyOrig) gSkyOrig = [NSMutableDictionary dictionary];
-    void *src = (void *)[e[@"m"] unsignedLongLongValue]; int changed = 0;
-    for (NSDictionary *t in gSkies) {                                  // copy the chosen skybox's textures onto every live skybox material
-        if (!t[@"m"]) continue; void *dst = (void *)[t[@"m"] unsignedLongLongValue];
-        for (int p = 0; kSkyProps[p]; p++) {
-            if (!MatHas(src, kSkyProps[p]) || !MatHas(dst, kSkyProps[p])) continue;
-            NSString *key = [NSString stringWithFormat:@"%llu|%s", [t[@"m"] unsignedLongLongValue], kSkyProps[p]];
-            if (!gSkyOrig[key]) gSkyOrig[key] = @((unsigned long long)MatTex(dst, kSkyProps[p]));
-            MatSetTex(dst, kSkyProps[p], MatTex(src, kSkyProps[p])); changed++;
-        }
-    }
-    ClearSet(cam, 1); FogSet(fc); gSkyIdx = i;
-    return [NSString stringWithFormat:@"Sky %d/%d: %@ (%d texture slot(s), fog %.2f %.2f %.2f)", i + 1, (int)gSkies.count, e[@"n"], changed, fc.r, fc.g, fc.b];
+    ClearSet(cam, 2); BgSet(cam, fc); FogSet(fc); gSkyIdx = i;
+    return [NSString stringWithFormat:@"Sky %d/%d: %@ (color preset, fog matched)", i + 1, (int)gSkies.count, e[@"n"]];
 }
 static NSString *SkyDefault(void) {
     if (!gSkySaved) return @"Nothing to restore yet";
     void *cam = MainCam(); if (cam) { ClearSet(cam, gOrigClear); BgSet(cam, gOrigBg); }
-    for (NSString *key in gSkyOrig) {
-        NSArray *p = [key componentsSeparatedByString:@"|"]; void *m = (void *)strtoull([p[0] UTF8String], NULL, 10);
-        MatSetTex(m, [p[1] UTF8String], (void *)[gSkyOrig[key] unsignedLongLongValue]);
-    }
     FogSet(gOrigFog); gSkyIdx = -1;
-    return @"Default skybox, background and fog restored";
+    return @"Default sky, background and fog restored";
 }
 static NSString *SkyList(void) {
     NSMutableString *s = [NSMutableString string];
     for (int i = 0; i < (int)gSkies.count; i++) { NSDictionary *e = gSkies[i]; NSArray *f = e[@"f"];
-        [s appendFormat:@"%d. %@ | %@ | fog %.2f %.2f %.2f\n", i + 1, e[@"n"], e[@"s"] ?: @"preset", [f[0] floatValue], [f[1] floatValue], [f[2] floatValue]]; }
+        [s appendFormat:@"%d. %@ (preset) | fog %.2f %.2f %.2f\n", i + 1, e[@"n"], [f[0] floatValue], [f[1] floatValue], [f[2] floatValue]]; }
     return s.length ? s : @"(no skyboxes scanned)\n";
 }
 
@@ -908,7 +841,7 @@ static const int kOrder[NPAGES] = { 8, 9, 0, 1, 2, 3, 4, 5, 6, 7 };
         [self syncGroup:g];
     }
     // ---- Page 7: Sky ----
-    _skySl = [self slider:@"Sky #" pg:7 r:0 min:1 max:2 val:1 act:^(float v) { [me skyGo:(int)lroundf(v) - 1]; }];
+    _skySl = [self slider:@"Sky #" pg:7 r:0 min:1 max:8 val:1 act:^(float v) { [me skyGo:(int)lroundf(v) - 1]; }];
     [self btn:@"< Prev" pg:7 c:0 r:1 span:1 act:^{ [me skyStep:-1]; }];
     [self btn:@"Next >" pg:7 c:1 r:1 span:1 act:^{ [me skyStep:1]; }];
     [self btn:@"Scan" pg:7 c:2 r:1 span:1 act:^{ [me skyScan]; }];
@@ -975,7 +908,7 @@ static const int kOrder[NPAGES] = { 8, 9, 0, 1, 2, 3, 4, 5, 6, 7 };
     else if (pg == 3) _info.text = @"Slots save the selected object's position/scale/rotation (kept after restart). Load applies a slot to the selected object.";
     else if (pg == 4) _info.text = @"Settings. Snap A, fire a few shots, Diff = finds where a value lives. Old name = the name the game shows now (used by Force keyName).";
     else if (pg == 5 || pg == 6) { [self syncGroup:pg - 5]; _info.text = [NSString stringWithFormat:@"%@ hitbox: type X/Y/Z then Done, or use the sliders. Reset = default size. Auto keeps newly spawned mobs in sync.", pg == 5 ? @"Head" : @"Body"]; }
-    else if (pg == 7) _info.text = gSkies.count ? [NSString stringWithFormat:@"%d skyboxes scanned. Slider / Prev / Next apply one (fog follows its color). Default restores the game's sky.", (int)gSkies.count] : @"Tap Scan to find the game's own skybox materials (load a map first).";
+    else if (pg == 7) _info.text = gSkies.count ? [NSString stringWithFormat:@"%d sky color preset(s). Slider / Prev / Next apply one (fog matches it). Default restores the real sky.", (int)gSkies.count] : @"Tap Scan to load the sky color presets.";
     else if (pg == 8) _info.text = @"General: Force keyName (top). Speed/jump are multipliers (0.1x-100x): slider, or type a value + Apply. Start a mission first.";
     else if (pg == 9) _info.text = @"Cheats: jetpack speed (x) + infinite fuel, unlock all, infinite currency (name-based, best effort - see Cheat fields).";
     else [self refresh];
@@ -1075,7 +1008,7 @@ static const int kOrder[NPAGES] = { 8, 9, 0, 1, 2, 3, 4, 5, 6, 7 };
 - (void)skyScan {
     int n = ScanSkies();
     _skySl.maximumValue = MAX(n, 2); _skySl.value = 1;
-    _info.text = [NSString stringWithFormat:@"Found %d %@. Use the slider / Prev / Next.", n, gSkies.firstObject[@"p"] ? @"color preset(s) (no game skybox materials reachable here)" : @"game skybox material(s)"];
+    _info.text = [NSString stringWithFormat:@"Loaded %d sky color preset(s). Use the slider / Prev / Next.", n];
 }
 - (void)skyGo:(int)i { if (!gSkies.count) { [self skyScan]; if (!gSkies.count) return; } _info.text = ApplySky(MIN(MAX(i, 0), (int)gSkies.count - 1)); }
 - (void)skyStep:(int)d {
@@ -1086,7 +1019,7 @@ static const int kOrder[NPAGES] = { 8, 9, 0, 1, 2, 3, 4, 5, 6, 7 };
 - (void)skyCopy {
     if (!gSkies.count) [self skyScan];
     UIPasteboard.generalPasteboard.string = SkyList();
-    _info.text = @"Copied the skybox list (name, shader, fog color) to the clipboard";
+    _info.text = @"Copied the skybox list (name, fog color) to the clipboard";
 }
 // ---- teleports ----
 - (void)tpEnemy {

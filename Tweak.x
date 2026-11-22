@@ -11,7 +11,6 @@ typedef struct { V3 origin, dir; } Ray;
 typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void *collider; } RaycastHit;
 
 static intptr_t gSlide; static int gVer; // 656 = BCW 6.5.6 ("standard"), 441 = BCW 4.4.1 ("qwe.qwe.sdd"), 0 = not recognized
-static NSString *gDiag;
 static const char *kN[32] = {
     "UnityEngine.Camera::get_main", "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay",
     "UnityEngine.Camera::INTERNAL_get_backgroundColor", "UnityEngine.Camera::INTERNAL_set_backgroundColor",
@@ -43,7 +42,7 @@ static const uintptr_t kA441[32] = {
     0x1010d9388, 0x1010d92d8, 0x1010da0c0, 0x1010db718, 0x1010cade4, 0x1010cad74, 0x1010cada8, 0x1010caeb0,
 };
 static void *IcallAddr(const char *n) {
-    if (!gVer) return NULL;   // game not recognized: never touch the game
+    if (!gVer) return NULL;
     for (int i = 0; i < 32; i++) if (!strcmp(kN[i], n)) return (void *)((gVer == 441 ? kA441[i] : kA656[i]) + gSlide);
     return NULL;
 }
@@ -313,7 +312,7 @@ static UIImage *ThumbImg(void) {
 
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
-    void *_sel; float _step; int _page; CGFloat _cy[5], _cw;
+    void *_sel; float _step; int _page; CGFloat _cy[5], _cw; NSMutableArray *_pages;
     NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }

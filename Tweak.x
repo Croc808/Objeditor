@@ -1,6 +1,6 @@
-// ObjEditor v11 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v13 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v11: build fix (removed unused S2M that failed under -Werror). Rapid fire / no spread / super spread / one shot added.
+// v13: new toggles in the middle of General, Logs tab, keyName setter fixed on 6.5.6, anti-freeze/snow best-effort on 4.4.1.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -96,9 +96,12 @@ static BOOL ObjIs(void *o, const char *n) { void *k = NULL; return o && SafeRead
 static BOOL IsBox(void *c) { char n[16]; ClassName(c, n); return !strcmp(n, "BoxCollider"); }
 static V3 BoxGet(void *c, const char *nm) { void *f = IcallAddr(nm); V3 v = {0}; if (f) ((void (*)(void *, V3 *))f)(c, &v); return v; }
 static void BoxSet(void *c, const char *nm, V3 v) { void *f = IcallAddr(nm); if (f) ((void (*)(void *, V3 *))f)(c, &v); }
+static void *NameStrOf(void *go) {
+    ICALL(f, "UnityEngine.Object::get_name"); if (!f || !go) return NULL;
+    return ((void *(*)(void *))f)(go);
+}
 static NSString *NameOf(void *go) {
-    ICALL(f, "UnityEngine.Object::get_name"); if (!f || !go) return @"?";
-    void *s = ((void *(*)(void *))f)(go); int len = 0; unichar b[41];
+    void *s = NameStrOf(go); int len = 0; unichar b[41];
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len <= 0 || len > 40 || !SafeRead((char *)s + 0x14, b, len * 2)) return @"?";
     return [NSString stringWithCharacters:b length:len];
 }
@@ -136,20 +139,25 @@ static void ApplyBoxes(int counts[2]) {
     }
 }
 
-static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth; } L;
+static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin; } L;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
+static BOOL gAntiFreeze, gAntiSnow, gNoFall;
 static NSString *gName;
 static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
         L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
+        L.wBul = -1; L.wCBul = -1; L.fallMin = -1;
     } else {
         L.pTC = 544; L.pWM = 560; L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
         L.hp = 124; L.maxhp = 136; L.armor = 140; L.maxarmor = 152; L.immortal = 168; L.wmSlots = 104; L.ch = 136; L.am = 140; L.mch = 144; L.mam = 148;
         L.wDmg = 188; L.wTbs = 248; L.wSpread = 212; L.wMin = 216; L.wMax = 224; L.wGrowth = 232;
+        L.wBul = 260;     // BaseWeapon.bulletInOneShoot
+        L.wCBul = 400;    // BaseWeapon.cBulletInOneShoot (live copy used by the shoot code)
+        L.fallMin = 320;  // ThirdPersonController.minHighForDamage
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -209,10 +217,20 @@ static void *MyPlayer(void) {
     }
     return NULL;
 }
+// String class pointer. 4.4.1: from the type table. 6.5.6: taken from a live managed string (a GameObject name), so no il2cpp API is needed.
+static void *StrKlass(void) {
+    static void *k656;
+    if (gVer == 441) return KlassAt(1);
+    if (k656) return k656;
+    void *p = MyPlayer(); if (!p) return NULL;
+    void *s = NameStrOf(GOOf(p)), *k = NULL;
+    if (!s || !SafeRead(s, &k, 8) || !k || !KIs(k, "String")) return NULL;
+    k656 = k; return k;
+}
 static void *FakeStr(NSString *s) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
     NSValue *v = cache[s]; if (v) return v.pointerValue;
-    void *sk = KlassAt(1); NSUInteger n = s.length; if (!sk || n > 200) return NULL;
+    void *sk = StrKlass(); NSUInteger n = s.length; if (!sk || n > 200) return NULL;
     unsigned char *m = (unsigned char *)calloc(1, 0x14 + (n + 1) * 2);
     *(void **)m = sk; *(int *)(m + 0x10) = (int)n; [s getCharacters:(unichar *)(m + 0x14) range:NSMakeRange(0, n)];
     cache[s] = [NSValue valueWithPointer:m]; return m;
@@ -226,6 +244,8 @@ static void SaveFloatSet(void *o, float v) { ((void (*)(void *, float, void *))G
 
 #define OFF_JBFUEL 48
 #define K_CASH_VALUE 999999999
+#define AMMO_LOCK 999
+#define RAPID_BULLETS 300
 
 static void *ModObj(int base) {
     void *p = MyPlayer(); if (!p) return NULL;
@@ -280,37 +300,74 @@ static void UnlockTick(void) {
     for (size_t i = 0; i < sizeof kUnlock / sizeof kUnlock[0]; i++) StorageSetInt(kUnlock[i], 1);
 }
 
+// ---- Anti-freeze / anti-snow: WeaponEffectWatcher immunity flags; No fall damage: ThirdPersonController.minHighForDamage ----
+// 6.5.6 watcher layout (from metadata): humanoid @0x48, playerBehavior @0x50, currentEffects @0x58, then bools fire/electro/freeze/stun/toxic @0x60..0x64.
+// 4.4.1: the same layout is assumed RELATIVE to the back-pointer to the player (best effort - found at runtime and sanity-checked).
+static BOOL gImmunBad;
+static int gWFreeze = -1, gWStun = -1;
+static void *FindWatcher(void *p) {
+    for (int off = 96; off <= 400; off += 8) {
+        void *w = NULL;
+        if (!SafeRead((char *)p + off, &w, 8) || !w || !ObjIs(w, "WeaponEffectWatcher")) continue;
+        int last = -1;
+        for (int o = 0x20; o <= 0x90; o += 8) { void *b = NULL; if (SafeRead((char *)w + o, &b, 8) && b == p) last = o; }
+        if (last < 0) { gImmunBad = YES; return NULL; }
+        unsigned char f = 9, s = 9;
+        int fo = (gVer == 656) ? 0x62 : last + 0x12, so = (gVer == 656) ? 0x63 : last + 0x13;
+        if (!SafeRead((char *)w + fo, &f, 1) || !SafeRead((char *)w + so, &s, 1) || f > 1 || s > 1) { gImmunBad = YES; return NULL; }
+        gWFreeze = fo; gWStun = so; gImmunBad = NO; return w;
+    }
+    return NULL;
+}
+static void ImmunTick(void) {
+    static void *wo; static unsigned char of, os; static BOOL af, as;
+    if (!gAntiFreeze && !gAntiSnow && !af && !as) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *w = FindWatcher(p); if (!w) return;
+    if (w != wo) { wo = w; af = as = NO; of = os = 0; SafeRead((char *)w + gWFreeze, &of, 1); SafeRead((char *)w + gWStun, &os, 1); }
+    unsigned char *pf = (unsigned char *)w + gWFreeze, *ps = (unsigned char *)w + gWStun;
+    if (gAntiFreeze) { *pf = 1; af = YES; } else if (af) { *pf = of; af = NO; }
+    if (gAntiSnow) { *ps = 1; as = YES; } else if (as) { *ps = os; as = NO; }
+}
+static void NoFallTick(void) {
+    static void *obj; static float orig = 3.f; static BOOL applied;
+    if (L.fallMin < 0) return;
+    if (!gNoFall && !applied) return;
+    void *tc = ModObj(L.pTC); if (!tc) return;
+    float cur = 0; if (!SafeRead((char *)tc + L.fallMin, &cur, 4)) return;
+    if (tc != obj) { obj = tc; applied = NO; if (cur == cur && cur >= 0 && cur < 1e8f) orig = cur; }
+    float *pv = (float *)((char *)tc + L.fallMin);
+    if (gNoFall) { if (cur != 1e9f) *pv = 1e9f; applied = YES; }
+    else if (applied) { *pv = orig; applied = NO; }
+}
+
 static int WeaponSlots(void **vals) {
     void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
     if (!p || !SafeRead((char *)p + L.pWM, &wm, 8) || !wm || !SafeRead((char *)wm + L.wmSlots, &dict, 8) || !dict ||
         !SafeRead((char *)dict + 40, &v, 8) || !v || !SafeRead((char *)dict + 56, &n, 4) || n <= 0 || n > 16) return 0;
     *vals = v; return n;
 }
-static void AmmoFill(void *w) {
-    int mc = 0, ma = 0, t = 0;
-    if (SafeRead((char *)w + L.mch, &mc, 4) && mc > 0 && mc < 100000 && SafeRead((char *)w + L.ch, &t, 4)) *(int *)((char *)w + L.ch) = mc;
-    if (SafeRead((char *)w + L.mam, &ma, 4) && ma > 0 && ma < 100000 && SafeRead((char *)w + L.am, &t, 4)) *(int *)((char *)w + L.am) = ma;
-}
-static void AmmoTick(void) {
-    void *vals = NULL; int n = WeaponSlots(&vals);
-    for (int i = 0; i < n; i++) {
-        void *slot = ArrAt(vals, i), *w = NULL;
-        if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoFill(w);
-    }
-}
 
-typedef struct { float o[6]; int applied; } WSave;
+// applied bits: 1 = one shot, 2 = rapid rate, 4 = spread, 8 = rapid bullets, 16 = ammo lock
+typedef struct { float o[6]; int applied; int bo[2]; int ao[2]; } WSave;
 static NSMutableDictionary *gWSave;
-static void WRead(void *w, float *o) {
+static void WRead(void *w, WSave *z) {
     int offs[6] = { L.wDmg, L.wTbs, L.wSpread, L.wMin, L.wMax, L.wGrowth };
-    for (int i = 0; i < 6; i++) { o[i] = 0; SafeRead((char *)w + offs[i], &o[i], 4); }
+    for (int i = 0; i < 6; i++) { z->o[i] = 0; SafeRead((char *)w + offs[i], &z->o[i], 4); }
+    z->bo[0] = z->bo[1] = 0;
+    if (L.wBul > 0) { SafeRead((char *)w + L.wBul, &z->bo[0], 4); SafeRead((char *)w + L.wCBul, &z->bo[1], 4); }
+    z->ao[0] = z->ao[1] = 0;
+    SafeRead((char *)w + L.mch, &z->ao[0], 4); SafeRead((char *)w + L.mam, &z->ao[1], 4);
 }
 static void WPut(void *w, int idx, float v) {
     int offs[6] = { L.wDmg, L.wTbs, L.wSpread, L.wMin, L.wMax, L.wGrowth }; float t;
     if (SafeRead((char *)w + offs[idx], &t, 4)) *(float *)((char *)w + offs[idx]) = v;
 }
+static void WPutI(void *w, int off, int v) {
+    int t; if (off > 0 && SafeRead((char *)w + off, &t, 4)) *(int *)((char *)w + off) = v;
+}
 static void WeaponModsTick(void) {
-    BOOL any = gRapid || gNoSpread || gSuperSpread || gOneShot;
+    BOOL any = gRapid || gNoSpread || gSuperSpread || gOneShot || gAmmo;
     if (!gWSave) gWSave = [NSMutableDictionary dictionary];
     if (!any && !gWSave.count) return;
     void *vals = NULL; int n = WeaponSlots(&vals);
@@ -319,7 +376,7 @@ static void WeaponModsTick(void) {
         if (!slot || !SafeRead((char *)slot + 40, &w, 8) || !w) continue;
         NSValue *key = [NSValue valueWithPointer:w];
         NSMutableData *d = gWSave[key]; WSave *sv = d ? (WSave *)d.mutableBytes : NULL;
-        if (!sv && any) { WSave z; memset(&z, 0, sizeof z); WRead(w, z.o); d = [NSMutableData dataWithBytes:&z length:sizeof z]; gWSave[key] = d; sv = (WSave *)d.mutableBytes; }
+        if (!sv && any) { WSave z; memset(&z, 0, sizeof z); WRead(w, &z); d = [NSMutableData dataWithBytes:&z length:sizeof z]; gWSave[key] = d; sv = (WSave *)d.mutableBytes; }
         if (!sv) continue;
         if (gOneShot) { WPut(w, 0, 99999999.f); sv->applied |= 1; }
         else if (sv->applied & 1) { WPut(w, 0, sv->o[0]); sv->applied &= ~1; }
@@ -329,26 +386,32 @@ static void WeaponModsTick(void) {
             float v = gNoSpread ? 0.f : 30.f;
             WPut(w, 2, v); WPut(w, 3, v); WPut(w, 4, v); WPut(w, 5, 0.f); sv->applied |= 4;
         } else if (sv->applied & 4) { for (int k = 2; k < 6; k++) WPut(w, k, sv->o[k]); sv->applied &= ~4; }
+        if (gRapid && L.wBul > 0 && sv->bo[0] > 0 && sv->bo[0] < 1000) { WPutI(w, L.wBul, RAPID_BULLETS); WPutI(w, L.wCBul, RAPID_BULLETS); sv->applied |= 8; }
+        else if (sv->applied & 8) { WPutI(w, L.wBul, sv->bo[0]); WPutI(w, L.wCBul, sv->bo[1]); sv->applied &= ~8; }
+        if (gAmmo) {
+            if (sv->ao[0] > 0) { WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK); }
+            if (sv->ao[1] > 0) { WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK); }
+            sv->applied |= 16;
+        } else if (sv->applied & 16) {
+            int c = 0;
+            if (sv->ao[0] > 0) { WPutI(w, L.mch, sv->ao[0]); if (SafeRead((char *)w + L.ch, &c, 4) && c > sv->ao[0]) WPutI(w, L.ch, sv->ao[0]); }
+            if (sv->ao[1] > 0) { WPutI(w, L.mam, sv->ao[1]); if (SafeRead((char *)w + L.am, &c, 4) && c > sv->ao[1]) WPutI(w, L.am, sv->ao[1]); }
+            sv->applied &= ~16;
+        }
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
-static void FastTick(void) { if (gAmmo) AmmoTick(); WeaponModsTick(); }
+static void FastTick(void) { WeaponModsTick(); }
 
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
-static void *NewStr(NSString *n) {
-    if (gVer == 656) {
-        static void *(*snew)(const char *); static BOOL tried;
-        if (!tried) { tried = YES; snew = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new"); }
-        return snew ? snew(n.UTF8String) : NULL;
-    }
-    return FakeStr(n);
-}
+static void *NewStr(NSString *n) { return FakeStr(n); }
+// Writes the name string into the live player. 6.5.6: PlayerBehavior+864 -> name object, string at +224. 4.4.1: PlayerBehavior+416.
 static NSString *SetNick(NSString *n) {
     void *p = MyPlayer(); if (!p) return @"no player yet";
-    void *s = NewStr(n); if (!s) return @"string allocator not found yet";
+    void *s = NewStr(n); if (!s) return @"string class not found yet";
     if (gVer == 441) { *(void **)((char *)p + L.pNick) = s; return nil; }
     void *pn = NULL;
     if (!SafeRead((char *)p + 864, &pn, 8) || !pn) return @"no name object yet";
@@ -359,16 +422,25 @@ static void Enforce(void) {
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
     if (gGod) GodTick();
     if (gJet) JetTick();
+    NoFallTick();
+    ImmunTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
-    if (gName.length && tick % 10 == 0) {
+    if (gName.length && tick % 5 == 0) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if (![[d stringForKey:@"keyName"] isEqualToString:gName]) { [d setObject:gName forKey:@"keyName"]; }
         void *p = MyPlayer(), *s = NULL, *pn = NULL;
         if (p && gVer == 441 && SafeRead((char *)p + L.pNick, &s, 8)) { NSString *cur = ReadMStr(s); if (!cur || ![cur isEqualToString:gName]) SetNick(gName); }
         else if (p && gVer == 656 && SafeRead((char *)p + 864, &pn, 8) && pn && SafeRead((char *)pn + 224, &s, 8)) { NSString *cur = ReadMStr(s); if (!cur || ![cur isEqualToString:gName]) SetNick(gName); }
     }
+}
+static NSString *NewMsg(NSString *n, BOOL on) {
+    if (!on) return [n stringByAppendingString:@" OFF"];
+    if ([n hasPrefix:@"No fall"] && L.fallMin < 0) return @"No fall damage: not mapped for 4.4.1 yet";
+    if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
+    if (gImmunBad && ![n hasPrefix:@"No fall"]) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
+    return [n stringByAppendingString:@" ON"];
 }
 
 static const struct { const char *n; Col c; } kSky[5] = {
@@ -485,10 +557,11 @@ static UIImage *ThumbImg(void) {
 }
 @end
 
+#define NPAGES 6
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
-    void *_sel; float _step; int _page; CGFloat _cy[5], _cw;
-    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks;
+    void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
+    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UITextField *_nameTf; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -519,7 +592,7 @@ static UIImage *ThumbImg(void) {
     _step = 0.5f; _scrolls = [NSMutableArray array]; _tracks = [NSMutableArray array]; _thumbs = [NSMutableArray array]; _tabs = [NSMutableArray array];
     _boxes = [NSMutableArray array]; _texts = [NSMutableArray array]; _checks = [NSMutableArray array]; _sliders = [NSMutableArray array];
     _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _hTf = [NSMutableArray array];
-    _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array];
+    _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array]; _logLabels = [NSMutableArray array];
     self.layer.cornerRadius = 12; self.clipsToBounds = YES;
     CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
     _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, th)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
@@ -530,11 +603,11 @@ static UIImage *ThumbImg(void) {
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
     [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     _side = [[UIView alloc] initWithFrame:CGRectMake(8, th + 8, sw, H - th - 16)]; _side.layer.cornerRadius = 12; [self addSubview:_side];
-    NSArray *sym = @[@"person.fill", @"lock.fill", @"car.fill", @"tray.full.fill", @"gear"]; NSArray *fb = @[@"G", @"E", @"H", @"W", @"*"];
+    NSArray *sym = @[@"person.fill", @"lock.fill", @"car.fill", @"tray.full.fill", @"gear", @"list.bullet.rectangle"]; NSArray *fb = @[@"G", @"E", @"H", @"W", @"*", @"L"];
     __unsafe_unretained OEPanel *me = self;
-    CGFloat tb = sw - 10;
-    for (int i = 0; i < 5; i++) {
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(5, 8 + i * (tb + 10), tb, tb); t.layer.cornerRadius = 10;
+    CGFloat tb = MIN(sw - 10, (H - th - 16 - 16) / NPAGES - 8);
+    for (int i = 0; i < NPAGES; i++) {
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(5, 8 + i * (tb + 8), tb, tb); t.layer.cornerRadius = 10;
         UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
@@ -542,7 +615,7 @@ static UIImage *ThumbImg(void) {
     }
     CGFloat x0 = 8 + sw + 10, y0 = th + 8, cw = W - x0 - 8, ch = H - th - 16;
     _cw = cw - 24;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < NPAGES; i++) {
         UIScrollView *sv = [[UIScrollView alloc] initWithFrame:CGRectMake(x0, y0, cw - 20, ch)];
         sv.showsVerticalScrollIndicator = NO; sv.delegate = self; sv.alwaysBounceVertical = YES; [self addSubview:sv]; [_scrolls addObject:sv];
         UIView *tr = [[UIView alloc] initWithFrame:CGRectMake(x0 + cw - 16, y0, 16, ch)]; tr.layer.cornerRadius = 8; [self addSubview:tr]; [_tracks addObject:tr];
@@ -551,23 +624,27 @@ static UIImage *ThumbImg(void) {
     }
     NSArray *ax = @[@"X", @"Y", @"Z"];
     [self nameRowPg:0];
-    [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
+    [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. No fall damage and 300-bullet rapid fire are 6.5.6 only. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
     [self action:@"Reset jump" pg:0 act:^{ [me resetMod:1]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
-    [self check:@"Infinite ammo (every weapon stays full)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
-    [self check:@"Rapid fire (fast bullet shooting)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
+    [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
+    [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
+    // ---- NEW toggles, middle of the General tab ----
+    [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
+    [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
+    [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
     [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
     [self check:@"Infinite currency (cash + gold)" pg:0 on:NO act:^(BOOL on) { [me setCash:on]; }];
     [self check:@"Unlock all weapons (experimental)" pg:0 on:NO act:^(BOOL on) { [me setUnlock:on]; }];
-    [self slider:@"Time Scale" pg:0 min:0.05f max:3.f def:1.f tmax:10.f act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
+    [self slider:@"Time Scale (0.1x - 10x)" pg:0 min:0.1f max:10.f def:1.f tmax:10.f log:YES act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
         ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1}; if (f) ((void (*)(Col *))f)(&c); }];
@@ -636,9 +713,30 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:3 act:^{ [me loadSlot:i]; }];
     [self check:@"Dark theme" pg:4 on:NO act:^(BOOL on) { gDark = on; [me applyTheme]; }];
     [self action:@"Close menu" pg:4 act:^{ [me closeMenu]; }];
+    // Logs tab (page 5): blue = enabled, red = disabled
+    [self action:@"Clear log" pg:5 act:^{ [me clearLog]; }];
+    _logStart = _cy[5];
     if (gName.length) _nameTf.text = gName;
     [self applyTheme]; [self showPage:0];
     return self;
+}
+- (void)addLog:(NSString *)t on:(BOOL)on {
+    static NSDateFormatter *df; if (!df) { df = [NSDateFormatter new]; df.dateFormat = @"HH:mm:ss"; }
+    UIScrollView *sv = _scrolls[5];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, _cy[5], _cw - 4, 18)];
+    l.text = [NSString stringWithFormat:@"[%@]  %@  %@", [df stringFromDate:[NSDate date]], on ? @"ENABLED" : @"DISABLED", t];
+    l.textColor = on ? RGB(0x2F6BFF) : RGB(0xE03434);
+    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6;
+    [sv addSubview:l]; [_logLabels addObject:l];
+    _cy[5] += 20; sv.contentSize = CGSizeMake(_cw, _cy[5] + 8);
+    CGFloat over = sv.contentSize.height - sv.bounds.size.height;
+    if (over > 0) [sv setContentOffset:CGPointMake(0, over) animated:NO];
+    [self updBar:5];
+}
+- (void)clearLog {
+    for (UILabel *l in _logLabels) [l removeFromSuperview];
+    [_logLabels removeAllObjects];
+    UIScrollView *sv = _scrolls[5]; _cy[5] = _logStart; sv.contentSize = CGSizeMake(_cw, _cy[5] + 8); [self updBar:5];
 }
 - (OEBtn *)rowWithTitle:(NSString *)t pg:(int)pg on:(BOOL)on {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
@@ -657,7 +755,8 @@ static UIImage *ThumbImg(void) {
 - (OEBtn *)check:(NSString *)t pg:(int)pg on:(BOOL)on act:(void (^)(BOOL))a {
     OEBtn *b = [self rowWithTitle:t pg:pg on:on];
     __unsafe_unretained OEBtn *wb = b; __unsafe_unretained OEPanel *me = self;
-    b.act = ^{ wb.selected = !wb.selected; [me styleCheck:wb]; if (a) a(wb.selected); };
+    NSString *title = [t copy];
+    b.act = ^{ wb.selected = !wb.selected; [me styleCheck:wb]; if (a) a(wb.selected); [me addLog:title on:wb.selected]; };
     return b;
 }
 - (OEBtn *)action:(NSString *)t pg:(int)pg act:(void (^)(void))a {
@@ -678,9 +777,9 @@ static UIImage *ThumbImg(void) {
 - (void)endRow:(int)pg { UIScrollView *sv = _scrolls[pg]; _cy[pg] += 40; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8); }
 - (void)note:(NSString *)t pg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 40)]; l.text = t; l.numberOfLines = 3;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 52)]; l.text = t; l.numberOfLines = 4;
     l.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium]; [sv addSubview:l]; [_texts addObject:l];
-    _cy[pg] = y + 44; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    _cy[pg] = y + 56; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
 - (OESldRow *)slider:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm act:(void (^)(float))a {
     return [self slider:t pg:pg min:mn max:mx def:d tmax:tm log:NO act:a];
@@ -696,7 +795,7 @@ static UIImage *ThumbImg(void) {
 }
 - (void)nameRowPg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Force set keyName (saved, and re-applied every second)";
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Force set keyName (saved, and re-applied every 0.5 s)";
     l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
     UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(0, y + 18, _cw - 96, 30)];
     tf.layer.cornerRadius = 8; tf.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]; tf.placeholder = @"type a name";
@@ -753,7 +852,7 @@ static UIImage *ThumbImg(void) {
     [self styleTabs];
 }
 - (void)styleTabs {
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < NPAGES; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
         t.backgroundColor = on ? cSel() : UIColor.clearColor;
         UIColor *c = on ? (gDark ? RGB(0xE2E5EE) : RGB(0x3A3F4E)) : RGB(0x8A90A0);
@@ -771,7 +870,7 @@ static UIImage *ThumbImg(void) {
 - (void)scrollViewDidScroll:(UIScrollView *)sv { NSUInteger i = [_scrolls indexOfObject:sv]; if (i != NSNotFound) [self updBar:(int)i]; }
 - (void)showPage:(int)pg {
     [self endEditing:YES]; _page = pg; [self styleTabs];
-    for (int i = 0; i < 5; i++) { ((UIView *)_scrolls[i]).hidden = (i != pg); ((UIView *)_tracks[i]).hidden = (i != pg); }
+    for (int i = 0; i < NPAGES; i++) { ((UIView *)_scrolls[i]).hidden = (i != pg); ((UIView *)_tracks[i]).hidden = (i != pg); }
     [self updBar:pg];
 }
 - (void)setInfo:(NSString *)s { _ttl.text = s; _editInfo.text = s; }
@@ -787,7 +886,8 @@ static UIImage *ThumbImg(void) {
     if (n.length > 60) n = [n substringToIndex:60];
     WriteKeyName(n); gName = n;
     NSString *err = SetNick(n);
-    [self setInfo:err ? [NSString stringWithFormat:@"keyName '%@' saved and will be kept (%@)", n, err] : [NSString stringWithFormat:@"keyName '%@' saved, and applied to your live player", n]];
+    [self setInfo:err ? [NSString stringWithFormat:@"keyName '%@' saved and will be forced as soon as possible (%@)", n, err] : [NSString stringWithFormat:@"keyName '%@' saved, and forced onto your live player", n]];
+    [self addLog:[NSString stringWithFormat:@"keyName forced to '%@'", n] on:YES];
 }
 - (void)setMod:(int)m value:(float)v {
     FMod *f = &gMod[m]; NSString *nm = m == 2 ? @"Jetpack speed" : (m ? @"Jump" : @"Speed");
@@ -811,10 +911,13 @@ static UIImage *ThumbImg(void) {
     [self setInfo:on ? (MyPlayer() ? @"God mode ON" : @"God mode ON - starts once a mission is running") : @"God mode OFF"];
 }
 - (void)setAmmo:(BOOL)on {
-    gAmmo = on; if (on) AmmoTick();
-    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (all weapons)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF"];
+    gAmmo = on; WeaponModsTick();
+    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 999)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
 }
-- (void)setRapid:(BOOL)on { gRapid = on; WeaponModsTick(); [self setInfo:on ? (MyPlayer() ? @"Rapid fire ON" : @"Rapid fire ON - starts once a mission is running") : @"Rapid fire OFF (original fire rate restored)"]; }
+- (void)setRapid:(BOOL)on {
+    gRapid = on; WeaponModsTick();
+    [self setInfo:on ? (MyPlayer() ? (gVer == 656 ? @"Rapid fire ON (300 bullets per shot)" : @"Rapid fire ON (300-bullet shots are 6.5.6 only)") : @"Rapid fire ON - starts once a mission is running") : @"Rapid fire OFF (original fire rate and bullets restored)"];
+}
 - (void)setNoSpread:(BOOL)on {
     gNoSpread = on; if (on) { gSuperSpread = NO; _superB.selected = NO; [self styleCheck:_superB]; }
     WeaponModsTick(); [self setInfo:on ? (MyPlayer() ? @"No spread ON" : @"No spread ON - starts once a mission is running") : @"No spread OFF (original spread restored)"];
@@ -824,6 +927,9 @@ static UIImage *ThumbImg(void) {
     WeaponModsTick(); [self setInfo:on ? (MyPlayer() ? @"Super spread ON" : @"Super spread ON - starts once a mission is running") : @"Super spread OFF (original spread restored)"];
 }
 - (void)setOneShot:(BOOL)on { gOneShot = on; WeaponModsTick(); [self setInfo:on ? (MyPlayer() ? @"One shot ON (99999999 damage)" : @"One shot ON - starts once a mission is running") : @"One shot OFF (original damage restored)"]; }
+- (void)setAntiFreeze:(BOOL)on { gAntiFreeze = on; ImmunTick(); [self setInfo:NewMsg(@"Anti-freeze", on)]; }
+- (void)setAntiSnow:(BOOL)on { gAntiSnow = on; ImmunTick(); [self setInfo:NewMsg(@"Anti-snow", on)]; }
+- (void)setNoFall:(BOOL)on { gNoFall = on; NoFallTick(); [self setInfo:NewMsg(@"No fall damage", on)]; }
 - (void)setJet:(BOOL)on {
     gJet = on; if (on) JetTick();
     [self setInfo:on ? (gVer == 441 ? @"Infinite jetpack ON (needs a jetpack equipped)" : @"Infinite jetpack is 4.4.1 only") : @"Infinite jetpack OFF"];

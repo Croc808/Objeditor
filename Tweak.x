@@ -2,6 +2,7 @@
 // v15: loads on ANY executable name (4.4.1's binary is "qwe.qwe.sdd", not "standard"); 3-finger tap opens the menu.
 //      No il2cpp_* exports are needed (4.4.1 doesn't export them): Unity icalls use real per-version address tables,
 //      the player/classes are found by scanning memory for the class name, fields are read from the runtime class tables.
+// v15.1: fixed the build error (both icall tables now share one named struct type, IcEnt).
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <ctype.h>
@@ -46,8 +47,9 @@ static void *FakeStr(const char *utf8) {
 }
 
 // ======================= icall address tables (unslid vmaddr + slide) =======================
+typedef struct { const char *n; uintptr_t a; } IcEnt;
 static void *IcallAddr(const char *n) {
-    static const struct { const char *n; uintptr_t a; } T65[] = {
+    static const IcEnt T65[] = {
         {"UnityEngine.Camera::get_main", 0x101828ccc}, {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay", 0x101828c74},
         {"UnityEngine.Camera::INTERNAL_get_backgroundColor", 0x101828750}, {"UnityEngine.Camera::INTERNAL_set_backgroundColor", 0x101828794},
         {"UnityEngine.Camera::get_clearFlags", 0x101828a2c}, {"UnityEngine.Camera::set_clearFlags", 0x101828a54},
@@ -66,7 +68,7 @@ static void *IcallAddr(const char *n) {
         {"UnityEngine.RenderSettings::INTERNAL_set_fogColor", 0x10181c338}, {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight", 0x10181c440},
     };
     // 4.4.1 (extracted from the IPA's icall registration code)
-    static const struct { const char *n; uintptr_t a; } T44[] = {
+    static const IcEnt T44[] = {
         {"UnityEngine.Camera::get_main",0x1010d7604}, {"UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay",0x1010d75ac}, {"UnityEngine.Camera::INTERNAL_get_backgroundColor",0x1010d7110},
         {"UnityEngine.Camera::INTERNAL_set_backgroundColor",0x1010d7154}, {"UnityEngine.Camera::get_clearFlags",0x1010d7364}, {"UnityEngine.Camera::set_clearFlags",0x1010d738c},
         {"UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast",0x100f4e654}, {"UnityEngine.Physics::INTERNAL_CALL_OverlapSphere",0x100f4e508},
@@ -80,7 +82,7 @@ static void *IcallAddr(const char *n) {
         {"UnityEngine.RenderSettings::INTERNAL_set_ambientLight",0x1010caeb0}, {"UnityEngine.Material::GetTexture",0x1010d4b5c}, {"UnityEngine.Material::SetTexture",0x1010d4afc},
         {"UnityEngine.Material::HasProperty",0x1010d4d70}, {"UnityEngine.Material::get_shader",0x1010d4a04}, {"UnityEngine.Material::INTERNAL_CALL_GetColor",0x1010d4ab8},
     };
-    const struct { const char *n; uintptr_t a; } *T = gV65 ? T65 : T44;
+    const IcEnt *T = gV65 ? T65 : T44;
     size_t cnt = gV65 ? sizeof T65 / sizeof T65[0] : sizeof T44 / sizeof T44[0];
     for (size_t i = 0; i < cnt; i++) if (!strcmp(T[i].n, n)) return (void *)(T[i].a + gSlide);
     return NULL;
@@ -617,7 +619,6 @@ static NSString *SnapDiff(NSArray *a) {
     }
     return s.length ? s : @"(nothing changed in the watched objects)\n";
 }
-
 // ======================= sky: the game's own skybox materials (4.4.1) / color presets (6.5.x) =======================
 static const struct { const char *n; Col c; } kSky[8] = {
     {"Day", {0.45f, 0.70f, 1.00f, 1}}, {"Sunset", {1.00f, 0.55f, 0.30f, 1}}, {"Night", {0.03f, 0.04f, 0.12f, 1}}, {"Overcast", {0.60f, 0.65f, 0.70f, 1}},

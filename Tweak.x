@@ -1,7 +1,6 @@
-// ObjEditor v10 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v11 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// 4.4.1: every offset below was read from the 4.4.1 binary + global-metadata.dat (field offsets, method addresses). 4.4.1 has no il2cpp exports,
-// so the player / GameController are found at runtime through the il2cpp class table, and strings are built by hand.
+// v11: build fix (removed unused S2M that failed under -Werror). Rapid fire / no spread / super spread / one shot added.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -88,13 +87,11 @@ static void ClassName(void *obj, char *out) {
     if (!SafeRead(np, b, 15)) return;
     strncpy(out, b, 15); out[15] = 0;
 }
-// is this Il2CppClass* called `n`?  (name pointer lives at klass+0x10)
 static BOOL KIs(void *k, const char *n) {
     const char *np = NULL; char b[40] = {0};
     if (!k || (uintptr_t)k < 0x100000000ULL || !SafeRead((char *)k + 0x10, &np, 8) || !np || !SafeRead(np, b, 39)) return NO;
     b[39] = 0; return !strcmp(b, n);
 }
-// is this managed object an instance of class `n`?
 static BOOL ObjIs(void *o, const char *n) { void *k = NULL; return o && SafeRead(o, &k, 8) && KIs(k, n); }
 static BOOL IsBox(void *c) { char n[16]; ClassName(c, n); return !strcmp(n, "BoxCollider"); }
 static V3 BoxGet(void *c, const char *nm) { void *f = IcallAddr(nm); V3 v = {0}; if (f) ((void (*)(void *, V3 *))f)(c, &v); return v; }
@@ -105,7 +102,6 @@ static NSString *NameOf(void *go) {
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len <= 0 || len > 40 || !SafeRead((char *)s + 0x14, b, len * 2)) return @"?";
     return [NSString stringWithCharacters:b length:len];
 }
-// managed string (UTF-16): length int @0x10, chars @0x14
 static NSString *ReadMStr(void *s) {
     int len = 0; unichar b[64];
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 63) return nil;
@@ -114,7 +110,6 @@ static NSString *ReadMStr(void *s) {
     return [NSString stringWithCharacters:b length:len];
 }
 
-// Enumerate live colliders with Physics.OverlapSphere (huge radius). Returns the count; *arr is the managed array.
 static long long Overlap(V3 c, void **arr) {
     ICALL(f, "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere"); *arr = NULL; if (!f) return 0;
     *arr = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2);
@@ -124,7 +119,6 @@ static long long Overlap(V3 c, void **arr) {
 }
 static void *ArrAt(void *arr, long long i) { void *p = NULL; return SafeRead((char *)arr + 0x20 + i * 8, &p, 8) ? p : NULL; }
 
-// Hitbox groups: 0 = collidePointHead, 1 = collidePoint. Sizes are X,Y,Z.
 static const float gDef[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
 static float gSz[2][3] = { {0.55f, 0.5f, 0.55f}, {1.0f, 1.4f, 0.5f} };
 static BOOL gAuto = YES;
@@ -142,10 +136,6 @@ static void ApplyBoxes(int counts[2]) {
     }
 }
 
-// ---- per-version layout (offsets from the binaries) ----
-// pTC/pWM/pNick = offsets on PlayerBehavior (ThirdPersonController, WeaponManager, nick string).
-// walk/trot/run/jump/jetAcc/jetpack = offsets on ThirdPersonController. hp..immortal = Mortal fields. wmSlots = WeaponManager.slots.
-// ch/am/mch/mam = BaseWeapon _chargerAmmo/_ammo/maxChargerAmmo/maxAmmo.
 static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth; } L;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
@@ -155,11 +145,11 @@ static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
-        L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;   // BaseWeapon (4.4.1 binary)
+        L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
     } else {
         L.pTC = 544; L.pWM = 560; L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
         L.hp = 124; L.maxhp = 136; L.armor = 140; L.maxarmor = 152; L.immortal = 168; L.wmSlots = 104; L.ch = 136; L.am = 140; L.mch = 144; L.mam = 148;
-        L.wDmg = 188; L.wTbs = 248; L.wSpread = 212; L.wMin = 216; L.wMax = 224; L.wGrowth = 232;   // BaseWeapon (6.5.6 runtime field dump)
+        L.wDmg = 188; L.wTbs = 248; L.wSpread = 212; L.wMin = 216; L.wMax = 224; L.wGrowth = 232;
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -168,9 +158,7 @@ static void InitLayout(void) {
 }
 static void *G(uintptr_t a) { return (void *)(a + gSlide); }
 
-// ---- 4.4.1 runtime discovery: il2cpp class table -> GameController -> your PlayerBehavior ----
-// Class table candidates (index of the class in the table). Mode 0 = indexed by type definition, mode 1 = indexed by byval type.
-static const int kIdx[2][5] = { { 1, 27, 2171, 4722, 4740 }, { 1, 64, 3602, 21821, 4682 } };  // Object, String, MonoBehaviour, GameController, PlayerBehavior
+static const int kIdx[2][5] = { { 1, 27, 2171, 4722, 4740 }, { 1, 64, 3602, 21821, 4682 } };
 static void **gTT; static int gTTmode; static CFAbsoluteTime gTTlast;
 static void FindTT(void) {
     if (gTT || gVer != 441 || !gHdr) return;
@@ -195,14 +183,14 @@ static void FindTT(void) {
         }
     }
 }
-static void *KlassAt(int which) {   // which: 1 String, 3 GameController, 4 PlayerBehavior
+static void *KlassAt(int which) {
     FindTT(); void *k = NULL;
     if (!gTT || !SafeRead((void *)((uintptr_t)gTT + 8 * kIdx[gTTmode][which]), &k, 8)) return NULL;
     return k;
 }
 static void *GameCtl(void) {
     void *k = KlassAt(3); if (!k) return NULL;
-    for (int off = 0x60; off <= 0xD0; off += 8) {   // find static_fields: its first slot (GameController.thisScript) is an instance of this class
+    for (int off = 0x60; off <= 0xD0; off += 8) {
         void *sf = NULL, *obj = NULL, *ok = NULL;
         if (!SafeRead((char *)k + off, &sf, 8) || !sf || (uintptr_t)sf < 0x100000000ULL) continue;
         if (!SafeRead(sf, &obj, 8) || !obj) continue;
@@ -211,7 +199,6 @@ static void *GameCtl(void) {
     }
     return NULL;
 }
-// your player: 6.5.6 = PlayerBehavior.get_MyPlayer (static); 4.4.1 = GameController.thisScript.playerScript (+104)
 static void *MyPlayer(void) {
     if (!gSlide) return NULL;
     if (gVer == 656) { void *(*f)(void *) = (void *(*)(void *))G(0x1004cc1cc); return f(NULL); }
@@ -222,7 +209,6 @@ static void *MyPlayer(void) {
     }
     return NULL;
 }
-// hand-built managed string (4.4.1 has no il2cpp_string_new): header + length + UTF-16, klass copied from the String class
 static void *FakeStr(NSString *s) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
     NSValue *v = cache[s]; if (v) return v.pointerValue;
@@ -231,18 +217,16 @@ static void *FakeStr(NSString *s) {
     *(void **)m = sk; *(int *)(m + 0x10) = (int)n; [s getCharacters:(unichar *)(m + 0x14) range:NSMakeRange(0, n)];
     cache[s] = [NSValue valueWithPointer:m]; return m;
 }
-// ---- game functions by address (4.4.1) ----
-static void StorageSetInt(const char *key, int v) {      // Storager.setInt(string, int)
+static void StorageSetInt(const char *key, int v) {
     if (gVer != 441) return; void *s = FakeStr([NSString stringWithUTF8String:key]); if (!s) return;
     ((void (*)(void *, int, void *))G(0x10005bc48))(s, v, NULL);
 }
-static void FullHealthAndArmor(void *p) { ((void (*)(void *, void *))G(0x100314174))(p, NULL); }   // Mortal.FullHealthAndArmor()
-static void SaveFloatSet(void *o, float v) { ((void (*)(void *, float, void *))G(0x1000e96cc))(o, v, NULL); }   // SaveFloat.SetValue(float)
+static void FullHealthAndArmor(void *p) { ((void (*)(void *, void *))G(0x100314174))(p, NULL); }
+static void SaveFloatSet(void *o, float v) { ((void (*)(void *, float, void *))G(0x1000e96cc))(o, v, NULL); }
 
-#define OFF_JBFUEL 48   // JetpackBehavior.fuel (SaveFloat)
+#define OFF_JBFUEL 48
 #define K_CASH_VALUE 999999999
 
-static float S2M(float s) { return 0.1f * powf(1000.f, s); }
 static void *ModObj(int base) {
     void *p = MyPlayer(); if (!p) return NULL;
     void *c = NULL;
@@ -270,11 +254,10 @@ static void GodTick(void) {
     *(unsigned char *)((char *)p + L.immortal) = 1;
     int hp = 0, mh = 0, ar = 0, ma = 0;
     SafeRead((char *)p + L.hp, &hp, 4); SafeRead((char *)p + L.maxhp, &mh, 4); SafeRead((char *)p + L.armor, &ar, 4); SafeRead((char *)p + L.maxarmor, &ma, 4);
-    if (gVer == 441) { if (hp < mh || ar < ma) FullHealthAndArmor(p); return; }   // the game's own setter keeps its anti-cheat copies in sync
+    if (gVer == 441) { if (hp < mh || ar < ma) FullHealthAndArmor(p); return; }
     if (mh > 0 && mh < 1000000) *(int *)((char *)p + L.hp) = mh;
     if (ma > 0 && ma < 1000000) *(int *)((char *)p + L.armor) = ma;
 }
-// infinite jetpack (4.4.1): keep JetpackBehavior.fuel (a SaveFloat) high using the game's own SetValue
 static void JetTick(void) {
     if (gVer != 441) return;
     void *p = MyPlayer(); if (!p) return;
@@ -283,12 +266,10 @@ static void JetTick(void) {
     if (!SafeRead((char *)jb + OFF_JBFUEL, &fuel, 8) || !fuel || !ObjIs(fuel, "SaveFloat")) return;
     SaveFloatSet(fuel, 1000.f);
 }
-// infinite currency (4.4.1): Storager keys keyKolCoins (cash) and keyMonetBCount (gold) + the keychain copy of cash
 static void CashTick(void) {
     if (gVer != 441 || !KlassAt(1)) return;
     StorageSetInt("keyKolCoins", K_CASH_VALUE); StorageSetInt("keyKeychainKolCoins", K_CASH_VALUE); StorageSetInt("keyMonetBCount", K_CASH_VALUE);
 }
-// unlock all (experimental): sets the old keychain weapon flags and every weapon id in the game to 1
 static const char *kUnlock[] = {
     "keyKeychainGun1", "keyKeychainGun2", "keyKeychainGun3", "keyKeychainGunBat", "keyKeychainGunSniper", "keyKeychainGunMinigun", "keyKeychainJetpack",
     "keyKeychainSpas12", "keyKeychainBrass", "keyKeychainRevolver", "keyKeychainKnife", "keyKeychainChainsaw", "keyKeychainGlock", "keyKeychainArmor",
@@ -299,7 +280,6 @@ static void UnlockTick(void) {
     for (size_t i = 0; i < sizeof kUnlock / sizeof kUnlock[0]; i++) StorageSetInt(kUnlock[i], 1);
 }
 
-// ---- weapons / infinite ammo: fills EVERY weapon in EVERY slot (runs at 50 Hz from its own timer) ----
 static int WeaponSlots(void **vals) {
     void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
     if (!p || !SafeRead((char *)p + L.pWM, &wm, 8) || !wm || !SafeRead((char *)wm + L.wmSlots, &dict, 8) || !dict ||
@@ -319,9 +299,7 @@ static void AmmoTick(void) {
     }
 }
 
-// ---- weapon mods: rapid fire / no spread / super spread / one shot (every weapon in every slot) ----
-// Originals are saved per weapon the first time a mod touches it and put back when the mod is switched off.
-typedef struct { float o[6]; int applied; } WSave;   // o: damage, timeBetweenShots, spread, minSpread, maxSpread, spreadGrowth; applied: 1 dmg, 2 rate, 4 spread
+typedef struct { float o[6]; int applied; } WSave;
 static NSMutableDictionary *gWSave;
 static void WRead(void *w, float *o) {
     int offs[6] = { L.wDmg, L.wTbs, L.wSpread, L.wMin, L.wMax, L.wGrowth };
@@ -348,7 +326,7 @@ static void WeaponModsTick(void) {
         if (gRapid) { WPut(w, 1, MAX(sv->o[1] * 0.2f, 0.02f)); sv->applied |= 2; }
         else if (sv->applied & 2) { WPut(w, 1, sv->o[1]); sv->applied &= ~2; }
         if (gNoSpread || gSuperSpread) {
-            float v = gNoSpread ? 0.f : 30.f;   // super spread: huge cone so bullets go in every direction
+            float v = gNoSpread ? 0.f : 30.f;
             WPut(w, 2, v); WPut(w, 3, v); WPut(w, 4, v); WPut(w, 5, 0.f); sv->applied |= 4;
         } else if (sv->applied & 4) { for (int k = 2; k < 6; k++) WPut(w, k, sv->o[k]); sv->applied &= ~4; }
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
@@ -356,13 +334,10 @@ static void WeaponModsTick(void) {
 }
 static void FastTick(void) { if (gAmmo) AmmoTick(); WeaponModsTick(); }
 
-// ---- keyName (PlayerPrefs "keyName" = NSUserDefaults on iOS) ----
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
-// changes the name string on your live player. 4.4.1: PlayerBehavior.nick (+416). 6.5.6: PlayerBehavior.playerNickLableScript (+864) -> PlayerNick.nickname (+224).
-// Returns nil on success.
 static void *NewStr(NSString *n) {
     if (gVer == 656) {
         static void *(*snew)(const char *); static BOOL tried;
@@ -379,7 +354,6 @@ static NSString *SetNick(NSString *n) {
     if (!SafeRead((char *)p + 864, &pn, 8) || !pn) return @"no name object yet";
     *(void **)((char *)pn + 224) = s; return nil;
 }
-// Runs ~10x per second so the game can't quietly put the values back (ammo has its own faster timer).
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -397,8 +371,6 @@ static void Enforce(void) {
     }
 }
 
-// ---- Sky presets: the game's own sky textures (average color of each, read from the game files) ----
-// Camera background + fog color are set together. Index 0 in the menu = the game's own sky and fog (restore).
 static const struct { const char *n; Col c; } kSky[5] = {
     { "Day  (skybox)",              { 0.380f, 0.776f, 0.945f, 1 } },
     { "Morning  (skybox_morning)",  { 0.498f, 0.580f, 0.631f, 1 } },
@@ -432,8 +404,6 @@ static void Push(void *t) {
     [gUndo addObject:[NSData dataWithBytes:&s length:sizeof s]];
     if (gUndo.count > 40) [gUndo removeObjectAtIndex:0];
 }
-
-// Raycast against ALL layers (invisible barriers) and include trigger colliders.
 static BOOL Pick(CGPoint p, void **outT) {
     void *cam = MainCam(); if (!cam) return NO;
     ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
@@ -451,7 +421,6 @@ static BOOL Pick(CGPoint p, void **outT) {
     return *outT != NULL;
 }
 
-// ---------------- UI ----------------
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 static BOOL gDark;
 static UIColor *cBg(void) { return gDark ? RGB(0x101312) : RGB(0xDADDE7); }
@@ -477,7 +446,6 @@ static UIImage *ThumbImg(void) {
 @end
 @implementation OEBtn - (void)fire { if (self.act) self.act(); } @end
 
-// slider row: [reset square][slider with dark pill][typed number box]. logm = log scale (for 0.1x-100x multipliers).
 @interface OESldRow : UIView <UITextFieldDelegate>
 @property (nonatomic, strong) UISlider *s; @property (nonatomic, strong) UITextField *tf; @property (nonatomic, strong) OEBtn *rs;
 @property (nonatomic) float def, tmax, lo, hi, cur; @property (nonatomic) BOOL logm; @property (nonatomic, copy) void (^act)(float);
@@ -554,7 +522,6 @@ static UIImage *ThumbImg(void) {
     _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array];
     self.layer.cornerRadius = 12; self.clipsToBounds = YES;
     CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
-    // title bar (also shows status text)
     _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, th)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
     _ttl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, W - 50, th)]; _ttl.text = @"ObjEditor  -  three-finger tap closes this menu";
     _ttl.textColor = UIColor.whiteColor; _ttl.font = [UIFont boldSystemFontOfSize:10]; [_title addSubview:_ttl];
@@ -562,7 +529,6 @@ static UIImage *ThumbImg(void) {
     [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
     [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    // sidebar with five icon tabs (General is the top one)
     _side = [[UIView alloc] initWithFrame:CGRectMake(8, th + 8, sw, H - th - 16)]; _side.layer.cornerRadius = 12; [self addSubview:_side];
     NSArray *sym = @[@"person.fill", @"lock.fill", @"car.fill", @"tray.full.fill", @"gear"]; NSArray *fb = @[@"G", @"E", @"H", @"W", @"*"];
     __unsafe_unretained OEPanel *me = self;
@@ -574,7 +540,6 @@ static UIImage *ThumbImg(void) {
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
         [_side addSubview:t]; [_tabs addObject:t];
     }
-    // content scroll views + custom scrollbars
     CGFloat x0 = 8 + sw + 10, y0 = th + 8, cw = W - x0 - 8, ch = H - th - 16;
     _cw = cw - 24;
     for (int i = 0; i < 5; i++) {
@@ -585,7 +550,6 @@ static UIImage *ThumbImg(void) {
         _cy[i] = 4;
     }
     NSArray *ax = @[@"X", @"Y", @"Z"];
-    // ===== Page 0: General (name first, then mods) =====
     [self nameRowPg:0];
     [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
@@ -611,7 +575,6 @@ static UIImage *ThumbImg(void) {
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
-    // ===== Page 1: Object editor - original button grid, new design =====
     {
         UIScrollView *sv = _scrolls[1];
         _editInfo = [[UILabel alloc] initWithFrame:CGRectMake(4, _cy[1], _cw - 4, 32)]; _editInfo.numberOfLines = 2;
@@ -639,7 +602,6 @@ static UIImage *ThumbImg(void) {
     }]; [self endRow:1];
     [self gbtn:@"Tp to enemy" pg:1 col:0 span:2 act:^{ [me tpEnemy]; }];
     [self gbtn:@"Tp to selected" pg:1 col:2 span:2 act:^{ [me tpSel]; }]; [self endRow:1];
-    // ===== Page 2: Hitbox (sliders with number boxes + a row of X / Y / Z text boxes) + picked box collider =====
     for (int g = 0; g < 2; g++) {
         NSMutableArray *rows = [NSMutableArray array];
         for (int i = 0; i < 3; i++) {
@@ -658,7 +620,6 @@ static UIImage *ThumbImg(void) {
         OESldRow *r = [self slider:cn[i] pg:2 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:100.f act:^(float v) { [me colChanged]; }];
         [_colRows addObject:r];
     }
-    // ===== Page 3: World (the game's own skies + slots) =====
     {
         OEBtn *b0 = [self check:@"Default sky + fog (the game's own)" pg:3 on:YES act:^(BOOL on) {
             for (int j = 1; j < 6; j++) { OEBtn *o = me->_skyChecks[j]; o.selected = NO; [me styleCheck:o]; }
@@ -673,14 +634,12 @@ static UIImage *ThumbImg(void) {
     }
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:3 act:^{ [me saveSlot:i]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:3 act:^{ [me loadSlot:i]; }];
-    // ===== Page 4: Settings =====
     [self check:@"Dark theme" pg:4 on:NO act:^(BOOL on) { gDark = on; [me applyTheme]; }];
     [self action:@"Close menu" pg:4 act:^{ [me closeMenu]; }];
     if (gName.length) _nameTf.text = gName;
     [self applyTheme]; [self showPage:0];
     return self;
 }
-// ---- row builders ----
 - (OEBtn *)rowWithTitle:(NSString *)t pg:(int)pg on:(BOOL)on {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
     OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(0, y, _cw, 34);
@@ -708,7 +667,6 @@ static UIImage *ThumbImg(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ wb.selected = NO; [me styleCheck:wb]; }); };
     return b;
 }
-// 4-column button grid (the original object editor layout)
 - (OEBtn *)gbtn:(NSString *)t pg:(int)pg col:(int)c span:(int)sp act:(void (^)(void))a {
     UIScrollView *sv = _scrolls[pg]; CGFloat gap = 6, w = (_cw - 3 * gap) / 4.0;
     OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(c * (w + gap), _cy[pg], w * sp + gap * (sp - 1), 34); b.layer.cornerRadius = 8;
@@ -736,7 +694,6 @@ static UIImage *ThumbImg(void) {
     _cy[pg] = y + 54; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
     return r;
 }
-// keyName row: text field + Set button (top of the General tab)
 - (void)nameRowPg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Force set keyName (saved, and re-applied every second)";
@@ -782,7 +739,6 @@ static UIImage *ThumbImg(void) {
     }
     _cy[pg] = y + 38; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
-// ---- theme / tabs / scrollbars ----
 - (void)styleCheck:(OEBtn *)b { b.box.backgroundColor = b.selected ? RGB(0x2B4A8B) : cBox(); b.mark.hidden = !b.selected; }
 - (void)applyTheme {
     self.backgroundColor = cBg(); _side.backgroundColor = cSide();
@@ -825,7 +781,6 @@ static UIImage *ThumbImg(void) {
     self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
     [g setTranslation:CGPointZero inView:self.superview];
 }
-// ---- keyName ----
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { [self setInfo:@"Type a name first"]; return; }
@@ -834,7 +789,6 @@ static UIImage *ThumbImg(void) {
     NSString *err = SetNick(n);
     [self setInfo:err ? [NSString stringWithFormat:@"keyName '%@' saved and will be kept (%@)", n, err] : [NSString stringWithFormat:@"keyName '%@' saved, and applied to your live player", n]];
 }
-// ---- general mods ----
 - (void)setMod:(int)m value:(float)v {
     FMod *f = &gMod[m]; NSString *nm = m == 2 ? @"Jetpack speed" : (m ? @"Jump" : @"Speed");
     if (!f->on) {
@@ -882,7 +836,6 @@ static UIImage *ThumbImg(void) {
     gUnlock = on; if (on) UnlockTick();
     [self setInfo:on ? (gVer == 441 ? @"Unlock all ON (experimental) - reopen the shop/arsenal to check" : @"Unlock all is 4.4.1 only") : @"Unlock all OFF"];
 }
-// ---- sky ----
 - (void)sky:(int)i {
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
     SkySet(2, kSky[i].c, kSky[i].c); [self setInfo:[NSString stringWithFormat:@"Sky: %s (fog color matched; raise Fog Density to see it)", kSky[i].n]];
@@ -891,7 +844,6 @@ static UIImage *ThumbImg(void) {
     if (!gSkySaved) { [self setInfo:@"Already the game's own sky"]; return; }
     SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to the game's originals"];
 }
-// ---- teleports (offline testing; the game may snap you back) ----
 - (void)tpEnemy {
     void *me = MyPlayer(); if (!me) { [self setInfo:@"No player found (start a mission first)"]; return; }
     void *mt = GetTransform(me); if (!mt) return; V3 mp = GetPos(mt);
@@ -912,7 +864,6 @@ static UIImage *ThumbImg(void) {
     void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL; if (!mt) { [self setInfo:@"No player found"]; return; }
     V3 p = GetPos(_sel); p.y += 2.f; Push(mt); SetPos(mt, p); [self setInfo:@"Teleported to the selected object"];
 }
-// ---- hitbox groups ----
 - (void)syncTyped:(int)g { for (int i = 0; i < 3; i++) ((UITextField *)_hTf[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]]; }
 - (void)applyGroup:(int)g {
     int c[2]; ApplyBoxes(c); [self syncTyped:g];
@@ -936,7 +887,6 @@ static UIImage *ThumbImg(void) {
     else [tf resignFirstResponder];
     return YES;
 }
-// ---- editing ----
 - (void)selectTransform:(void *)t {
     _sel = t; V3 p = GetPos(t), s = GetScale(t); char ct[16]; ClassName(gCollider, ct);
     [self setInfo:[NSString stringWithFormat:@"%@ [%s]  |  pos %.2f %.2f %.2f\nscale %.2f %.2f %.2f   step %.2f", NameOf(GOOf(t)), ct, p.x, p.y, p.z, s.x, s.y, s.z, _step]];
@@ -1047,7 +997,6 @@ static UIImage *ThumbImg(void) {
 }
 @end
 
-// ---- three-finger tap opens/closes the menu (no on-screen icon) ----
 @interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end
 @implementation OEOpener
 - (void)tap {
@@ -1069,7 +1018,7 @@ static OEOpener *gOpener;
         }
         if (!found) return;
         InitLayout();
-        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];   // name set in an earlier session
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
         if (saved.length) gName = saved;
         UIWindow *w = nil;
         for (UIWindow *c in UIApplication.sharedApplication.windows) if (c.isKeyWindow) { w = c; break; }
@@ -1079,11 +1028,9 @@ static OEOpener *gOpener;
         UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc] initWithTarget:gOpener action:@selector(tap)];
         g.numberOfTouchesRequired = 3; g.cancelsTouchesInView = NO; g.delaysTouchesEnded = NO; g.delegate = gOpener;
         [w addGestureRecognizer:g];
-        // Auto-apply the head/body sizes to every live box, repeatedly, so new spawns are covered.
         [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
             if (gAuto) { int c[2]; ApplyBoxes(c); }
         }];
-        // Keep speed/jump/god/jetpack/currency/name pinned so the game can't reset them; ammo + weapon mods run much faster so rapid-fire weapons stay full.
         [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
         [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];
     });

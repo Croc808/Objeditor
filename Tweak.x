@@ -1,6 +1,6 @@
-// ObjEditor v14.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v14.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v14.1: build fix - setName address no longer stored in a 32-bit int field.
+// v14.2: build fix - ReadMStr marked unused (no longer called since the keyName enforcer always re-applies the name directly).
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -105,7 +105,7 @@ static NSString *NameOf(void *go) {
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len <= 0 || len > 40 || !SafeRead((char *)s + 0x14, b, len * 2)) return @"?";
     return [NSString stringWithCharacters:b length:len];
 }
-static NSString *ReadMStr(void *s) {
+static __attribute__((unused)) NSString *ReadMStr(void *s) {
     int len = 0; unichar b[64];
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 63) return nil;
     if (len == 0) return @"";

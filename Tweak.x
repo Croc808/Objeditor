@@ -1,6 +1,13 @@
-// ObjEditor v14.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v14.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v14.2: build fix - ReadMStr marked unused (no longer called since the keyName enforcer always re-applies the name directly).
+// v14.3: ported the client-side feature list from the old ClientX mod menu - Anti-Ice, Anti-Water, Invisibility,
+// FOV, Lock Respawn Position, Car Jump Height, Titan Ammo/Rapid Fire, and 7 Chams variants. ClientX's own
+// server-owner/server-shutdown/freeze-server/remove-from-server-instantiations features were deliberately left
+// out (those are multiplayer-admin features, not single-player client mods). Most of the new toggles are
+// scaffolding only (see NKI comment near kN[] and the comments above IceWaterTick/InvisTick/FOVTick/
+// LockRespawnTick/CarJumpTick/TitanTick/ChamsTick) - they need real offsets found by disassembling the actual
+// 6.5.6 binary, which wasn't available to fill in here. They fail safe (no-op + a clear status message) until then.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -17,7 +24,15 @@ typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void
 
 static intptr_t gSlide; static int gVer; // 656 = BCW 6.5.6 ("standard"), 441 = BCW 4.4.1 ("qwe.qwe.sdd")
 static const struct mach_header_64 *gHdr;
-static const char *kN[32] = {
+// NKI = number of known icalls (the original 32, all with real addresses found by disassembling the game binary).
+// NEW_* entries below are feature hooks ported from the ClientX mod menu's feature list, but ClientX's own
+// binary gives no usable addresses here: its hardcoded hex constants target whatever build ClientX itself
+// was compiled against, not necessarily this Crocs og texture pack v13 build, and this sandbox has no
+// ARM64/Mach-O disassembler to re-derive them from either binary anyway. Each NEW_* entry is left at 0 on
+// purpose (IcallAddr treats 0 as "not found") until you fill in the real address yourself (Hopper/Ghidra/IDA
+// against the actual 6.5.6 "standard" binary, the same way kA656 above was built).
+#define NKI 32
+static const char *kN[NKI + 3] = {
     "UnityEngine.Camera::get_main", "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay",
     "UnityEngine.Camera::INTERNAL_get_backgroundColor", "UnityEngine.Camera::INTERNAL_set_backgroundColor",
     "UnityEngine.Camera::get_clearFlags", "UnityEngine.Camera::set_clearFlags",
@@ -34,21 +49,29 @@ static const char *kN[32] = {
     "UnityEngine.Time::set_timeScale", "UnityEngine.RenderSettings::set_fogDensity",
     "UnityEngine.RenderSettings::INTERNAL_get_fogColor", "UnityEngine.RenderSettings::INTERNAL_set_fogColor",
     "UnityEngine.RenderSettings::INTERNAL_set_ambientLight",
+    // --- NEW: needed for FOV + Invisibility, both TODO (see comment above) ---
+    "UnityEngine.Camera::get_fieldOfView", "UnityEngine.Camera::set_fieldOfView", "UnityEngine.Renderer::set_enabled",
 };
-static const uintptr_t kA656[32] = {
+static const uintptr_t kA656[NKI + 3] = {
     0x101828ccc, 0x101828c74, 0x101828750, 0x101828794, 0x101828a2c, 0x101828a54, 0x101663e2c, 0x101663b10,
     0x10182c0e4, 0x10182c12c, 0x10182c33c, 0x10182c37c, 0x10182c258, 0x10182c294, 0x10182abc0, 0x10182ac1c,
     0x10181f02c, 0x10181f048, 0x1016651c8, 0x101665208, 0x101665154, 0x101665194, 0x101664e68, 0x10182a768,
     0x10182a7d8, 0x10182a728, 0x10182b798, 0x10182ce50, 0x10181c374, 0x10181c304, 0x10181c338, 0x10181c440,
+    0 /*TODO fieldOfView get*/, 0 /*TODO fieldOfView set*/, 0 /*TODO Renderer::set_enabled*/,
 };
-static const uintptr_t kA441[32] = {
+static const uintptr_t kA441[NKI + 3] = {
     0x1010d7604, 0x1010d75ac, 0x1010d7110, 0x1010d7154, 0x1010d7364, 0x1010d738c, 0x100f4e654, 0x100f4e508,
     0x1010daa28, 0x1010daa70, 0x1010dac80, 0x1010dacc0, 0x1010dab9c, 0x1010dabd8, 0x1010d9770, 0x1010d97cc,
     0x1010cd938, 0x1010cd954, 0x100f4f6a4, 0x100f4f6e4, 0x100f4f630, 0x100f4f670, 0x100f4f378, 0x1010d9318,
     0x1010d9388, 0x1010d92d8, 0x1010da0c0, 0x1010db718, 0x1010cade4, 0x1010cad74, 0x1010cada8, 0x1010caeb0,
+    0 /*TODO*/, 0 /*TODO*/, 0 /*TODO*/,
 };
 static void *IcallAddr(const char *n) {
-    for (int i = 0; i < 32; i++) if (!strcmp(kN[i], n)) return (void *)((gVer == 441 ? kA441[i] : kA656[i]) + gSlide);
+    for (int i = 0; i < NKI + 3; i++) {
+        if (strcmp(kN[i], n)) continue;
+        uintptr_t a = gVer == 441 ? kA441[i] : kA656[i];
+        return a ? (void *)(a + gSlide) : NULL; // 0 = not filled in yet, never treat it as a real address
+    }
     return NULL;
 }
 #define ICALL(var, name) static void *var; if (!var) var = IcallAddr(name)
@@ -139,12 +162,22 @@ static void ApplyBoxes(int counts[2]) {
     }
 }
 
-static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg; } L;
+static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg,
+    respawnPos, carJumpBase, carJumpOff, rendererField; } L;
+// Titan is a separate entity class in ClientX's feature list (TitanSpeed/TitanAmmo/TitanRapidFire). Its class
+// layout is completely unmapped here - unlike the player, ObjEditor has never had any offsets for it at all,
+// so every field below is a placeholder until someone disassembles the Titan class in the actual game binary.
+static struct { int base, speedOff, chOff, mchOff, tbsOff; } TL = { -1, -1, -1, -1, -1 };
 static uintptr_t gSetNameAddr; // offset of PlayerBehavior::setName(string) within the binary - too big for a 32-bit int, kept separate
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
 static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
+// --- ported from ClientX's feature list, all client-side (own view/own player only, no server interaction) ---
+static BOOL gInvis, gAntiInvis, gAntiIce, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
+static BOOL gChamsOn[7]; // Detection, Glow, Wireframe, Dark, Color, Outline, Rainbow (indices 0-6)
+static float gFOV = -1.f; // -1 = "use the game's own FOV", only meaningful once the two FOV icalls above are filled in
+static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
 static NSString *gName;
 static void InitLayout(void) {
     if (gVer == 441) {
@@ -152,6 +185,7 @@ static void InitLayout(void) {
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
         L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
         L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; gSetNameAddr = 0;
+        L.respawnPos = -1; L.carJumpBase = -1; L.carJumpOff = -1; L.rendererField = -1;
     } else {
         L.pTC = 544; L.pWM = 560; L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
         L.hp = 124; L.maxhp = 136; L.armor = 140; L.maxarmor = 152; L.immortal = 168; L.wmSlots = 104; L.ch = 136; L.am = 140; L.mch = 144; L.mam = 148;
@@ -161,6 +195,12 @@ static void InitLayout(void) {
         L.fallMin = 320;   // ThirdPersonController.minHighForDamage
         L.carDmg = 667;    // PlayerBehavior - DamageCar() returns immediately when this byte is nonzero
         gSetNameAddr = 0x1004e25f8; // PlayerBehavior::setName(string) - the game's own name setter
+        // --- TODO: none of these four have been found yet. Each needs disassembling the actual 6.5.6
+        // "standard" binary (not ClientX's own binary) the same way fallMin/carDmg above were found. ---
+        L.respawnPos = -1;   // wherever PlayerBehavior/GameController stores the position used on respawn
+        L.carJumpBase = -1;  // the car-controller object that holds jump height while the player is driving
+        L.carJumpOff = -1;   // the jump-height float field on that car-controller object
+        L.rendererField = -1; // the player's own mesh Renderer component pointer (needed for Invisibility)
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -355,6 +395,93 @@ static void BulldozeTick(void) {
     else if (applied) { *pv = 0; applied = NO; }
 }
 
+// ---- Anti-Ice / Anti-Water: same WeaponEffectWatcher struct as Anti-Freeze/Anti-Snow above, but the byte
+// offsets for these two specific effects inside that struct haven't been located. FindWatcher() above only
+// ever resolved the freeze/stun bytes; extend it (or add a sibling lookup) once you've found the other two
+// with a real disassembler against the 6.5.6 binary - don't guess, a wrong offset here corrupts an unrelated field. ----
+static int gWIce = -1, gWWater = -1;
+static void IceWaterTick(void) {
+    static void *wo; static unsigned char oi, ow; static BOOL ai, aw;
+    if (!gAntiIce && !gAntiWater && !ai && !aw) return;
+    if (gWIce < 0 || gWWater < 0) return; // not mapped yet - silently a no-op until offsets are filled in
+    void *p = MyPlayer(); if (!p) return;
+    void *w = FindWatcher(p); if (!w) return;
+    if (w != wo) { wo = w; ai = aw = NO; oi = ow = 0; SafeRead((char *)w + gWIce, &oi, 1); SafeRead((char *)w + gWWater, &ow, 1); }
+    unsigned char *pi = (unsigned char *)w + gWIce, *pw = (unsigned char *)w + gWWater;
+    if (gAntiIce) { *pi = 1; ai = YES; } else if (ai) { *pi = oi; ai = NO; }
+    if (gAntiWater) { *pw = 1; aw = YES; } else if (aw) { *pw = ow; aw = NO; }
+}
+
+// ---- Invisibility / Anti-Invisibility: purely cosmetic, client-local rendering - does not touch anyone
+// else's game state. Needs L.rendererField (TODO above) plus the Renderer::set_enabled icall (TODO above). ----
+static void InvisTick(void) {
+    static BOOL applied;
+    if (!gInvis && !applied) return;
+    if (L.rendererField < 0) return; // not mapped yet
+    ICALL(f, "UnityEngine.Renderer::set_enabled"); if (!f) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *rend = NULL; if (!SafeRead((char *)p + L.rendererField, &rend, 8) || !rend) return;
+    ((void (*)(void *, BOOL))f)(rend, !gInvis);
+    applied = gInvis;
+}
+// Anti-Invisibility (seeing enemies who've turned invisible) needs the SAME kind of renderer toggle, but on
+// every enemy in range rather than on yourself - architecturally this is "chams on invisible enemies", so
+// it's left as part of the chams work below rather than duplicated here.
+
+// ---- FOV: needs both Camera FOV icalls (TODO above). gFOV < 0 means "leave the game's own FOV alone". ----
+static void FOVTick(void) {
+    static BOOL applied;
+    if (gFOV < 0 && !applied) return;
+    ICALL(sf, "UnityEngine.Camera::set_fieldOfView"); void *cam = MainCam();
+    if (!sf || !cam) return;
+    if (gFOV >= 0) { ((void (*)(void *, float))sf)(cam, gFOV); applied = YES; }
+}
+
+// ---- Lock Respawn Position: needs L.respawnPos (TODO above) - wherever the game stores the position it
+// moves the player to on respawn/mission restart. Until that's found this only remembers the position
+// locally; it can't actually force the game to use it. ----
+static void LockRespawnCapture(void) {
+    void *p = MyPlayer(); if (!p) return;
+    gLockedRespawn = GetPos(GetTransform(p)); gHaveLockedRespawn = YES;
+}
+static void LockRespawnTick(void) {
+    if (!gLockRespawn || !gHaveLockedRespawn || L.respawnPos < 0) return; // not mapped yet
+    void *p = MyPlayer(); if (!p) return;
+    // once L.respawnPos is known: *(V3 *)((char *)p + L.respawnPos) = gLockedRespawn;
+    (void)p;
+}
+
+// ---- Car Jump Height: needs L.carJumpBase/L.carJumpOff (TODO above), the car-controller object and its
+// jump-height field while the player is driving. Separate from the player's own FMod jump multiplier. ----
+static BOOL gCarJumpOn; static float gCarJumpMult = 1.f;
+static void CarJumpTick(void) {
+    if (!gCarJumpOn) return;
+    if (L.carJumpBase < 0 || L.carJumpOff < 0) return; // not mapped yet
+}
+
+// ---- Titan Speed / Titan Ammo / Titan Rapid Fire: TL (declared above) has no offsets mapped at all yet -
+// this is scaffolding only, matching the player's FMod/weapon-mod pattern, ready for real offsets. ----
+static FMod gTitanSpeedMod;
+static void *TitanObj(void) {
+    if (TL.base < 0) return NULL; // not mapped yet - there is no known way to find the Titan instance at all
+    return NULL;
+}
+static void TitanTick(void) {
+    if (TL.base < 0) return;
+    void *t = TitanObj(); if (!t) return;
+    if (gTitanSpeedMod.on && TL.speedOff >= 0) { /* same pattern as FApply, once TL.speedOff is known */ }
+    if (gTitanAmmo && TL.chOff >= 0 && TL.mchOff >= 0) { WPutI(t, TL.mchOff, AMMO_LOCK); WPutI(t, TL.chOff, AMMO_LOCK); }
+    if (gTitanRapid && TL.tbsOff >= 0) { /* same pattern as WPut rate-of-fire, once TL.tbsOff is known */ }
+}
+
+// ---- Chams (Detection/Glow/Wireframe/Dark/Color/Outline/Rainbow): these need an entirely new subsystem this
+// file has never had - per-frame material/shader swapping on enemy renderers (Renderer::get_material /
+// set_material, a Material constructor, Shader.Find, etc). None of those icalls exist here, and fabricating
+// plausible-looking addresses for them would be worse than leaving this undone, so this is intentionally a
+// no-op scaffold: the checkboxes exist and log to the Log tab like everything else, but ChamsTick() does
+// nothing until that rendering-hook infrastructure is actually built and wired with real addresses.
+static void ChamsTick(void) { /* not implemented - see comment above */ }
+
 static int WeaponSlots(void **vals) {
     void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
     if (!p || !SafeRead((char *)p + L.pWM, &wm, 8) || !wm || !SafeRead((char *)wm + L.wmSlots, &dict, 8) || !dict ||
@@ -441,6 +568,13 @@ static void Enforce(void) {
     NoFallTick();
     ImmunTick();
     BulldozeTick();
+    IceWaterTick();
+    InvisTick();
+    FOVTick();
+    LockRespawnTick();
+    CarJumpTick();
+    TitanTick();
+    ChamsTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
@@ -454,6 +588,14 @@ static void Enforce(void) {
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
     if ([n hasPrefix:@"No fall"] && L.fallMin < 0) return @"No fall damage: not mapped for 4.4.1 yet";
+    if ([n hasPrefix:@"Anti-ice"] && gWIce < 0) return @"Anti-ice: offset not mapped yet (see IceWaterTick)";
+    if ([n hasPrefix:@"Anti-water"] && gWWater < 0) return @"Anti-water: offset not mapped yet (see IceWaterTick)";
+    if ([n hasPrefix:@"Invisibility"] && L.rendererField < 0) return @"Invisibility: renderer offset not mapped yet";
+    if ([n hasPrefix:@"Lock respawn"] && L.respawnPos < 0) return @"Lock respawn: offset not mapped yet (position is remembered, but can't be forced yet)";
+    if ([n hasPrefix:@"Car jump"] && (L.carJumpBase < 0 || L.carJumpOff < 0)) return @"Car jump height: offsets not mapped yet";
+    if ([n hasPrefix:@"Titan"] && TL.base < 0) return @"Titan: class layout not mapped yet";
+    if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: Camera fieldOfView icalls not mapped yet";
+    if ([n hasPrefix:@"Chams"]) return [n stringByAppendingString:@" - noted, but chams rendering isn't wired yet (needs new material/shader icalls)"];
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
@@ -656,6 +798,19 @@ static UIImage *ThumbImg(void) {
     [self check:@"Anti-bulldoze (immune to being run over)" pg:0 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
     [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
     [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
+    // ---- ported from ClientX's feature list (client-side only); several need offsets this file doesn't
+    // have yet - see the comments above IceWaterTick/InvisTick/FOVTick/LockRespawnTick/CarJumpTick/TitanTick ----
+    [self check:@"Anti-ice (ice can't make you slip)" pg:0 on:NO act:^(BOOL on) { gAntiIce = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-ice", on)]; }];
+    [self check:@"Anti-water (water effects can't slow you)" pg:0 on:NO act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
+    [self check:@"Invisibility (hide your own model)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
+    [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
+    [self check:@"Lock respawn position (capture now)" pg:0 on:NO act:^(BOOL on) { gLockRespawn = on; if (on) LockRespawnCapture(); [me setInfo:NewMsg(@"Lock respawn", on)]; }];
+    [self check:@"Car jump height boost (while driving)" pg:0 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
+    [self check:@"Titan: unlimited ammo" pg:0 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
+    [self check:@"Titan: rapid fire" pg:0 on:NO act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
+    { NSArray *chamNames = @[@"Detection Chams", @"Glow Chams", @"Wireframe Chams", @"Dark Chams", @"Color Chams", @"Outline Chams", @"Rainbow Chams"];
+      for (int ci = 0; ci < 7; ci++) { int cidx = ci;
+        [self check:[NSString stringWithFormat:@"%@ (not wired yet)", chamNames[ci]] pg:0 on:NO act:^(BOOL on) { gChamsOn[cidx] = on; [me setInfo:NewMsg(@"Chams", on)]; }]; } }
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
     [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];

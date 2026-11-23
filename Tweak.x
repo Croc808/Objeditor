@@ -1,6 +1,6 @@
-// ObjEditor v13 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v14 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v13: new toggles in the middle of General, Logs tab, keyName setter fixed on 6.5.6, anti-freeze/snow best-effort on 4.4.1.
+// v14: Anti-bulldoze (immune to being run over) next to Anti-freeze, keyName setter now calls the game's real setName() on 6.5.6.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -139,25 +139,27 @@ static void ApplyBoxes(int counts[2]) {
     }
 }
 
-static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin; } L;
+static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg, setName; } L;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
-static BOOL gAntiFreeze, gAntiSnow, gNoFall;
+static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
 static NSString *gName;
 static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
         L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
-        L.wBul = -1; L.wCBul = -1; L.fallMin = -1;
+        L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; L.setName = -1;
     } else {
         L.pTC = 544; L.pWM = 560; L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
         L.hp = 124; L.maxhp = 136; L.armor = 140; L.maxarmor = 152; L.immortal = 168; L.wmSlots = 104; L.ch = 136; L.am = 140; L.mch = 144; L.mam = 148;
         L.wDmg = 188; L.wTbs = 248; L.wSpread = 212; L.wMin = 216; L.wMax = 224; L.wGrowth = 232;
-        L.wBul = 260;     // BaseWeapon.bulletInOneShoot
-        L.wCBul = 400;    // BaseWeapon.cBulletInOneShoot (live copy used by the shoot code)
-        L.fallMin = 320;  // ThirdPersonController.minHighForDamage
+        L.wBul = 260;      // BaseWeapon.bulletInOneShoot
+        L.wCBul = 400;     // BaseWeapon.cBulletInOneShoot (live copy used by the shoot code)
+        L.fallMin = 320;   // ThirdPersonController.minHighForDamage
+        L.carDmg = 667;    // PlayerBehavior - DamageCar() returns immediately when this byte is nonzero (found in the binary's own DamageCar())
+        L.setName = 0x1004e25f8; // PlayerBehavior::setName(string) - the game's own name setter, found in the binary
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -301,8 +303,6 @@ static void UnlockTick(void) {
 }
 
 // ---- Anti-freeze / anti-snow: WeaponEffectWatcher immunity flags; No fall damage: ThirdPersonController.minHighForDamage ----
-// 6.5.6 watcher layout (from metadata): humanoid @0x48, playerBehavior @0x50, currentEffects @0x58, then bools fire/electro/freeze/stun/toxic @0x60..0x64.
-// 4.4.1: the same layout is assumed RELATIVE to the back-pointer to the player (best effort - found at runtime and sanity-checked).
 static BOOL gImmunBad;
 static int gWFreeze = -1, gWStun = -1;
 static void *FindWatcher(void *p) {
@@ -339,6 +339,19 @@ static void NoFallTick(void) {
     float *pv = (float *)((char *)tc + L.fallMin);
     if (gNoFall) { if (cur != 1e9f) *pv = 1e9f; applied = YES; }
     else if (applied) { *pv = orig; applied = NO; }
+}
+// Anti-bulldoze (immune to being run over by cars): PlayerBehavior.DamageCar() checks this byte first and
+// returns immediately if it's nonzero, before any damage/stagger is applied - confirmed by disassembling
+// PlayerBehavior::DamageCar in the 6.5.6 binary.
+static void BulldozeTick(void) {
+    static BOOL applied;
+    if (L.carDmg < 0) return;
+    if (!gAntiBulldoze && !applied) return;
+    void *p = MyPlayer(); if (!p) return;
+    unsigned char *pv = (unsigned char *)p + L.carDmg;
+    unsigned char cur = 0; if (!SafeRead(pv, &cur, 1)) return;
+    if (gAntiBulldoze) { if (cur != 1) *pv = 1; applied = YES; }
+    else if (applied) { *pv = 0; applied = NO; }
 }
 
 static int WeaponSlots(void **vals) {
@@ -407,15 +420,17 @@ static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
-static void *NewStr(NSString *n) { return FakeStr(n); }
-// Writes the name string into the live player. 6.5.6: PlayerBehavior+864 -> name object, string at +224. 4.4.1: PlayerBehavior+416.
+// 6.5.6: call the game's own PlayerBehavior::setName(string) - found by disassembling the binary. This is
+// the real method the UI's own name field calls, so it updates the display, the save and anything else the
+// game itself keeps in sync, instead of guessing at field offsets.
 static NSString *SetNick(NSString *n) {
     void *p = MyPlayer(); if (!p) return @"no player yet";
-    void *s = NewStr(n); if (!s) return @"string class not found yet";
-    if (gVer == 441) { *(void **)((char *)p + L.pNick) = s; return nil; }
-    void *pn = NULL;
-    if (!SafeRead((char *)p + 864, &pn, 8) || !pn) return @"no name object yet";
-    *(void **)((char *)pn + 224) = s; return nil;
+    void *s = FakeStr(n); if (!s) return @"string class not found yet";
+    if (gVer == 441) {
+        *(void **)((char *)p + L.pNick) = s; return nil; // 4.4.1: no setName address available without that binary - best effort
+    }
+    if (L.setName > 0) { ((void (*)(void *, void *, void *))G(L.setName))(p, s, NULL); return nil; }
+    return @"setName not found";
 }
 static void Enforce(void) {
     static int tick;
@@ -424,22 +439,22 @@ static void Enforce(void) {
     if (gJet) JetTick();
     NoFallTick();
     ImmunTick();
+    BulldozeTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     if (gName.length && tick % 5 == 0) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if (![[d stringForKey:@"keyName"] isEqualToString:gName]) { [d setObject:gName forKey:@"keyName"]; }
-        void *p = MyPlayer(), *s = NULL, *pn = NULL;
-        if (p && gVer == 441 && SafeRead((char *)p + L.pNick, &s, 8)) { NSString *cur = ReadMStr(s); if (!cur || ![cur isEqualToString:gName]) SetNick(gName); }
-        else if (p && gVer == 656 && SafeRead((char *)p + 864, &pn, 8) && pn && SafeRead((char *)pn + 224, &s, 8)) { NSString *cur = ReadMStr(s); if (!cur || ![cur isEqualToString:gName]) SetNick(gName); }
+        void *p = MyPlayer();
+        if (p) SetNick(gName); // called every half second so the game can't quietly revert it
     }
 }
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
     if ([n hasPrefix:@"No fall"] && L.fallMin < 0) return @"No fall damage: not mapped for 4.4.1 yet";
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
-    if (gImmunBad && ![n hasPrefix:@"No fall"]) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
+    if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
 }
 
@@ -635,8 +650,9 @@ static UIImage *ThumbImg(void) {
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
-    // ---- NEW toggles, middle of the General tab ----
+    // ---- middle of the General tab ----
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
+    [self check:@"Anti-bulldoze (immune to being run over)" pg:0 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
     [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
     [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
@@ -713,7 +729,6 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:3 act:^{ [me loadSlot:i]; }];
     [self check:@"Dark theme" pg:4 on:NO act:^(BOOL on) { gDark = on; [me applyTheme]; }];
     [self action:@"Close menu" pg:4 act:^{ [me closeMenu]; }];
-    // Logs tab (page 5): blue = enabled, red = disabled
     [self action:@"Clear log" pg:5 act:^{ [me clearLog]; }];
     _logStart = _cy[5];
     if (gName.length) _nameTf.text = gName;
@@ -930,6 +945,11 @@ static UIImage *ThumbImg(void) {
 - (void)setAntiFreeze:(BOOL)on { gAntiFreeze = on; ImmunTick(); [self setInfo:NewMsg(@"Anti-freeze", on)]; }
 - (void)setAntiSnow:(BOOL)on { gAntiSnow = on; ImmunTick(); [self setInfo:NewMsg(@"Anti-snow", on)]; }
 - (void)setNoFall:(BOOL)on { gNoFall = on; NoFallTick(); [self setInfo:NewMsg(@"No fall damage", on)]; }
+- (void)setAntiBulldoze:(BOOL)on {
+    gAntiBulldoze = on; BulldozeTick();
+    if (L.carDmg < 0) { [self setInfo:@"Anti-bulldoze: not mapped for 4.4.1 yet"]; return; }
+    [self setInfo:NewMsg(@"Anti-bulldoze", on)];
+}
 - (void)setJet:(BOOL)on {
     gJet = on; if (on) JetTick();
     [self setInfo:on ? (gVer == 441 ? @"Infinite jetpack ON (needs a jetpack equipped)" : @"Infinite jetpack is 4.4.1 only") : @"Infinite jetpack OFF"];

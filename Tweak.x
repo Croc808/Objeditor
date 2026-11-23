@@ -174,7 +174,8 @@ static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
 static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
 // --- ported from ClientX's feature list, all client-side (own view/own player only, no server interaction) ---
-static BOOL gInvis, gAntiInvis, gAntiIce, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
+static BOOL gInvis, gAntiIce, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
+static __attribute__((unused)) BOOL gAntiInvis; // reserved - see the Anti-Invisibility note above InvisTick
 static BOOL gChamsOn[7]; // Detection, Glow, Wireframe, Dark, Color, Outline, Rainbow (indices 0-6)
 static float gFOV = -1.f; // -1 = "use the game's own FOV", only meaningful once the two FOV icalls above are filled in
 static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
@@ -461,6 +462,7 @@ static void CarJumpTick(void) {
 
 // ---- Titan Speed / Titan Ammo / Titan Rapid Fire: TL (declared above) has no offsets mapped at all yet -
 // this is scaffolding only, matching the player's FMod/weapon-mod pattern, ready for real offsets. ----
+static void WPutI(void *w, int off, int v); // forward decl - defined later, alongside WPut/WRead
 static FMod gTitanSpeedMod;
 static void *TitanObj(void) {
     if (TL.base < 0) return NULL; // not mapped yet - there is no known way to find the Titan instance at all

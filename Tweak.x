@@ -1,6 +1,6 @@
-// ObjEditor v14 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v14.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v14: Anti-bulldoze (immune to being run over) next to Anti-freeze, keyName setter now calls the game's real setName() on 6.5.6.
+// v14.1: build fix - setName address no longer stored in a 32-bit int field.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -139,7 +139,8 @@ static void ApplyBoxes(int counts[2]) {
     }
 }
 
-static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg, setName; } L;
+static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg; } L;
+static uintptr_t gSetNameAddr; // offset of PlayerBehavior::setName(string) within the binary - too big for a 32-bit int, kept separate
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
@@ -150,7 +151,7 @@ static void InitLayout(void) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
         L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
-        L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; L.setName = -1;
+        L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; gSetNameAddr = 0;
     } else {
         L.pTC = 544; L.pWM = 560; L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
         L.hp = 124; L.maxhp = 136; L.armor = 140; L.maxarmor = 152; L.immortal = 168; L.wmSlots = 104; L.ch = 136; L.am = 140; L.mch = 144; L.mam = 148;
@@ -158,8 +159,8 @@ static void InitLayout(void) {
         L.wBul = 260;      // BaseWeapon.bulletInOneShoot
         L.wCBul = 400;     // BaseWeapon.cBulletInOneShoot (live copy used by the shoot code)
         L.fallMin = 320;   // ThirdPersonController.minHighForDamage
-        L.carDmg = 667;    // PlayerBehavior - DamageCar() returns immediately when this byte is nonzero (found in the binary's own DamageCar())
-        L.setName = 0x1004e25f8; // PlayerBehavior::setName(string) - the game's own name setter, found in the binary
+        L.carDmg = 667;    // PlayerBehavior - DamageCar() returns immediately when this byte is nonzero
+        gSetNameAddr = 0x1004e25f8; // PlayerBehavior::setName(string) - the game's own name setter
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -429,7 +430,7 @@ static NSString *SetNick(NSString *n) {
     if (gVer == 441) {
         *(void **)((char *)p + L.pNick) = s; return nil; // 4.4.1: no setName address available without that binary - best effort
     }
-    if (L.setName > 0) { ((void (*)(void *, void *, void *))G(L.setName))(p, s, NULL); return nil; }
+    if (gSetNameAddr) { ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL); return nil; }
     return @"setName not found";
 }
 static void Enforce(void) {

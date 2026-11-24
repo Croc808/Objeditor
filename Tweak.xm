@@ -3,7 +3,7 @@
 // v15.1: Croc's Mod welcome screen + server login (Cloudflare Worker + Telegram). Mods only start after the server approves.
 // v15.2 (6.5.6 only): Anti-water (ThirdPersonController water speeds), FOV slider (real icalls), Invisibility (Renderer::set_enabled on playerMesh),
 //   Car jump / Vehicle speed (CarBehavior.jumpForce, RCC_CarControllerV3 maxspeed+engineTorque), Steal cars (carIWantGet + PlayerBehavior::GetInCar),
-//   Remove name character limit (menu name box). Offsets were read from the 6.5.6 IPA metadata + binary. NOT yet wired: Chams, Titan, Anti-ice, Lock Respawn.
+//   Remove name character limit (menu name box, now 20,000 chars). Offsets were read from the 6.5.6 IPA metadata + binary. NOT yet wired: Chams, Titan, Akimbo, Lock Respawn.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -158,7 +158,8 @@ typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
 static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
-static BOOL gInvis, gAntiIce, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
+static BOOL gInvis, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
+static BOOL gAkimbo; // visual-only: duplicates the held weapon mesh into the off hand. Needs the current-weapon field offset before it does anything.
 static __attribute__((unused)) BOOL gAntiInvis;
 static __attribute__((unused)) BOOL gChamsOn[7];
 static float gFOV = -1.f;
@@ -254,7 +255,7 @@ static void *StrKlass(void) {
 static void *FakeStr(NSString *s) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
     NSValue *v = cache[s]; if (v) return v.pointerValue;
-    void *sk = StrKlass(); NSUInteger n = s.length; if (!sk || n > 1000) return NULL;
+    void *sk = StrKlass(); NSUInteger n = s.length; if (!sk || n > 20000) return NULL;
     unsigned char *m = (unsigned char *)calloc(1, 0x14 + (n + 1) * 2);
     *(void **)m = sk; *(int *)(m + 0x10) = (int)n; [s getCharacters:(unichar *)(m + 0x14) range:NSMakeRange(0, n)];
     cache[s] = [NSValue valueWithPointer:m]; return m;
@@ -375,8 +376,7 @@ static void BulldozeTick(void) {
 }
 
 // ---- Anti-Water: ThirdPersonController.waterWalkSpeed/waterRunSpeed (6.5.6: +184/+188) are set equal to the normal walk/run speeds ----
-// ---- Anti-Ice: no ice field exists in WeaponEffectWatcher or ThirdPersonController, so it stays a no-op ----
-static int gWIce = -1; static __attribute__((unused)) int gWWater = -1;
+static __attribute__((unused)) int gWWater = -1;
 static void WaterTick(void) {
     static void *obj; static float ow = 0, orr = 0; static BOOL applied;
     if (L.waterWalk <= 0) return;
@@ -515,6 +515,10 @@ static void TitanTick(void) {
 // ---- Chams: not implemented (no way found yet to list enemies' renderers) ----
 static void ChamsTick(void) { }
 
+// ---- Akimbo: visual-only duplicate of the currently-held weapon mesh, mirrored into the off hand. No damage/fire-rate/animation changes.
+//      Needs the offset of PlayerBehavior's current-weapon field (and its hand-bone Transform) before this does anything - not mapped yet.
+static void AkimboTick(void) { }
+
 static int WeaponSlots(void **vals) {
     void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
     if (!p || !SafeRead((char *)p + L.pWM, &wm, 8) || !wm || !SafeRead((char *)wm + L.wmSlots, &dict, 8) || !dict ||
@@ -606,6 +610,7 @@ static void Enforce(void) {
     StealTick();
     TitanTick();
     ChamsTick();
+    AkimboTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
@@ -619,7 +624,6 @@ static void Enforce(void) {
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
     if ([n hasPrefix:@"No fall"] && L.fallMin < 0) return @"No fall damage: not mapped for 4.4.1 yet";
-    if ([n hasPrefix:@"Anti-ice"] && gWIce < 0) return @"Anti-ice: no ice field found in the game, so this does nothing";
     if ([n hasPrefix:@"Anti-water"] && L.waterWalk <= 0) return @"Anti-water: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Invisibility"] && gInvisBad) return @"Invisibility: playerMesh isn't a renderer on this build";
     if ([n hasPrefix:@"Invisibility"] && L.rendererField < 0) return @"Invisibility: not mapped for 4.4.1 yet";
@@ -629,6 +633,7 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if ([n hasPrefix:@"Titan"] && TL.base < 0) return @"Titan: class layout not mapped yet";
     if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Chams"]) return [n stringByAppendingString:@" - noted, but chams rendering isn't wired yet"];
+    if ([n hasPrefix:@"Akimbo"]) return [n stringByAppendingString:@" - noted, but the held-weapon offset isn't mapped yet, so nothing visual happens"];
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
@@ -816,7 +821,7 @@ static UIImage *ThumbImg(void) {
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
-    [self check:@"Remove name character limit (menu name box)" pg:0 on:NO act:^(BOOL on) { gNoNameLimit = on; [me setInfo:on ? @"Name limit removed for the menu name box (up to 1000 characters)" : @"Name limit back to 60"]; }];
+    [self check:@"Name limit: 20,000 characters (menu name box)" pg:0 on:NO act:^(BOOL on) { gNoNameLimit = on; [me setInfo:on ? @"Name limit set to 20,000 characters for the menu name box" : @"Name limit back to 60"]; }];
     [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. No fall damage and 300-bullet rapid fire are 6.5.6 only. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
@@ -825,13 +830,13 @@ static UIImage *ThumbImg(void) {
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
+    [self check:@"Akimbo (duplicate held weapon into off hand - not wired yet)" pg:0 on:NO act:^(BOOL on) { gAkimbo = on; AkimboTick(); [me setInfo:NewMsg(@"Akimbo", on)]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
     [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
     [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
-    [self check:@"Anti-ice (ice can't make you slip)" pg:0 on:NO act:^(BOOL on) { gAntiIce = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-ice", on)]; }];
     [self check:@"Anti-water (water effects can't slow you)" pg:0 on:NO act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
     [self check:@"Invisibility (hide your own model)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
     [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
@@ -1099,7 +1104,7 @@ static UIImage *ThumbImg(void) {
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { [self setInfo:@"Type a name first"]; return; }
-    NSUInteger cap = gNoNameLimit ? 1000 : 60; if (n.length > cap) n = [n substringToIndex:cap];
+    NSUInteger cap = gNoNameLimit ? 20000 : 60; if (n.length > cap) n = [n substringToIndex:cap];
     WriteKeyName(n); gName = n;
     NSString *err = SetNick(n);
     [self setInfo:err ? [NSString stringWithFormat:@"keyName '%@' saved and will be forced as soon as possible (%@)", n, err] : [NSString stringWithFormat:@"keyName '%@' saved, and forced onto your live player", n]];

@@ -1,11 +1,13 @@
-// ObjEditor v15.4 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v16.0 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v15.1: Croc's Mod welcome screen + server login (Cloudflare Worker + Telegram). Mods only start after the server approves.
-// v15.2 (6.5.6 only): Anti-water, FOV slider, Invisibility, Car jump / Vehicle speed, Steal cars, name limit option.
-// v15.3: removed Chams and Akimbo. Added "Scan car offsets" button (Vehicles tab).
-// v15.4: Vehicle speed now also writes RCC defMaxSpeed (+280) and uses a prefix class-name check (RCC_CarControll*), plus a safer class-name reader.
-//   Live offset sliders + CHECK ALL / dump buttons on the Vehicles tab. Titan speed is wired (TitanBehavior is the player's currentCar when you drive a Titan;
-//   TitanBehavior+712 = TitanController, +32 = moveSpeed). Titan ammo / rapid fire are still NOT mapped. Lock Respawn still not wired.
+// v16.0: every vehicle/Titan offset below was read from the 6.5.6 IL2CPP metadata + field-offset table (not guessed), and cross-checked
+//   against your CHECK ALL log (jumpForce 1064, RCC 824, defMaxSpeed 280=190, maxspeed 284=190, torque 224=9000, initialMaxSpeed 832=190, initialEngineTorque 836=9000).
+//   - Vehicle speed now scales: RCC maxspeed(284) + defMaxSpeed(280) + engineTorque(224) + the engine gearSpeed[] array (RCC+216)
+//     AND the game's own copies CarBehavior.initialMaxSpeed(832) / initialEngineTorque(836), so the game can't pull the values back down. Applied every 20 ms.
+//   - Titan: speed (TitanController+32 and TitanBehavior.initialMaxSpeed+900), unlimited ammo (reload timers/flag zeroed), rapid fire (reload/shot timers x0.1) are all wired.
+//   - Lock Respawn: when your health goes from dead to alive you are teleported to the saved spot (no respawn offset needed).
+//   - Removed the RCC offset test sliders (offsets are verified now). CHECK ALL + dump buttons stay.
+// v15.x: Croc's Mod welcome screen + server login, Anti-water, FOV, Invisibility, Car jump, Steal cars, name limit option, Scan car offsets.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -175,15 +177,18 @@ static void InitLayout(void) {
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
         L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
         L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; gSetNameAddr = 0;
-        L.respawnPos = -1; L.carJumpBase = -1; L.carJumpOff = -1; L.rendererField = -1; L.carSpeedOff = -1;
+        L.respawnPos = -1; L.carJumpBase = -1; L.carJumpOff = -1; L.rendererField = -1; L.carSpeedOff = -1; L.waterWalk = -1; L.waterRun = -1;
     } else {
-        L.pTC = 544; L.pWM = 560; L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
+        // Every value below was verified against the 6.5.6 IL2CPP field-offset table.
+        L.pTC = 544;       // PlayerBehavior.tController
+        L.pWM = 560;       // PlayerBehavior.weaponManager
+        L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
         L.hp = 124; L.maxhp = 136; L.armor = 140; L.maxarmor = 152; L.immortal = 168; L.wmSlots = 104; L.ch = 136; L.am = 140; L.mch = 144; L.mam = 148;
         L.wDmg = 188; L.wTbs = 248; L.wSpread = 212; L.wMin = 216; L.wMax = 224; L.wGrowth = 232;
         L.wBul = 260;      // BaseWeapon.bulletInOneShoot
         L.wCBul = 400;     // BaseWeapon.cBulletInOneShoot
         L.fallMin = 320;   // ThirdPersonController.minHighForDamage
-        L.carDmg = 667;    // PlayerBehavior - DamageCar() returns immediately when this byte is nonzero
+        L.carDmg = 667;    // PlayerBehavior.damageFromCar - DamageCar() returns immediately when this byte is nonzero
         gSetNameAddr = 0x1004e25f8; // PlayerBehavior::setName(string)
         L.respawnPos = -1; L.carJumpBase = 696; L.carJumpOff = 1064; L.rendererField = 496; L.carSpeedOff = 824; L.waterWalk = 184; L.waterRun = 188;
         // carJumpBase = PlayerBehavior.currentCar, carJumpOff = CarBehavior.jumpForce, carSpeedOff = CarBehavior.RCCcar,
@@ -367,7 +372,7 @@ static void NoFallTick(void) {
     if (gNoFall) { if (cur != 1e9f) *pv = 1e9f; applied = YES; }
     else if (applied) { *pv = orig; applied = NO; }
 }
-// Anti-bulldoze: PlayerBehavior.DamageCar() returns immediately when this byte is nonzero.
+// Anti-bulldoze: PlayerBehavior.damageFromCar (+667). DamageCar() returns immediately when this byte is nonzero.
 static void BulldozeTick(void) {
     static BOOL applied;
     if (L.carDmg < 0) return;
@@ -380,7 +385,6 @@ static void BulldozeTick(void) {
 }
 
 // ---- Anti-Water: ThirdPersonController.waterWalkSpeed/waterRunSpeed (6.5.6: +184/+188) are set equal to the normal walk/run speeds ----
-static __attribute__((unused)) int gWWater = -1;
 static void WaterTick(void) {
     static void *obj; static float ow = 0, orr = 0; static BOOL applied;
     if (L.waterWalk <= 0) return;
@@ -424,26 +428,37 @@ static void FOVTick(void) {
     else { ((void (*)(void *, float))sf)(cam, orig); applied = NO; }
 }
 
-// ---- Lock Respawn Position: remembers the position only; needs L.respawnPos to actually force it ----
+// ---- Lock Respawn Position: remembers where you are; the moment your health goes from dead (<=0) to alive you are put back there. ----
 static void LockRespawnCapture(void) {
     void *p = MyPlayer(); if (!p) return;
     gLockedRespawn = GetPos(GetTransform(p)); gHaveLockedRespawn = YES;
 }
 static void LockRespawnTick(void) {
-    if (!gLockRespawn || !gHaveLockedRespawn || L.respawnPos < 0) return;
+    static int prevHp = 1, hold;
+    if (!gLockRespawn || !gHaveLockedRespawn) { prevHp = 1; hold = 0; return; }
     void *p = MyPlayer(); if (!p) return;
-    (void)p;
+    int hp = 1; if (!SafeRead((char *)p + L.hp, &hp, 4)) return;
+    if (prevHp <= 0 && hp > 0) hold = 20;   // just respawned: keep putting you back for ~0.4 s so the game's own spawn can't win
+    prevHp = hp;
+    if (hold > 0) { hold--; void *t = GetTransform(p); if (t) SetPos(t, gLockedRespawn); }
 }
 
-// ---- Cars (6.5.6): player.currentCar (+696) -> CarBehavior; jumpForce (+1064); RCCcar (+824) -> RCC_CarControllerV3 defMaxSpeed (+280) / maxspeed (+284) / engineTorque (+224) ----
-#define OFF_RCC_MAXSPD 284
-#define OFF_RCC_DEFMAX 280
+// ---- Cars (6.5.6). All offsets verified from the IL2CPP field-offset table + your CHECK ALL log:
+//   PlayerBehavior: currentCar +696, nearestCar +512, carIWantGet +704, damageFromCar +667
+//   CarBehavior   : RCCcar +824, initialMaxSpeed +832, initialEngineTorque +836, jumpForce +1064
+//   RCC_CarControllerV3: gearSpeed[] +216, engineTorque +224, defMaxSpeed +280, maxspeed +284 ----
+#define OFF_RCC_GEAR 216
 #define OFF_RCC_TORQUE 224
+#define OFF_RCC_DEFMAX 280
+#define OFF_RCC_MAXSPD 284
+#define OFF_CAR_INITSPD 832
+#define OFF_CAR_INITTQ 836
 #define OFF_NEARCAR 512   // PlayerBehavior.nearestCar
 #define OFF_WANTCAR 704   // PlayerBehavior.carIWantGet
 static BOOL gCarJumpOn, gCarSpeedOn, gSteal; static float gCarJumpMult = 1.f, gCarSpeedMult = 1.f;
-static int gRccSpd = OFF_RCC_MAXSPD, gRccTq = OFF_RCC_TORQUE;   // adjustable live from the Vehicles tab
 static BOOL SaneF(float v) { return v == v && fabsf(v) > 0.001f && fabsf(v) < 1e6f; }
+static BOOL RdF(void *b, int off, float *o) { return b && SafeRead((char *)b + off, o, 4) && SaneF(*o); }
+static void WrF(void *b, int off, float v) { float t; if (b && SafeRead((char *)b + off, &t, 4)) *(float *)((char *)b + off) = v; }
 static void *CurCar(void) {
     void *p = MyPlayer(); if (!p || L.carJumpBase < 0) return NULL;
     void *c = NULL;
@@ -457,47 +472,78 @@ static void *RccOf(void *car) {
     if (strncmp(n, "RCC_CarControll", 15)) return NULL;   // name check matches any version suffix
     return r;
 }
-static void CarModsTick(void) {
-    static void *car; static float oj, om, ot, od; static BOOL aj, as, hd; static int os_ = -1, ot_ = -1;
-    BOOL wj = gCarJumpOn && L.carJumpOff >= 0, ws = gCarSpeedOn && L.carSpeedOff >= 0;
-    if (!wj && !ws && !aj && !as) return;
-    void *c = CurCar();
-    BOOL offChanged = as && (os_ != gRccSpd || ot_ != gRccTq);
-    if (c != car || offChanged) {   // left the car, changed car, or changed offsets: restore the old values first
-        if (car && ObjIs(car, "CarBehavior")) {
-            if (aj && c != car) *(float *)((char *)car + L.carJumpOff) = oj;
-            void *r0 = RccOf(car);
-            if (as && r0) {
-                if (os_ >= 0) *(float *)((char *)r0 + os_) = om;
-                if (ot_ >= 0) *(float *)((char *)r0 + ot_) = ot;
-                if (hd) *(float *)((char *)r0 + OFF_RCC_DEFMAX) = od;
+// RCC gearSpeed is a float[] (IL2CPP array: length at +0x18, elements from +0x20). Returns a pointer to the elements or NULL.
+static float *GearArr(void *r, int *n) {
+    void *arr = NULL; long long len = 0;
+    if (!r || !SafeRead((char *)r + OFF_RCC_GEAR, &arr, 8) || !arr || (uintptr_t)arr < 0x100000000ULL) return NULL;
+    if (!SafeRead((char *)arr + 0x18, &len, 8) || len < 1 || len > 16) return NULL;
+    for (long long i = 0; i < len; i++) { float t; if (!SafeRead((char *)arr + 0x20 + i * 4, &t, 4) || t != t || fabsf(t) > 1e5f) return NULL; }
+    *n = (int)len; return (float *)((char *)arr + 0x20);
+}
+typedef struct {
+    void *car; BOOL aj, as; float oj, om, od, ot, oi, oq; BOOL hd, ht, hi, hq; float gear[16]; int gn;
+} CarSave;
+static CarSave gCS;
+static void CarRestore(CarSave *z) {
+    void *c = z->car;
+    if (c && ObjIs(c, "CarBehavior")) {
+        if (z->aj) WrF(c, L.carJumpOff, z->oj);
+        if (z->as) {
+            void *r = RccOf(c);
+            if (z->hi) WrF(c, OFF_CAR_INITSPD, z->oi);
+            if (z->hq) WrF(c, OFF_CAR_INITTQ, z->oq);
+            if (r) {
+                WrF(r, OFF_RCC_MAXSPD, z->om);
+                if (z->hd) WrF(r, OFF_RCC_DEFMAX, z->od);
+                if (z->ht) WrF(r, OFF_RCC_TORQUE, z->ot);
+                int n = 0; float *g = GearArr(r, &n);
+                if (g && z->gn > 0 && n == z->gn) for (int i = 0; i < n; i++) g[i] = z->gear[i];
             }
         }
-        if (c != car) aj = NO;
-        car = c; as = NO; hd = NO;
     }
+    memset(z, 0, sizeof *z);
+}
+static void CarModsTick(void) {
+    CarSave *z = &gCS;
+    BOOL wj = gCarJumpOn && L.carJumpOff >= 0, ws = gCarSpeedOn && L.carSpeedOff >= 0;
+    if (!wj && !ws && !z->aj && !z->as) return;
+    void *c = CurCar();
+    if (c != z->car) { CarRestore(z); z->car = c; }   // left the car or changed car: put the old one back first
     if (!c) return;
     float v = 0;
-    if (wj && SafeRead((char *)c + L.carJumpOff, &v, 4)) {
-        if (!aj) { oj = v; aj = YES; }
-        *(float *)((char *)c + L.carJumpOff) = oj * gCarJumpMult;
-    } else if (aj && !wj) { *(float *)((char *)c + L.carJumpOff) = oj; aj = NO; }
-    void *r = RccOf(c);
-    if (ws && r && gRccSpd >= 0 && SafeRead((char *)r + gRccSpd, &v, 4) && (as || SaneF(v))) {
-        float t = 0; BOOL hasT = gRccTq >= 0 && SafeRead((char *)r + gRccTq, &t, 4) && (as || SaneF(t));
-        if (!as) {
-            om = v; ot = t; os_ = gRccSpd; ot_ = hasT ? gRccTq : -1; as = YES;
-            // the game's own max-speed default (defMaxSpeed) is raised together with maxspeed so it can't pull maxspeed back down
-            hd = (gRccSpd == OFF_RCC_MAXSPD) && SafeRead((char *)r + OFF_RCC_DEFMAX, &od, 4) && SaneF(od);
+    if (wj) {
+        if (RdF(c, L.carJumpOff, &v) || z->aj) {
+            if (!z->aj) { z->oj = v; z->aj = YES; }
+            WrF(c, L.carJumpOff, z->oj * gCarJumpMult);
         }
-        *(float *)((char *)r + os_) = om * gCarSpeedMult;
-        if (ot_ >= 0) *(float *)((char *)r + ot_) = ot * gCarSpeedMult;
-        if (hd) *(float *)((char *)r + OFF_RCC_DEFMAX) = od * gCarSpeedMult;
-    } else if (as && !ws && r) {
-        if (os_ >= 0) *(float *)((char *)r + os_) = om;
-        if (ot_ >= 0) *(float *)((char *)r + ot_) = ot;
-        if (hd) *(float *)((char *)r + OFF_RCC_DEFMAX) = od;
-        as = NO; hd = NO;
+    } else if (z->aj) { WrF(c, L.carJumpOff, z->oj); z->aj = NO; }
+    void *r = RccOf(c);
+    if (ws && r) {
+        float ms = 0;
+        if (z->as || RdF(r, OFF_RCC_MAXSPD, &ms)) {
+            if (!z->as) {
+                z->om = ms;
+                z->hd = RdF(r, OFF_RCC_DEFMAX, &z->od);
+                z->ht = RdF(r, OFF_RCC_TORQUE, &z->ot);
+                z->hi = RdF(c, OFF_CAR_INITSPD, &z->oi);
+                z->hq = RdF(c, OFF_CAR_INITTQ, &z->oq);
+                int n = 0; float *g = GearArr(r, &n);
+                z->gn = 0; if (g) { z->gn = n; for (int i = 0; i < n; i++) z->gear[i] = g[i]; }
+                z->as = YES;
+            }
+            float m = gCarSpeedMult;
+            WrF(r, OFF_RCC_MAXSPD, z->om * m);
+            if (z->hd) WrF(r, OFF_RCC_DEFMAX, z->od * m);
+            if (z->ht) WrF(r, OFF_RCC_TORQUE, z->ot * m);
+            if (z->hi) WrF(c, OFF_CAR_INITSPD, z->oi * m);   // the game's own copies: stops it resetting the RCC values
+            if (z->hq) WrF(c, OFF_CAR_INITTQ, z->oq * m);
+            int n = 0; float *g = GearArr(r, &n);
+            if (g && z->gn > 0 && n == z->gn) for (int i = 0; i < n; i++) g[i] = z->gear[i] * m;
+        }
+    } else if (z->as && !ws) {
+        CarSave keep = *z; BOOL kj = z->aj;
+        z->aj = NO; CarRestore(z);   // restores speed fields (jump is handled below)
+        z->car = c; z->aj = kj; z->oj = keep.oj;
     }
 }
 // Steal cars: points the game's own "car I want to get into" at the nearest car every tick, so the door button targets it.
@@ -509,7 +555,7 @@ static void StealTick(void) {
     if (!SafeRead((char *)p + OFF_NEARCAR, &nc, 8) || !nc || !ObjIs(nc, "CarBehavior")) return;
     *(void **)((char *)p + OFF_WANTCAR) = nc;
 }
-// "Enter nearest car now": sets carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (no arguments).
+// "Enter nearest car now": sets carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (0x1004eb824, no arguments).
 static NSString *EnterNearestCar(void) {
     if (gVer != 656) return @"Steal cars is 6.5.6 only";
     void *p = MyPlayer(); if (!p) return @"No player yet - start a mission first";
@@ -527,7 +573,7 @@ static NSString *CarScan(void) {
     for (int off = 0; off < 1400; off += 8) {
         void *c = NULL; if (!SafeRead((char *)p + off, &c, 8) || (uintptr_t)c < 0x100000000ULL) continue;
         char n[16]; ClassName(c, n);
-        if (strncmp(n, "Car", 3) && strncmp(n, "RCC", 3)) continue;
+        if (strncmp(n, "Car", 3) && strncmp(n, "RCC", 3) && strncmp(n, "Titan", 5)) continue;
         [o appendFormat:@"player+%d=%s | ", off, n];
         if (!first && !strncmp(n, "CarBehavior", 11)) first = c;
     }
@@ -544,7 +590,7 @@ static NSString *CarFloatDump(int which) {
     void *c = CurCar(); if (!c) return @"Sit in a car first";
     void *o = which == 0 ? RccOf(c) : c; if (!o) return @"RCC object not found - run Scan car offsets";
     NSMutableString *s = [NSMutableString string];
-    for (int off = 0; off < (which == 0 ? 720 : 1400); off += 4) {
+    for (int off = 0; off < (which == 0 ? 780 : 1400); off += 4) {
         float v = 0; if (!SafeRead((char *)o + off, &v, 4) || !SaneF(v)) continue;
         [s appendFormat:@"%d=%.4g%s ", off, v, (fabsf(v) >= 30 && fabsf(v) <= 500) ? "*" : ""];
     }
@@ -556,25 +602,44 @@ static NSString *CarVerify(void) {
     NSMutableString *s = [NSMutableString string]; char n[16];
     void *c = CurCar(); void *r = c ? RccOf(c) : NULL; float v = 0;
     [s appendFormat:@"Car (player+%d): %s | ", L.carJumpBase, c ? "OK" : "NOT IN CAR"];
-    if (c && SafeRead((char *)c + L.carJumpOff, &v, 4)) [s appendFormat:@"jumpForce @%d = %.4g%s | ", L.carJumpOff, v, SaneF(v) ? "" : " (odd value - probably wrong)"];
+    if (c && SafeRead((char *)c + L.carJumpOff, &v, 4)) [s appendFormat:@"jumpForce @%d = %.4g%s | ", L.carJumpOff, v, SaneF(v) ? "" : " (odd value)"];
     else [s appendFormat:@"jumpForce @%d: unreadable | ", L.carJumpOff];
+    if (c && SafeRead((char *)c + OFF_CAR_INITSPD, &v, 4)) [s appendFormat:@"initialMaxSpeed @%d = %.4g | ", OFF_CAR_INITSPD, v];
+    if (c && SafeRead((char *)c + OFF_CAR_INITTQ, &v, 4)) [s appendFormat:@"initialEngineTorque @%d = %.4g | ", OFF_CAR_INITTQ, v];
     [s appendFormat:@"RCC (car+%d): %s | ", L.carSpeedOff, r ? "OK" : "NOT FOUND"];
-    if (r && gRccSpd >= 0 && SafeRead((char *)r + gRccSpd, &v, 4)) [s appendFormat:@"speed @%d = %.4g%s | ", gRccSpd, v, SaneF(v) ? "" : " (odd value - probably wrong)"];
-    if (r && gRccTq >= 0 && SafeRead((char *)r + gRccTq, &v, 4)) [s appendFormat:@"torque @%d = %.4g%s | ", gRccTq, v, SaneF(v) ? "" : " (odd value - probably wrong)"];
+    if (r && SafeRead((char *)r + OFF_RCC_MAXSPD, &v, 4)) [s appendFormat:@"maxspeed @%d = %.4g%s | ", OFF_RCC_MAXSPD, v, SaneF(v) ? "" : " (odd value)"];
     if (r && SafeRead((char *)r + OFF_RCC_DEFMAX, &v, 4)) [s appendFormat:@"defMaxSpeed @%d = %.4g | ", OFF_RCC_DEFMAX, v];
+    if (r && SafeRead((char *)r + OFF_RCC_TORQUE, &v, 4)) [s appendFormat:@"engineTorque @%d = %.4g | ", OFF_RCC_TORQUE, v];
+    int gn = 0; float *g = r ? GearArr(r, &gn) : NULL;
+    if (g) { [s appendString:@"gearSpeed[] = "]; for (int i = 0; i < gn; i++) [s appendFormat:@"%.4g ", g[i]]; [s appendString:@"| "]; }
+    else if (r) [s appendString:@"gearSpeed[]: not readable | "];
     unsigned char b = 9; BOOL okb = L.carDmg >= 0 && SafeRead((char *)p + L.carDmg, &b, 1);
-    [s appendFormat:@"Anti-bulldoze byte @%d = %d %s | ", L.carDmg, b, (okb && b <= 1) ? "(plausible flag)" : "(not a 0/1 flag - probably wrong)"];
+    [s appendFormat:@"Anti-bulldoze byte @%d = %d %s | ", L.carDmg, b, (okb && b <= 1) ? "(ok)" : "(not a 0/1 flag)"];
     void *nc = NULL; SafeRead((char *)p + OFF_NEARCAR, &nc, 8); ClassName(nc, n);
     [s appendFormat:@"nearestCar @%d = %s | ", OFF_NEARCAR, nc ? n : "null (walk next to a car)"];
     void *wc = NULL; SafeRead((char *)p + OFF_WANTCAR, &wc, 8); ClassName(wc, n);
     [s appendFormat:@"carIWantGet @%d = %s | ", OFF_WANTCAR, wc ? n : "null"];
     void *cc = NULL; SafeRead((char *)p + L.carJumpBase, &cc, 8); ClassName(cc, n);
-    [s appendFormat:@"currentCar = %s%s | ", cc ? n : "null", (cc && !strncmp(n, "TitanBehavior", 13)) ? " (Titan: speed slider works)" : ""];
+    [s appendFormat:@"currentCar = %s%s | ", cc ? n : "null", (cc && !strncmp(n, "TitanBehavior", 13)) ? " (Titan)" : ""];
     return s;
 }
 
-// ---- Titan (6.5.6): when you drive a Titan, player.currentCar (+696) is a TitanBehavior; TitanBehavior+712 = TitanController; TitanController+32 = moveSpeed.
-//      Titan ammo / rapid fire are NOT mapped yet. ----
+// ---- Titan (6.5.6). When you drive a Titan, PlayerBehavior.currentCar (+696) is a TitanBehavior. Offsets verified from the field-offset table:
+//   TitanBehavior: titanController +712, initialMaxSpeed +900, mainWeaponsMaxTimeToReload +932, mainWeaponsCurrentTimeToReload +936,
+//                  reloadMainWeaponsTime +940, reloadingMainWeapons +944 (bool), additionalWeaponsShootingTime +948,
+//                  reloadAdditionalWeaponsTime +952, additionalWeaponsCurrentTimeToReload +956
+//   TitanController: moveSpeed +32 ----
+#define OFF_TB_CTRL 712
+#define OFF_TB_INITSPD 900
+#define OFF_TB_MAXRELOAD 932
+#define OFF_TB_CURRELOAD 936
+#define OFF_TB_RELOAD 940
+#define OFF_TB_RELOADING 944
+#define OFF_TB_ADDSHOOT 948
+#define OFF_TB_ADDRELOAD 952
+#define OFF_TB_ADDCUR 956
+#define OFF_TC_MOVE 32
+#define TITAN_RAPID 0.1f
 static FMod gTitanSpeedMod;
 static void *CurTitan(void) {
     void *p = MyPlayer(); if (!p || gVer != 656 || L.carJumpBase < 0) return NULL;
@@ -582,24 +647,53 @@ static void *CurTitan(void) {
     if (!SafeRead((char *)p + L.carJumpBase, &c, 8) || !c || !ObjIs(c, "TitanBehavior")) return NULL;
     return c;
 }
-static void TitanTick(void) {
-    static void *t0, *tc0; static float os; static BOOL ap;
-    BOOL want = gTitanSpeedMod.on && gVer == 656;
-    if (!want && !ap) return;
-    void *t = CurTitan();
-    if (t != t0) {   // left the Titan or changed Titan: put the old one back
-        if (ap && tc0 && ObjIs(tc0, "TitanController")) *(float *)((char *)tc0 + 32) = os;
-        ap = NO; t0 = t; tc0 = NULL;
+static const int kTRapid[4] = { OFF_TB_MAXRELOAD, OFF_TB_RELOAD, OFF_TB_ADDSHOOT, OFF_TB_ADDRELOAD };
+typedef struct { void *t; BOOL as, ar; float spd, init, rp[4]; BOOL hs, hi, hr[4]; } TitanSave;
+static TitanSave gTS;
+static void TitanRestore(TitanSave *z) {
+    void *t = z->t;
+    if (t && ObjIs(t, "TitanBehavior")) {
+        void *tc = NULL; SafeRead((char *)t + OFF_TB_CTRL, &tc, 8);
+        if (z->as) { if (z->hs && tc && ObjIs(tc, "TitanController")) WrF(tc, OFF_TC_MOVE, z->spd); if (z->hi) WrF(t, OFF_TB_INITSPD, z->init); }
+        if (z->ar) for (int i = 0; i < 4; i++) if (z->hr[i]) WrF(t, kTRapid[i], z->rp[i]);
     }
+    memset(z, 0, sizeof *z);
+}
+static void TitanTick(void) {
+    TitanSave *z = &gTS;
+    BOOL ws = gTitanSpeedMod.on && gVer == 656, wr = gTitanRapid && gVer == 656, wa = gTitanAmmo && gVer == 656;
+    if (!ws && !wr && !wa && !z->as && !z->ar) return;
+    void *t = CurTitan();
+    if (t != z->t) { TitanRestore(z); z->t = t; }   // left the Titan or changed Titan: put the old one back
     if (!t) return;
-    void *tc = NULL;
-    if (!SafeRead((char *)t + 712, &tc, 8) || !tc || !ObjIs(tc, "TitanController")) return;
-    tc0 = tc;
-    float v = 0; if (!SafeRead((char *)tc + 32, &v, 4)) return;
-    if (want) {
-        if (!ap) { if (!SaneF(v)) return; os = v; ap = YES; }
-        *(float *)((char *)tc + 32) = os * (gTitanSpeedMod.val > 0 ? gTitanSpeedMod.val : 1.f);
-    } else if (ap) { *(float *)((char *)tc + 32) = os; ap = NO; }
+    void *tc = NULL; SafeRead((char *)t + OFF_TB_CTRL, &tc, 8);
+    BOOL tcOk = tc && ObjIs(tc, "TitanController");
+    // speed
+    if (ws && tcOk) {
+        if (!z->as) { z->hs = RdF(tc, OFF_TC_MOVE, &z->spd); z->hi = RdF(t, OFF_TB_INITSPD, &z->init); z->as = (z->hs || z->hi); }
+        float m = gTitanSpeedMod.val > 0 ? gTitanSpeedMod.val : 1.f;
+        if (z->hs) WrF(tc, OFF_TC_MOVE, z->spd * m);
+        if (z->hi) WrF(t, OFF_TB_INITSPD, z->init * m);
+    } else if (z->as && !ws) {
+        if (z->hs && tcOk) WrF(tc, OFF_TC_MOVE, z->spd);
+        if (z->hi) WrF(t, OFF_TB_INITSPD, z->init);
+        z->as = NO; z->hs = z->hi = NO;
+    }
+    // rapid fire: every reload / repeat-shot time x0.1
+    if (wr) {
+        if (!z->ar) { for (int i = 0; i < 4; i++) z->hr[i] = RdF(t, kTRapid[i], &z->rp[i]); z->ar = YES; }
+        for (int i = 0; i < 4; i++) if (z->hr[i]) WrF(t, kTRapid[i], z->rp[i] * TITAN_RAPID);
+    } else if (z->ar) {
+        for (int i = 0; i < 4; i++) if (z->hr[i]) WrF(t, kTRapid[i], z->rp[i]);
+        z->ar = NO; memset(z->hr, 0, sizeof z->hr);
+    }
+    // unlimited ammo: both weapon groups are never "reloading" and never wait
+    if (wa) {
+        unsigned char b = 0; float zero = 0.f, tmp;
+        if (SafeRead((char *)t + OFF_TB_RELOADING, &b, 1) && b <= 1) *(unsigned char *)((char *)t + OFF_TB_RELOADING) = 0;
+        if (SafeRead((char *)t + OFF_TB_CURRELOAD, &tmp, 4)) *(float *)((char *)t + OFF_TB_CURRELOAD) = zero;
+        if (SafeRead((char *)t + OFF_TB_ADDCUR, &tmp, 4)) *(float *)((char *)t + OFF_TB_ADDCUR) = zero;
+    }
 }
 
 static int WeaponSlots(void **vals) {
@@ -662,7 +756,8 @@ static void WeaponModsTick(void) {
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
-static void FastTick(void) { WeaponModsTick(); }
+// runs every 20 ms: weapons, plus the vehicle/Titan/respawn hooks so the game can't overwrite them between the slower 0.1 s ticks
+static void FastTick(void) { WeaponModsTick(); CarModsTick(); TitanTick(); LockRespawnTick(); }
 
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -688,10 +783,7 @@ static void Enforce(void) {
     IceWaterTick();
     InvisTick();
     FOVTick();
-    LockRespawnTick();
-    CarModsTick();
     StealTick();
-    TitanTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
@@ -708,11 +800,11 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if ([n hasPrefix:@"Anti-water"] && L.waterWalk <= 0) return @"Anti-water: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Invisibility"] && gInvisBad) return @"Invisibility: playerMesh isn't a renderer on this build";
     if ([n hasPrefix:@"Invisibility"] && L.rendererField < 0) return @"Invisibility: not mapped for 4.4.1 yet";
-    if ([n hasPrefix:@"Lock respawn"] && L.respawnPos < 0) return @"Lock respawn: offset not mapped yet (position is remembered, but can't be forced yet)";
     if ([n hasPrefix:@"Car jump"] && (L.carJumpBase < 0 || L.carJumpOff < 0)) return @"Car jump height: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Vehicle speed"] && (L.carJumpBase < 0 || L.carSpeedOff < 0)) return @"Vehicle speed: not mapped for 4.4.1 yet";
-    if ([n hasPrefix:@"Titan speed"] && gVer != 656) return @"Titan speed: 6.5.6 only";
-    if ([n hasPrefix:@"Titan"] && ![n hasPrefix:@"Titan speed"]) return @"Titan ammo / rapid fire: not mapped yet";
+    if (([n hasPrefix:@"Titan"] || [n hasPrefix:@"Lock respawn"]) && gVer != 656 && ![n hasPrefix:@"Lock"]) return [n stringByAppendingString:@": 6.5.6 only"];
+    if ([n hasPrefix:@"Titan"] && !CurTitan()) return [n stringByAppendingString:@" ON - applies while you are driving a Titan"];
+    if ([n hasPrefix:@"Vehicle speed"] && !CurCar()) return @"Vehicle speed ON - applies while you are driving a car";
     if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: not mapped for 4.4.1 yet";
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
@@ -919,7 +1011,9 @@ static UIImage *ThumbImg(void) {
     [self check:@"Anti-water (water effects can't slow you)" pg:0 on:NO act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
     [self check:@"Invisibility (hide your own model)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
     [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
-    [self check:@"Lock respawn position (capture now)" pg:0 on:NO act:^(BOOL on) { gLockRespawn = on; if (on) LockRespawnCapture(); [me setInfo:NewMsg(@"Lock respawn", on)]; }];
+    [self check:@"Lock respawn position (saves where you stand now)" pg:0 on:NO act:^(BOOL on) {
+        gLockRespawn = on; if (on) LockRespawnCapture();
+        [me setInfo:on ? (gHaveLockedRespawn ? @"Lock respawn ON - after you die you are put back at this spot" : @"Lock respawn ON - but no player yet, turn it off and on again in a mission") : @"Lock respawn OFF"]; }];
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
     [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
@@ -934,26 +1028,21 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     // ==== Vehicles tab (pg:1) ====
-    [self note:@"Car and Titan mods (6.5.6). Titan speed works while driving a Titan; Titan ammo / rapid fire are not mapped. If a car mod does nothing, run CHECK ALL and the dump buttons, then read the Log tab." pg:1];
+    [self note:@"Car and Titan mods (6.5.6). Every offset is verified. Car speed/jump apply while you drive a car; Titan speed, ammo and rapid fire apply while you drive a Titan. If something does nothing, tap CHECK ALL while driving and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
     [self check:@"Steal cars (door button targets the nearest car, even enemy ones)" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
     [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
-    [self action:@"Scan car offsets (sit in a car first)" pg:1 act:^{
-        NSString *s = CarScan(); [me setInfo:@"Car scan done - see Log tab"];
-        for (NSUInteger i = 0; i < s.length; i += 70) [me addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)70, s.length - i))] on:YES];
-    }];
     void (^dumpLog)(NSString *) = ^(NSString *s) { for (NSUInteger i = 0; i < s.length; i += 60) [me addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES]; };
+    [self action:@"Scan car offsets (sit in a car first)" pg:1 act:^{ dumpLog(CarScan()); [me setInfo:@"Car scan done - see Log tab"]; }];
     [self action:@"CHECK ALL car-tab mods (sit in a car first)" pg:1 act:^{ dumpLog(CarVerify()); [me setInfo:@"Check done - see Log tab"]; }];
-    [self action:@"Dump RCC float fields (speed candidates)" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
-    [self action:@"Dump car float fields (jump candidates)" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
-    [self slider:@"RCC speed field offset (live test, default 284)" pg:1 min:0.f max:700.f def:284.f tmax:700.f act:^(float v) { gRccSpd = ((int)(v + 0.5f) / 4) * 4; [me setInfo:[NSString stringWithFormat:@"Speed field offset = %d", gRccSpd]]; }];
-    [self slider:@"RCC torque field offset (-1 = off, default 224)" pg:1 min:-1.f max:700.f def:224.f tmax:700.f act:^(float v) { gRccTq = v < 0 ? -1 : ((int)(v + 0.5f) / 4) * 4; [me setInfo:[NSString stringWithFormat:@"Torque field offset = %d", gRccTq]]; }];
+    [self action:@"Dump RCC float fields" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
+    [self action:@"Dump car float fields" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
     [self check:@"Car jump height boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
     [self slider:@"Car jump height (x multiplier)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) { gCarJumpMult = v; [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
     [self slider:@"Vehicle speed (x multiplier)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
-    [self check:@"Titan: unlimited ammo (not mapped yet)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
-    [self check:@"Titan: rapid fire (not mapped yet)" pg:1 on:NO act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
+    [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
+    [self check:@"Titan: rapid fire (reload + repeat-shot times x0.1)" pg:1 on:NO act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
     [self slider:@"Titan speed (x multiplier, while driving a Titan)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
         gTitanSpeedMod.on = (v != 1.f); gTitanSpeedMod.val = v; [me setInfo:NewMsg(@"Titan speed", gTitanSpeedMod.on)]; }];
     // ==== Edit tab (pg:2) ====

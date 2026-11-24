@@ -608,7 +608,7 @@ static BOOL Pick(CGPoint p, void **outT) {
     if (!s2r || !rc) return NO;
     float sx = (float)ScreenW() / UIScreen.mainScreen.bounds.size.width;
     float sy = (float)ScreenH() / UIScreen.mainScreen.bounds.size.height;
-    V3 sp = { p.x * sx, ScreenH() - p.y * sy, 0 };
+    V3 sp = { (float)(p.x * sx), (float)(ScreenH() - p.y * sy), 0 };
     Ray ray; RaycastHit hit; memset(&hit, 0, sizeof hit);
     ((void (*)(void *, V3 *, Ray *))s2r)(cam, &sp, &ray);
     BOOL ok = ((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -1, 2);

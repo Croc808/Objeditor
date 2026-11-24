@@ -1,9 +1,9 @@
-// ObjEditor v15.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v15.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v15.1: Croc's Mod welcome screen + server login (Cloudflare Worker + Telegram). Mods only start after the server approves.
-// Fixes: Edit tab rows use endRow:2, Anti-bulldoze only on Vehicles tab, shorter Vehicles note.
-// Several toggles (Anti-Ice/Water, Invisibility, FOV, Lock Respawn, Car Jump/Speed, Titan, Chams) are scaffolding only and
-// do nothing until real offsets are filled in (they fail safe with a status message).
+// v15.2 (6.5.6 only): Anti-water (ThirdPersonController water speeds), FOV slider (real icalls), Invisibility (Renderer::set_enabled on playerMesh),
+//   Car jump / Vehicle speed (CarBehavior.jumpForce, RCC_CarControllerV3 maxspeed+engineTorque), Steal cars (carIWantGet + PlayerBehavior::GetInCar),
+//   Remove name character limit (menu name box). Offsets were read from the 6.5.6 IPA metadata + binary. NOT yet wired: Chams, Titan, Anti-ice, Lock Respawn.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -45,7 +45,7 @@ static const uintptr_t kA656[NKI + 3] = {
     0x10182c0e4, 0x10182c12c, 0x10182c33c, 0x10182c37c, 0x10182c258, 0x10182c294, 0x10182abc0, 0x10182ac1c,
     0x10181f02c, 0x10181f048, 0x1016651c8, 0x101665208, 0x101665154, 0x101665194, 0x101664e68, 0x10182a768,
     0x10182a7d8, 0x10182a728, 0x10182b798, 0x10182ce50, 0x10181c374, 0x10181c304, 0x10181c338, 0x10181c440,
-    0 /*TODO fieldOfView get*/, 0 /*TODO fieldOfView set*/, 0 /*TODO Renderer::set_enabled*/,
+    0x1018283bc, 0x1018283e0, 0x10181e2a0,
 };
 static const uintptr_t kA441[NKI + 3] = {
     0x1010d7604, 0x1010d75ac, 0x1010d7110, 0x1010d7154, 0x1010d7364, 0x1010d738c, 0x100f4e654, 0x100f4e508,
@@ -151,7 +151,7 @@ static void ApplyBoxes(int counts[2]) {
 }
 
 static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg,
-    respawnPos, carJumpBase, carJumpOff, rendererField, carSpeedOff; } L;
+    respawnPos, carJumpBase, carJumpOff, rendererField, carSpeedOff, waterWalk, waterRun; } L;
 static struct { int base, speedOff, chOff, mchOff, tbsOff; } TL = { -1, -1, -1, -1, -1 };
 static uintptr_t gSetNameAddr;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
@@ -163,7 +163,7 @@ static __attribute__((unused)) BOOL gAntiInvis;
 static __attribute__((unused)) BOOL gChamsOn[7];
 static float gFOV = -1.f;
 static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
-static NSString *gName;
+static NSString *gName; static BOOL gNoNameLimit;
 static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
@@ -180,7 +180,9 @@ static void InitLayout(void) {
         L.fallMin = 320;   // ThirdPersonController.minHighForDamage
         L.carDmg = 667;    // PlayerBehavior - DamageCar() returns immediately when this byte is nonzero
         gSetNameAddr = 0x1004e25f8; // PlayerBehavior::setName(string)
-        L.respawnPos = -1; L.carJumpBase = -1; L.carJumpOff = -1; L.rendererField = -1; L.carSpeedOff = -1; // TODO: not found yet
+        L.respawnPos = -1; L.carJumpBase = 696; L.carJumpOff = 1064; L.rendererField = 496; L.carSpeedOff = 824; L.waterWalk = 184; L.waterRun = 188;
+        // carJumpBase = PlayerBehavior.currentCar, carJumpOff = CarBehavior.jumpForce, carSpeedOff = CarBehavior.RCCcar,
+        // rendererField = PlayerBehavior.playerMesh, waterWalk/waterRun = ThirdPersonController.waterWalkSpeed/waterRunSpeed
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -252,7 +254,7 @@ static void *StrKlass(void) {
 static void *FakeStr(NSString *s) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
     NSValue *v = cache[s]; if (v) return v.pointerValue;
-    void *sk = StrKlass(); NSUInteger n = s.length; if (!sk || n > 200) return NULL;
+    void *sk = StrKlass(); NSUInteger n = s.length; if (!sk || n > 1000) return NULL;
     unsigned char *m = (unsigned char *)calloc(1, 0x14 + (n + 1) * 2);
     *(void **)m = sk; *(int *)(m + 0x10) = (int)n; [s getCharacters:(unichar *)(m + 0x14) range:NSMakeRange(0, n)];
     cache[s] = [NSValue valueWithPointer:m]; return m;
@@ -372,21 +374,29 @@ static void BulldozeTick(void) {
     else if (applied) { *pv = 0; applied = NO; }
 }
 
-// ---- Anti-Ice / Anti-Water: offsets not located yet - no-op until gWIce/gWWater are filled in ----
-static int gWIce = -1, gWWater = -1;
-static void IceWaterTick(void) {
-    static void *wo; static unsigned char oi, ow; static BOOL ai, aw;
-    if (!gAntiIce && !gAntiWater && !ai && !aw) return;
-    if (gWIce < 0 || gWWater < 0) return;
-    void *p = MyPlayer(); if (!p) return;
-    void *w = FindWatcher(p); if (!w) return;
-    if (w != wo) { wo = w; ai = aw = NO; oi = ow = 0; SafeRead((char *)w + gWIce, &oi, 1); SafeRead((char *)w + gWWater, &ow, 1); }
-    unsigned char *pi = (unsigned char *)w + gWIce, *pw = (unsigned char *)w + gWWater;
-    if (gAntiIce) { *pi = 1; ai = YES; } else if (ai) { *pi = oi; ai = NO; }
-    if (gAntiWater) { *pw = 1; aw = YES; } else if (aw) { *pw = ow; aw = NO; }
+// ---- Anti-Water: ThirdPersonController.waterWalkSpeed/waterRunSpeed (6.5.6: +184/+188) are set equal to the normal walk/run speeds ----
+// ---- Anti-Ice: no ice field exists in WeaponEffectWatcher or ThirdPersonController, so it stays a no-op ----
+static int gWIce = -1; static __attribute__((unused)) int gWWater = -1;
+static void WaterTick(void) {
+    static void *obj; static float ow = 0, orr = 0; static BOOL applied;
+    if (L.waterWalk <= 0) return;
+    if (!gAntiWater && !applied) return;
+    void *tc = ModObj(L.pTC); if (!tc) return;
+    float ww = 0, wr = 0, w = 0, r = 0;
+    if (!SafeRead((char *)tc + L.waterWalk, &ww, 4) || !SafeRead((char *)tc + L.waterRun, &wr, 4) ||
+        !SafeRead((char *)tc + L.walk, &w, 4) || !SafeRead((char *)tc + L.run, &r, 4)) return;
+    if (tc != obj) { obj = tc; applied = NO; }
+    if (gAntiWater) {
+        if (!applied) { ow = ww; orr = wr; applied = YES; }
+        *(float *)((char *)tc + L.waterWalk) = w; *(float *)((char *)tc + L.waterRun) = r;
+    } else if (applied) {
+        *(float *)((char *)tc + L.waterWalk) = ow; *(float *)((char *)tc + L.waterRun) = orr; applied = NO;
+    }
 }
+static void IceWaterTick(void) { WaterTick(); }
 
-// ---- Invisibility: needs L.rendererField + Renderer::set_enabled icall (both TODO) ----
+// ---- Invisibility: PlayerBehavior.playerMesh (+496) -> Renderer::set_enabled. Checked at runtime that it really is a renderer. ----
+static BOOL gInvisBad;
 static void InvisTick(void) {
     static BOOL applied;
     if (!gInvis && !applied) return;
@@ -394,17 +404,20 @@ static void InvisTick(void) {
     ICALL(f, "UnityEngine.Renderer::set_enabled"); if (!f) return;
     void *p = MyPlayer(); if (!p) return;
     void *rend = NULL; if (!SafeRead((char *)p + L.rendererField, &rend, 8) || !rend) return;
+    if (!ObjIs(rend, "SkinnedMeshRenderer") && !ObjIs(rend, "MeshRenderer")) { gInvisBad = YES; return; }
+    gInvisBad = NO;
     ((void (*)(void *, BOOL))f)(rend, !gInvis);
     applied = gInvis;
 }
 
-// ---- FOV: needs both Camera FOV icalls (TODO). gFOV < 0 = leave the game's own FOV alone. ----
+// ---- FOV: Camera get/set_fieldOfView icalls. gFOV < 0 = leave the game's own FOV alone (original is restored when you go back to -1). ----
 static void FOVTick(void) {
-    static BOOL applied;
+    static BOOL applied; static float orig;
     if (gFOV < 0 && !applied) return;
-    ICALL(sf, "UnityEngine.Camera::set_fieldOfView"); void *cam = MainCam();
-    if (!sf || !cam) return;
-    if (gFOV >= 0) { ((void (*)(void *, float))sf)(cam, gFOV); applied = YES; }
+    ICALL(sf, "UnityEngine.Camera::set_fieldOfView"); ICALL(gf, "UnityEngine.Camera::get_fieldOfView"); void *cam = MainCam();
+    if (!sf || !gf || !cam) return;
+    if (gFOV >= 0) { if (!applied) { orig = ((float (*)(void *))gf)(cam); applied = YES; } ((void (*)(void *, float))sf)(cam, gFOV); }
+    else { ((void (*)(void *, float))sf)(cam, orig); applied = NO; }
 }
 
 // ---- Lock Respawn Position: remembers the position only; needs L.respawnPos to actually force it ----
@@ -418,16 +431,68 @@ static void LockRespawnTick(void) {
     (void)p;
 }
 
-// ---- Car Jump Height / Vehicle Speed: need L.carJumpBase/L.carJumpOff/L.carSpeedOff (TODO) ----
-static BOOL gCarJumpOn; static __attribute__((unused)) float gCarJumpMult = 1.f;
-static void CarJumpTick(void) {
-    if (!gCarJumpOn) return;
-    if (L.carJumpBase < 0 || L.carJumpOff < 0) return;
+// ---- Cars (6.5.6): player.currentCar (+696) -> CarBehavior; jumpForce (+1064); RCCcar (+824) -> RCC_CarControllerV3 maxspeed (+284) / engineTorque (+224) ----
+#define OFF_RCC_MAXSPD 284
+#define OFF_RCC_TORQUE 224
+#define OFF_NEARCAR 512   // PlayerBehavior.nearestCar
+#define OFF_WANTCAR 704   // PlayerBehavior.carIWantGet
+static BOOL gCarJumpOn, gCarSpeedOn, gSteal; static float gCarJumpMult = 1.f, gCarSpeedMult = 1.f;
+static void *CurCar(void) {
+    void *p = MyPlayer(); if (!p || L.carJumpBase < 0) return NULL;
+    void *c = NULL;
+    if (!SafeRead((char *)p + L.carJumpBase, &c, 8) || !c || !ObjIs(c, "CarBehavior")) return NULL;
+    return c;
 }
-static BOOL gCarSpeedOn; static __attribute__((unused)) float gCarSpeedMult = 1.f;
-static void CarSpeedTick(void) {
-    if (!gCarSpeedOn) return;
-    if (L.carJumpBase < 0 || L.carSpeedOff < 0) return;
+static void *RccOf(void *car) {
+    void *r = NULL;
+    if (!car || L.carSpeedOff < 0 || !SafeRead((char *)car + L.carSpeedOff, &r, 8) || !r || !ObjIs(r, "RCC_CarControllerV3")) return NULL;
+    return r;
+}
+static void CarModsTick(void) {
+    static void *car; static float oj, om, ot; static BOOL aj, as;
+    BOOL wj = gCarJumpOn && L.carJumpOff >= 0, ws = gCarSpeedOn && L.carSpeedOff >= 0;
+    if (!wj && !ws && !aj && !as) return;
+    void *c = CurCar();
+    if (c != car) {   // left the car or changed cars: put the old one back to normal
+        if (car && ObjIs(car, "CarBehavior")) {
+            if (aj) *(float *)((char *)car + L.carJumpOff) = oj;
+            void *r0 = RccOf(car);
+            if (as && r0) { *(float *)((char *)r0 + OFF_RCC_MAXSPD) = om; *(float *)((char *)r0 + OFF_RCC_TORQUE) = ot; }
+        }
+        car = c; aj = as = NO;
+    }
+    if (!c) return;
+    float v = 0;
+    if (wj && SafeRead((char *)c + L.carJumpOff, &v, 4)) {
+        if (!aj) { oj = v; aj = YES; }
+        *(float *)((char *)c + L.carJumpOff) = oj * gCarJumpMult;
+    } else if (aj && !wj) { *(float *)((char *)c + L.carJumpOff) = oj; aj = NO; }
+    void *r = RccOf(c);
+    if (ws && r && SafeRead((char *)r + OFF_RCC_MAXSPD, &v, 4)) {
+        float t = 0; SafeRead((char *)r + OFF_RCC_TORQUE, &t, 4);
+        if (!as) { om = v; ot = t; as = YES; }
+        *(float *)((char *)r + OFF_RCC_MAXSPD) = om * gCarSpeedMult; *(float *)((char *)r + OFF_RCC_TORQUE) = ot * gCarSpeedMult;
+    } else if (as && !ws && r) { *(float *)((char *)r + OFF_RCC_MAXSPD) = om; *(float *)((char *)r + OFF_RCC_TORQUE) = ot; as = NO; }
+}
+// Steal cars: points the game's own "car I want to get into" at the nearest car every tick, so the door button targets it.
+static void StealTick(void) {
+    if (!gSteal || gVer != 656) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *cur = NULL, *nc = NULL;
+    if (!SafeRead((char *)p + L.carJumpBase, &cur, 8) || cur) return;   // already driving
+    if (!SafeRead((char *)p + OFF_NEARCAR, &nc, 8) || !nc || !ObjIs(nc, "CarBehavior")) return;
+    *(void **)((char *)p + OFF_WANTCAR) = nc;
+}
+// "Enter nearest car now": sets carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (no arguments).
+static NSString *EnterNearestCar(void) {
+    if (gVer != 656) return @"Steal cars is 6.5.6 only";
+    void *p = MyPlayer(); if (!p) return @"No player yet - start a mission first";
+    void *cur = NULL, *nc = NULL; SafeRead((char *)p + L.carJumpBase, &cur, 8);
+    if (cur) return @"You are already in a car";
+    if (!SafeRead((char *)p + OFF_NEARCAR, &nc, 8) || !nc || !ObjIs(nc, "CarBehavior")) return @"No car close enough - walk up next to one";
+    *(void **)((char *)p + OFF_WANTCAR) = nc;
+    ((void (*)(void *, void *))G(0x1004eb824))(p, NULL); // PlayerBehavior::GetInCar()
+    return @"Tried to enter the nearest car";
 }
 
 // ---- Titan Speed / Ammo / Rapid Fire: TL has no offsets mapped, scaffolding only ----
@@ -447,7 +512,7 @@ static void TitanTick(void) {
     if (gTitanRapid && TL.tbsOff >= 0) { }
 }
 
-// ---- Chams: not implemented (needs material/shader icalls that don't exist here) ----
+// ---- Chams: not implemented (no way found yet to list enemies' renderers) ----
 static void ChamsTick(void) { }
 
 static int WeaponSlots(void **vals) {
@@ -537,8 +602,8 @@ static void Enforce(void) {
     InvisTick();
     FOVTick();
     LockRespawnTick();
-    CarJumpTick();
-    CarSpeedTick();
+    CarModsTick();
+    StealTick();
     TitanTick();
     ChamsTick();
     tick++;
@@ -554,15 +619,16 @@ static void Enforce(void) {
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
     if ([n hasPrefix:@"No fall"] && L.fallMin < 0) return @"No fall damage: not mapped for 4.4.1 yet";
-    if ([n hasPrefix:@"Anti-ice"] && gWIce < 0) return @"Anti-ice: offset not mapped yet (see IceWaterTick)";
-    if ([n hasPrefix:@"Anti-water"] && gWWater < 0) return @"Anti-water: offset not mapped yet (see IceWaterTick)";
-    if ([n hasPrefix:@"Invisibility"] && L.rendererField < 0) return @"Invisibility: renderer offset not mapped yet";
+    if ([n hasPrefix:@"Anti-ice"] && gWIce < 0) return @"Anti-ice: no ice field found in the game, so this does nothing";
+    if ([n hasPrefix:@"Anti-water"] && L.waterWalk <= 0) return @"Anti-water: not mapped for 4.4.1 yet";
+    if ([n hasPrefix:@"Invisibility"] && gInvisBad) return @"Invisibility: playerMesh isn't a renderer on this build";
+    if ([n hasPrefix:@"Invisibility"] && L.rendererField < 0) return @"Invisibility: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Lock respawn"] && L.respawnPos < 0) return @"Lock respawn: offset not mapped yet (position is remembered, but can't be forced yet)";
-    if ([n hasPrefix:@"Car jump"] && (L.carJumpBase < 0 || L.carJumpOff < 0)) return @"Car jump height: offsets not mapped yet";
-    if ([n hasPrefix:@"Vehicle speed"] && (L.carJumpBase < 0 || L.carSpeedOff < 0)) return @"Vehicle speed: offsets not mapped yet";
+    if ([n hasPrefix:@"Car jump"] && (L.carJumpBase < 0 || L.carJumpOff < 0)) return @"Car jump height: not mapped for 4.4.1 yet";
+    if ([n hasPrefix:@"Vehicle speed"] && (L.carJumpBase < 0 || L.carSpeedOff < 0)) return @"Vehicle speed: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Titan"] && TL.base < 0) return @"Titan: class layout not mapped yet";
-    if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: Camera fieldOfView icalls not mapped yet";
-    if ([n hasPrefix:@"Chams"]) return [n stringByAppendingString:@" - noted, but chams rendering isn't wired yet (needs new material/shader icalls)"];
+    if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: not mapped for 4.4.1 yet";
+    if ([n hasPrefix:@"Chams"]) return [n stringByAppendingString:@" - noted, but chams rendering isn't wired yet"];
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
@@ -750,6 +816,7 @@ static UIImage *ThumbImg(void) {
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
+    [self check:@"Remove name character limit (menu name box)" pg:0 on:NO act:^(BOOL on) { gNoNameLimit = on; [me setInfo:on ? @"Name limit removed for the menu name box (up to 1000 characters)" : @"Name limit back to 60"]; }];
     [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. No fall damage and 300-bullet rapid fire are 6.5.6 only. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
@@ -786,8 +853,10 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     // ==== Vehicles tab (pg:1) ====
-    [self note:@"Car and Titan mods. Ones marked 'not mapped yet' are safe to toggle but need real offsets before they change anything in-game." pg:1];
+    [self note:@"Car and Titan mods (6.5.6). Titan is not mapped yet. Steal cars + 'Enter nearest car now' are untested - tell me if they misbehave." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
+    [self check:@"Steal cars (door button targets the nearest car, even enemy ones)" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
+    [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
     [self check:@"Car jump height boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
     [self slider:@"Car jump height (x multiplier)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) { gCarJumpMult = v; [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
@@ -1030,7 +1099,7 @@ static UIImage *ThumbImg(void) {
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { [self setInfo:@"Type a name first"]; return; }
-    if (n.length > 60) n = [n substringToIndex:60];
+    NSUInteger cap = gNoNameLimit ? 1000 : 60; if (n.length > cap) n = [n substringToIndex:cap];
     WriteKeyName(n); gName = n;
     NSString *err = SetNick(n);
     [self setInfo:err ? [NSString stringWithFormat:@"keyName '%@' saved and will be forced as soon as possible (%@)", n, err] : [NSString stringWithFormat:@"keyName '%@' saved, and forced onto your live player", n]];

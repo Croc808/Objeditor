@@ -1,9 +1,9 @@
-// ObjEditor v15.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
+// ObjEditor v15.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and 6.5.6 ("standard"), arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v15.1: Croc's Mod welcome screen + server login (Cloudflare Worker + Telegram). Mods only start after the server approves.
-// v15.2 (6.5.6 only): Anti-water (ThirdPersonController water speeds), FOV slider (real icalls), Invisibility (Renderer::set_enabled on playerMesh),
-//   Car jump / Vehicle speed (CarBehavior.jumpForce, RCC_CarControllerV3 maxspeed+engineTorque), Steal cars (carIWantGet + PlayerBehavior::GetInCar),
-//   Remove name character limit (menu name box, now 20,000 chars). Offsets were read from the 6.5.6 IPA metadata + binary. NOT yet wired: Chams, Titan, Akimbo, Lock Respawn.
+// v15.2 (6.5.6 only): Anti-water, FOV slider, Invisibility, Car jump / Vehicle speed, Steal cars, name limit option.
+// v15.3: removed Chams and Akimbo. Added "Scan car offsets" button (Vehicles tab) that prints real car field offsets to the Log tab.
+//   NOT yet wired: Titan, Lock Respawn. Car offsets (currentCar/jumpForce/RCCcar/RCC maxspeed+torque) are unverified - use the scanner.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -159,9 +159,7 @@ static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
 static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
 static BOOL gInvis, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
-static BOOL gAkimbo; // visual-only: duplicates the held weapon mesh into the off hand. Needs the current-weapon field offset before it does anything.
 static __attribute__((unused)) BOOL gAntiInvis;
-static __attribute__((unused)) BOOL gChamsOn[7];
 static float gFOV = -1.f;
 static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
 static NSString *gName; static BOOL gNoNameLimit;
@@ -494,6 +492,25 @@ static NSString *EnterNearestCar(void) {
     ((void (*)(void *, void *))G(0x1004eb824))(p, NULL); // PlayerBehavior::GetInCar()
     return @"Tried to enter the nearest car";
 }
+// Car offset scanner: lists player/car fields that point at Car* or RCC* objects, with their byte offsets.
+static NSString *CarScan(void) {
+    void *p = MyPlayer(); if (!p) return @"No player yet - start a mission first";
+    NSMutableString *o = [NSMutableString string]; void *first = NULL;
+    for (int off = 0; off < 1400; off += 8) {
+        void *c = NULL; if (!SafeRead((char *)p + off, &c, 8) || (uintptr_t)c < 0x100000000ULL) continue;
+        char n[16]; ClassName(c, n);
+        if (strncmp(n, "Car", 3) && strncmp(n, "RCC", 3)) continue;
+        [o appendFormat:@"player+%d=%s | ", off, n];
+        if (!first && !strncmp(n, "CarBehavior", 11)) first = c;
+    }
+    if (first) for (int off = 0; off < 1400; off += 8) {
+        void *c = NULL; if (!SafeRead((char *)first + off, &c, 8) || (uintptr_t)c < 0x100000000ULL) continue;
+        char n[16]; ClassName(c, n);
+        if (strncmp(n, "RCC", 3)) continue;
+        [o appendFormat:@"car+%d=%s | ", off, n];
+    }
+    return o.length ? o : @"Nothing found - sit in a car first";
+}
 
 // ---- Titan Speed / Ammo / Rapid Fire: TL has no offsets mapped, scaffolding only ----
 static void WPutI(void *w, int off, int v); // forward decl
@@ -511,13 +528,6 @@ static void TitanTick(void) {
     if (gTitanAmmo && TL.chOff >= 0 && TL.mchOff >= 0) { WPutI(t, TL.mchOff, AMMO_LOCK); WPutI(t, TL.chOff, AMMO_LOCK); }
     if (gTitanRapid && TL.tbsOff >= 0) { }
 }
-
-// ---- Chams: not implemented (no way found yet to list enemies' renderers) ----
-static void ChamsTick(void) { }
-
-// ---- Akimbo: visual-only duplicate of the currently-held weapon mesh, mirrored into the off hand. No damage/fire-rate/animation changes.
-//      Needs the offset of PlayerBehavior's current-weapon field (and its hand-bone Transform) before this does anything - not mapped yet.
-static void AkimboTick(void) { }
 
 static int WeaponSlots(void **vals) {
     void *p = MyPlayer(), *wm = NULL, *dict = NULL, *v = NULL; int n = 0;
@@ -609,8 +619,6 @@ static void Enforce(void) {
     CarModsTick();
     StealTick();
     TitanTick();
-    ChamsTick();
-    AkimboTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
@@ -632,8 +640,6 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if ([n hasPrefix:@"Vehicle speed"] && (L.carJumpBase < 0 || L.carSpeedOff < 0)) return @"Vehicle speed: not mapped for 4.4.1 yet";
     if ([n hasPrefix:@"Titan"] && TL.base < 0) return @"Titan: class layout not mapped yet";
     if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: not mapped for 4.4.1 yet";
-    if ([n hasPrefix:@"Chams"]) return [n stringByAppendingString:@" - noted, but chams rendering isn't wired yet"];
-    if ([n hasPrefix:@"Akimbo"]) return [n stringByAppendingString:@" - noted, but the held-weapon offset isn't mapped yet, so nothing visual happens"];
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
@@ -830,7 +836,6 @@ static UIImage *ThumbImg(void) {
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
-    [self check:@"Akimbo (duplicate held weapon into off hand - not wired yet)" pg:0 on:NO act:^(BOOL on) { gAkimbo = on; AkimboTick(); [me setInfo:NewMsg(@"Akimbo", on)]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
@@ -841,9 +846,6 @@ static UIImage *ThumbImg(void) {
     [self check:@"Invisibility (hide your own model)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
     [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
     [self check:@"Lock respawn position (capture now)" pg:0 on:NO act:^(BOOL on) { gLockRespawn = on; if (on) LockRespawnCapture(); [me setInfo:NewMsg(@"Lock respawn", on)]; }];
-    { NSArray *chamNames = @[@"Detection Chams", @"Glow Chams", @"Wireframe Chams", @"Dark Chams", @"Color Chams", @"Outline Chams", @"Rainbow Chams"];
-      for (int ci = 0; ci < 7; ci++) { int cidx = ci;
-        [self check:[NSString stringWithFormat:@"%@ (not wired yet)", chamNames[ci]] pg:0 on:NO act:^(BOOL on) { gChamsOn[cidx] = on; [me setInfo:NewMsg(@"Chams", on)]; }]; } }
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
     [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
@@ -858,10 +860,14 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     // ==== Vehicles tab (pg:1) ====
-    [self note:@"Car and Titan mods (6.5.6). Titan is not mapped yet. Steal cars + 'Enter nearest car now' are untested - tell me if they misbehave." pg:1];
+    [self note:@"Car and Titan mods (6.5.6). Titan is not mapped yet. If car mods do nothing, tap 'Scan car offsets' while sitting in a car and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
     [self check:@"Steal cars (door button targets the nearest car, even enemy ones)" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
     [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
+    [self action:@"Scan car offsets (sit in a car first)" pg:1 act:^{
+        NSString *s = CarScan(); [me setInfo:@"Car scan done - see Log tab"];
+        for (NSUInteger i = 0; i < s.length; i += 70) [me addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)70, s.length - i))] on:YES];
+    }];
     [self check:@"Car jump height boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
     [self slider:@"Car jump height (x multiplier)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) { gCarJumpMult = v; [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];

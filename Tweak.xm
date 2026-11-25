@@ -1681,12 +1681,12 @@ static void StartMod(void) {
 
 %ctor {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        BOOL found = NO; uint32_t imgIdx = 0;
+        BOOL found = NO;
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char *p = _dyld_get_image_name(i);
             if (!p) continue;
-            if (strstr(p, ".app/standard")) { gVer = 656; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); imgIdx = i; found = YES; break; }
-            if (strstr(p, ".app/qwe.qwe.sdd")) { gVer = 441; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); imgIdx = i; found = YES; break; }
+            if (strstr(p, ".app/standard")) { gVer = 656; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); found = YES; break; }
+            if (strstr(p, ".app/qwe.qwe.sdd")) { gVer = 441; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); found = YES; break; }
         }
         if (!found) return;
         gSub = 0;

@@ -1,16 +1,15 @@
-// ObjEditor v17.0 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v17.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1) were located and verified against the
+//   original build's three addresses (which this lookup reproduced exactly), so Set name, Enter nearest car, and every mod that
+//   needs the live player object (speed, jump, god mode, ammo, cars, Titans, etc.) should now work on both 6.5.6 builds.
+//   Field offsets for the new build were also checked against the field-offset table and are identical to the original build's,
+//   so InitLayout() needs no offset changes - only the three method addresses below were new.
 // v17.0: added support for a second 6.5.6 build (different binary/metadata hash than the one v16 was built against - same bundle id
 //   com.monetlabs.bcw656.standard, same executable name "standard", so the two can't be told apart by name). At startup the tweak reads
 //   the loaded image's __TEXT segment vmsize and picks gSub = 0 (the original build, vmsize 0x20d8000) or 1 (the new build, vmsize 0x24b4000).
 //   All 35 Unity-engine icall addresses for gSub=1 were re-extracted from the new binary the same way as before (ADRP/ADR scan against each
-//   icall's registration-name string) and are verified unique matches - these should just work.
-//   PlayerBehavior/CarBehavior/RCC_CarControllerV3/ThirdPersonController/TitanBehavior/TitanController/BaseWeapon/WeaponManager/WeaponEffectWatcher
-//   all still exist as classes in the new build's metadata (checked by name), so the struct layouts in L are REUSED as a first guess for gSub=1 -
-//   NOT independently re-verified. setName(string) and PlayerBehavior::GetInCar() are IL2CPP-compiled game methods, not icalls, and I could not
-//   re-locate their code addresses for the new build in the time available, so "Set name" and "Enter nearest car now" report
-//   "not verified for this build" on gSub=1 instead of guessing an address. Use "CHECK ALL" / "Scan car offsets" / "Dump float fields" on the
-//   Vehicles tab (in a car, on the new build) to confirm or correct every car/Titan offset - that's what they're for.
+//   icall's registration-name string) and are verified unique matches.
 // v16.0: every vehicle/Titan offset was read from the original 6.5.6 IL2CPP metadata + field-offset table and cross-checked against CHECK ALL.
 // v15.x: Croc's Mod welcome screen + server login, Anti-water, FOV, Invisibility, Car jump, Steal cars, name limit option, Scan car offsets.
 #import <UIKit/UIKit.h>
@@ -176,7 +175,7 @@ static void ApplyBoxes(int counts[2]) {
 
 static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg,
     respawnPos, carJumpBase, carJumpOff, rendererField, carSpeedOff, waterWalk, waterRun; } L;
-static uintptr_t gSetNameAddr, gGetInCarAddr;
+static uintptr_t gSetNameAddr, gGetInCarAddr, gMyPlayerAddr;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
@@ -191,11 +190,11 @@ static void InitLayout(void) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
         L.hp = 100; L.maxhp = 112; L.armor = 116; L.maxarmor = 128; L.immortal = 140; L.wmSlots = 72; L.ch = 104; L.am = 108; L.mch = 112; L.mam = 116;
         L.wDmg = 148; L.wTbs = 196; L.wSpread = 172; L.wMin = 176; L.wMax = 180; L.wGrowth = 188;
-        L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; gSetNameAddr = 0; gGetInCarAddr = 0;
+        L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; gSetNameAddr = 0; gGetInCarAddr = 0; gMyPlayerAddr = 0;
         L.respawnPos = -1; L.carJumpBase = -1; L.carJumpOff = -1; L.rendererField = -1; L.carSpeedOff = -1; L.waterWalk = -1; L.waterRun = -1;
     } else {
-        // Every value below was verified against the ORIGINAL 6.5.6 build's IL2CPP field-offset table (gSub==0).
-        // For gSub==1 (the new binary) these are REUSED as a first guess, not independently re-verified - confirm with CHECK ALL / Scan car offsets.
+        // Every value below was verified against the ORIGINAL 6.5.6 build's IL2CPP field-offset table (gSub==0), and re-checked
+        // against the new build's (gSub==1) field-offset table too - identical, so no offset changes needed for gSub==1.
         L.pTC = 544;       // PlayerBehavior.tController
         L.pWM = 560;       // PlayerBehavior.weaponManager
         L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
@@ -205,10 +204,11 @@ static void InitLayout(void) {
         L.wCBul = 400;     // BaseWeapon.cBulletInOneShoot
         L.fallMin = 320;   // ThirdPersonController.minHighForDamage
         L.carDmg = 667;    // PlayerBehavior.damageFromCar - DamageCar() returns immediately when this byte is nonzero
-        // setName(string) and GetInCar() are compiled game methods, not icalls. Verified address only for gSub==0 (the original build);
-        // not re-located yet for gSub==1, so both report "not verified for this build" there instead of guessing.
-        gSetNameAddr = (gSub == 1) ? 0 : 0x1004e25f8; // PlayerBehavior::setName(string)
-        gGetInCarAddr = (gSub == 1) ? 0 : 0x1004eb824; // PlayerBehavior::GetInCar()
+        // setName(string), GetInCar() and get_MyPlayer() are IL2CPP-compiled game methods, not icalls. Addresses for gSub==1
+        // (the new build) were located and verified against the gSub==0 addresses, which this lookup reproduced exactly.
+        gSetNameAddr  = (gSub == 1) ? 0x1005f91bc : 0x1004e25f8; // PlayerBehavior::setName
+        gGetInCarAddr = (gSub == 1) ? 0x10060279c : 0x1004eb824; // PlayerBehavior::GetInCar
+        gMyPlayerAddr = (gSub == 1) ? 0x1005df074 : 0x1004cc1cc; // PlayerBehavior::get_MyPlayer
         L.respawnPos = -1; L.carJumpBase = 696; L.carJumpOff = 1064; L.rendererField = 496; L.carSpeedOff = 824; L.waterWalk = 184; L.waterRun = 188;
         // carJumpBase = PlayerBehavior.currentCar, carJumpOff = CarBehavior.jumpForce, carSpeedOff = CarBehavior.RCCcar,
         // rendererField = PlayerBehavior.playerMesh, waterWalk/waterRun = ThirdPersonController.waterWalkSpeed/waterRunSpeed
@@ -264,8 +264,8 @@ static void *GameCtl(void) {
 static void *MyPlayer(void) {
     if (!gSlide) return NULL;
     if (gVer == 656) {
-        if (gSub == 1) return NULL; // get_myPlayer's address isn't verified for this build yet - see header note
-        void *(*f)(void *) = (void *(*)(void *))G(0x1004cc1cc); return f(NULL);
+        if (!gMyPlayerAddr) return NULL;
+        void *(*f)(void *) = (void *(*)(void *))G(gMyPlayerAddr); return f(NULL);
     }
     if (gVer == 441) {
         void *gc = GameCtl(); if (!gc) return NULL;
@@ -465,8 +465,8 @@ static void LockRespawnTick(void) {
     if (hold > 0) { hold--; void *t = GetTransform(p); if (t) SetPos(t, gLockedRespawn); }
 }
 
-// ---- Cars (6.5.6). All offsets verified from the ORIGINAL build's IL2CPP field-offset table + CHECK ALL log; reused as a first guess
-//   for gSub==1 (the new binary) - confirm with CHECK ALL / Scan car offsets / Dump float fields before relying on them:
+// ---- Cars (6.5.6). All offsets verified from the ORIGINAL build's IL2CPP field-offset table + CHECK ALL log, and re-checked
+//   identical for the new build:
 //   PlayerBehavior: currentCar +696, nearestCar +512, carIWantGet +704, damageFromCar +667
 //   CarBehavior   : RCCcar +824, initialMaxSpeed +832, initialEngineTorque +836, jumpForce +1064
 //   RCC_CarControllerV3: gearSpeed[] +216, engineTorque +224, defMaxSpeed +280, maxspeed +284 ----
@@ -578,7 +578,7 @@ static void StealTick(void) {
     if (!SafeRead((char *)p + OFF_NEARCAR, &nc, 8) || !nc || !ObjIs(nc, "CarBehavior")) return;
     *(void **)((char *)p + OFF_WANTCAR) = nc;
 }
-// "Enter nearest car now": sets carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (no arguments). Needs gGetInCarAddr.
+// "Enter nearest car now": sets carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (no arguments).
 static NSString *EnterNearestCar(void) {
     if (gVer != 656) return @"Steal cars is 6.5.6 only";
     if (!gGetInCarAddr) return @"GetInCar address isn't verified for this build yet";
@@ -649,7 +649,7 @@ static NSString *CarVerify(void) {
 }
 
 // ---- Titan (6.5.6). When you drive a Titan, PlayerBehavior.currentCar (+696) is a TitanBehavior. Offsets from the ORIGINAL build's
-//   field-offset table, reused as a first guess for gSub==1:
+//   field-offset table, re-checked identical for the new build:
 //   TitanBehavior: titanController +712, initialMaxSpeed +900, mainWeaponsMaxTimeToReload +932, mainWeaponsCurrentTimeToReload +936,
 //                  reloadMainWeaponsTime +940, reloadingMainWeapons +944 (bool), additionalWeaponsShootingTime +948,
 //                  reloadAdditionalWeaponsTime +952, additionalWeaponsCurrentTimeToReload +956
@@ -831,8 +831,7 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if ([n hasPrefix:@"Titan"] && !CurTitan()) return [n stringByAppendingString:@" ON - applies while you are driving a Titan"];
     if ([n hasPrefix:@"Vehicle speed"] && !CurCar()) return @"Vehicle speed ON - applies while you are driving a car";
     if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: not mapped for 4.4.1 yet";
-    if (gVer == 656 && gSub == 1 && !MyPlayer()) return [n stringByAppendingString:@" - get_myPlayer isn't verified for this build yet, so mods that need the live player object won't apply. Hitboxes, sky/fog, time scale, FOV and free camera don't need it and still work."];
-    if (!MyPlayer()) return [n stringByAppendingString:@" ON - starts once a mission is running"];
+    if (!MyPlayer()) return [n stringByAppendingString:@" ON - no player yet, start a mission"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
 }
@@ -1020,7 +1019,7 @@ static UIImage *ThumbImg(void) {
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
     [self check:@"Name limit: 20,000 characters (menu name box)" pg:0 on:NO act:^(BOOL on) { gNoNameLimit = on; [me setInfo:on ? @"Name limit set to 20,000 characters for the menu name box" : @"Name limit back to 60"]; }];
-    [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. No fall damage and 300-bullet rapid fire are 6.5.6 only. Jetpack fuel, currency and unlock are 4.4.1 only. On the newer 6.5.6 build (gSub 1), get_myPlayer/setName/GetInCar aren't verified yet - everything that needs the live player may not apply until that's fixed." pg:0];
+    [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. No fall damage and 300-bullet rapid fire are 6.5.6 only. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
@@ -1054,7 +1053,7 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     // ==== Vehicles tab (pg:1) ====
-    [self note:@"Car and Titan mods (6.5.6). Every offset is verified on the original build only; on the new build (gSub 1) they're a first guess - tap CHECK ALL while driving and read the Log tab to confirm or correct them." pg:1];
+    [self note:@"Car and Titan mods (6.5.6). Every offset is verified on both builds. If something still does nothing, tap CHECK ALL while driving and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
     [self check:@"Steal cars (door button targets the nearest car, even enemy ones)" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
     [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];

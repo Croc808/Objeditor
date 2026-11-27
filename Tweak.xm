@@ -1,17 +1,11 @@
-// ObjEditor v17.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v17.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1) were located and verified against the
-//   original build's three addresses (which this lookup reproduced exactly), so Set name, Enter nearest car, and every mod that
-//   needs the live player object (speed, jump, god mode, ammo, cars, Titans, etc.) should now work on both 6.5.6 builds.
-//   Field offsets for the new build were also checked against the field-offset table and are identical to the original build's,
-//   so InitLayout() needs no offset changes - only the three method addresses below were new.
-// v17.0: added support for a second 6.5.6 build (different binary/metadata hash than the one v16 was built against - same bundle id
-//   com.monetlabs.bcw656.standard, same executable name "standard", so the two can't be told apart by name). At startup the tweak reads
-//   the loaded image's __TEXT segment vmsize and picks gSub = 0 (the original build, vmsize 0x20d8000) or 1 (the new build, vmsize 0x24b4000).
-//   All 35 Unity-engine icall addresses for gSub=1 were re-extracted from the new binary the same way as before (ADRP/ADR scan against each
-//   icall's registration-name string) and are verified unique matches.
-// v16.0: every vehicle/Titan offset was read from the original 6.5.6 IL2CPP metadata + field-offset table and cross-checked against CHECK ALL.
-// v15.x: Croc's Mod welcome screen + server login, Anti-water, FOV, Invisibility, Car jump, Steal cars, name limit option, Scan car offsets.
+// v17.2: Vehicle speed rewritten (no longer scales gear speeds / torque - that was starving the engine RPM and tripping traction control).
+//   It now lifts the game's own top-speed limits and adds forward push while gas is held. New on-screen NITRO (hold) and JUMP buttons with
+//   toggles, nitro power slider up to 1000, car jump multiplier up to 1000 (type it in). Needs Rigidbody velocity/AddForce icalls, which were
+//   extracted for the NEWER 6.5.6 build only (gSub==1); on the older build those features show a message instead.
+// v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1) were located and verified.
+// v17.0: second 6.5.6 build support (gSub). v16.0: vehicle/Titan offsets from the original 6.5.6 metadata. v15.x: login, Anti-water, FOV, etc.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -29,8 +23,10 @@ typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void
 static intptr_t gSlide; static int gVer; // 656 = BCW 6.5.6 ("standard"), 441 = BCW 4.4.1 ("qwe.qwe.sdd")
 static int gSub; // for gVer==656 only: 0 = original build (croc v13), 1 = the newer "standard" build with a different binary hash
 static const struct mach_header_64 *gHdr;
+static UIWindow *gWin;
 #define NKI 32
-static const char *kN[NKI + 3] = {
+#define NKT (NKI + 6)
+static const char *kN[NKT] = {
     "UnityEngine.Camera::get_main", "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay",
     "UnityEngine.Camera::INTERNAL_get_backgroundColor", "UnityEngine.Camera::INTERNAL_set_backgroundColor",
     "UnityEngine.Camera::get_clearFlags", "UnityEngine.Camera::set_clearFlags",
@@ -48,32 +44,36 @@ static const char *kN[NKI + 3] = {
     "UnityEngine.RenderSettings::INTERNAL_get_fogColor", "UnityEngine.RenderSettings::INTERNAL_set_fogColor",
     "UnityEngine.RenderSettings::INTERNAL_set_ambientLight",
     "UnityEngine.Camera::get_fieldOfView", "UnityEngine.Camera::set_fieldOfView", "UnityEngine.Renderer::set_enabled",
+    "UnityEngine.Rigidbody::INTERNAL_get_velocity", "UnityEngine.Rigidbody::INTERNAL_set_velocity", "UnityEngine.Rigidbody::INTERNAL_CALL_AddForce",
 };
-// gSub == 0 (the original "croc v13" binary)
-static const uintptr_t kA656_old[NKI + 3] = {
+// gSub == 0 (the original "croc v13" binary). The last 3 (Rigidbody) are not extracted for this build.
+static const uintptr_t kA656_old[NKT] = {
     0x101828ccc, 0x101828c74, 0x101828750, 0x101828794, 0x101828a2c, 0x101828a54, 0x101663e2c, 0x101663b10,
     0x10182c0e4, 0x10182c12c, 0x10182c33c, 0x10182c37c, 0x10182c258, 0x10182c294, 0x10182abc0, 0x10182ac1c,
     0x10181f02c, 0x10181f048, 0x1016651c8, 0x101665208, 0x101665154, 0x101665194, 0x101664e68, 0x10182a768,
     0x10182a7d8, 0x10182a728, 0x10182b798, 0x10182ce50, 0x10181c374, 0x10181c304, 0x10181c338, 0x10181c440,
     0x1018283bc, 0x1018283e0, 0x10181e2a0,
+    0, 0, 0,
 };
-// gSub == 1 (the new "standard" binary you just sent) - re-extracted directly from that binary, all 35 unique matches
-static const uintptr_t kA656_new[NKI + 3] = {
+// gSub == 1 (the new "standard" binary), extracted directly from that binary
+static const uintptr_t kA656_new[NKT] = {
     0x101be898c, 0x101be8934, 0x101be8410, 0x101be8454, 0x101be86ec, 0x101be8714, 0x101a25d20, 0x101a25a04,
     0x101bebda4, 0x101bebdec, 0x101bebffc, 0x101bec03c, 0x101bebf18, 0x101bebf54, 0x101bea880, 0x101bea8dc,
     0x101bdf330, 0x101bdf34c, 0x101a270bc, 0x101a270fc, 0x101a27048, 0x101a27088, 0x101a26d5c, 0x101bea428,
     0x101bea498, 0x101bea3e8, 0x101beb458, 0x101becb10, 0x101bdc708, 0x101bdc698, 0x101bdc6cc, 0x101bdc7d4,
     0x101be807c, 0x101be80a0, 0x101bde5a4,
+    0x101a25fac, 0x101a25ff4, 0x101a262b0,
 };
-static const uintptr_t kA441[NKI + 3] = {
+static const uintptr_t kA441[NKT] = {
     0x1010d7604, 0x1010d75ac, 0x1010d7110, 0x1010d7154, 0x1010d7364, 0x1010d738c, 0x100f4e654, 0x100f4e508,
     0x1010daa28, 0x1010daa70, 0x1010dac80, 0x1010dacc0, 0x1010dab9c, 0x1010dabd8, 0x1010d9770, 0x1010d97cc,
     0x1010cd938, 0x1010cd954, 0x100f4f6a4, 0x100f4f6e4, 0x100f4f630, 0x100f4f670, 0x100f4f378, 0x1010d9318,
     0x1010d9388, 0x1010d92d8, 0x1010da0c0, 0x1010db718, 0x1010cade4, 0x1010cad74, 0x1010cada8, 0x1010caeb0,
     0 /*TODO*/, 0 /*TODO*/, 0 /*TODO*/,
+    0, 0, 0,
 };
 static void *IcallAddr(const char *n) {
-    for (int i = 0; i < NKI + 3; i++) {
+    for (int i = 0; i < NKT; i++) {
         if (strcmp(kN[i], n)) continue;
         uintptr_t a = gVer == 441 ? kA441[i] : (gSub == 1 ? kA656_new[i] : kA656_old[i]);
         return a ? (void *)(a + gSlide) : NULL; // 0 = not filled in yet
@@ -193,8 +193,6 @@ static void InitLayout(void) {
         L.wBul = -1; L.wCBul = -1; L.fallMin = -1; L.carDmg = -1; gSetNameAddr = 0; gGetInCarAddr = 0; gMyPlayerAddr = 0;
         L.respawnPos = -1; L.carJumpBase = -1; L.carJumpOff = -1; L.rendererField = -1; L.carSpeedOff = -1; L.waterWalk = -1; L.waterRun = -1;
     } else {
-        // Every value below was verified against the ORIGINAL 6.5.6 build's IL2CPP field-offset table (gSub==0), and re-checked
-        // against the new build's (gSub==1) field-offset table too - identical, so no offset changes needed for gSub==1.
         L.pTC = 544;       // PlayerBehavior.tController
         L.pWM = 560;       // PlayerBehavior.weaponManager
         L.pNick = -1; L.walk = 172; L.trot = 176; L.run = 180; L.jump = 196; L.jetAcc = 104; L.jetpack = -1;
@@ -204,14 +202,10 @@ static void InitLayout(void) {
         L.wCBul = 400;     // BaseWeapon.cBulletInOneShoot
         L.fallMin = 320;   // ThirdPersonController.minHighForDamage
         L.carDmg = 667;    // PlayerBehavior.damageFromCar - DamageCar() returns immediately when this byte is nonzero
-        // setName(string), GetInCar() and get_MyPlayer() are IL2CPP-compiled game methods, not icalls. Addresses for gSub==1
-        // (the new build) were located and verified against the gSub==0 addresses, which this lookup reproduced exactly.
         gSetNameAddr  = (gSub == 1) ? 0x1005f91bc : 0x1004e25f8; // PlayerBehavior::setName
         gGetInCarAddr = (gSub == 1) ? 0x10060279c : 0x1004eb824; // PlayerBehavior::GetInCar
         gMyPlayerAddr = (gSub == 1) ? 0x1005df074 : 0x1004cc1cc; // PlayerBehavior::get_MyPlayer
         L.respawnPos = -1; L.carJumpBase = 696; L.carJumpOff = 1064; L.rendererField = 496; L.carSpeedOff = 824; L.waterWalk = 184; L.waterRun = 188;
-        // carJumpBase = PlayerBehavior.currentCar, carJumpOff = CarBehavior.jumpForce, carSpeedOff = CarBehavior.RCCcar,
-        // rendererField = PlayerBehavior.playerMesh, waterWalk/waterRun = ThirdPersonController.waterWalkSpeed/waterRunSpeed
     }
     FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
     FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -465,20 +459,30 @@ static void LockRespawnTick(void) {
     if (hold > 0) { hold--; void *t = GetTransform(p); if (t) SetPos(t, gLockedRespawn); }
 }
 
-// ---- Cars (6.5.6). All offsets verified from the ORIGINAL build's IL2CPP field-offset table + CHECK ALL log, and re-checked
-//   identical for the new build:
+// ---- Cars (6.5.6). Offsets verified from the field-offset table + your CHECK ALL / float dumps (identical on both builds):
 //   PlayerBehavior: currentCar +696, nearestCar +512, carIWantGet +704, damageFromCar +667
 //   CarBehavior   : RCCcar +824, initialMaxSpeed +832, initialEngineTorque +836, jumpForce +1064
-//   RCC_CarControllerV3: gearSpeed[] +216, engineTorque +224, defMaxSpeed +280, maxspeed +284 ----
+//   RCC_CarControllerV3: gearSpeed[] +216, engineTorque +224, defMaxSpeed +280, maxspeed +284,
+//                        gasInput +488, brakeInput +492, turboBoost +732, NoS +736, NoSConsumption +740, NoSRegenerateTime +744
+//   (gasInput/brakeInput/NoS offsets follow from the same field order that matched your dump: rpm at 520/524, steer 292, pitch 456...) ----
 #define OFF_RCC_GEAR 216
 #define OFF_RCC_TORQUE 224
 #define OFF_RCC_DEFMAX 280
 #define OFF_RCC_MAXSPD 284
+#define OFF_RCC_GAS 488
+#define OFF_RCC_BRAKE 492
+#define OFF_RCC_NOS 736
+#define OFF_RCC_NOSUSE 740
+#define OFF_RCC_NOSREGEN 744
 #define OFF_CAR_INITSPD 832
 #define OFF_CAR_INITTQ 836
 #define OFF_NEARCAR 512   // PlayerBehavior.nearestCar
 #define OFF_WANTCAR 704   // PlayerBehavior.carIWantGet
+#define SPEED_PUSH 8.0f   // extra forward acceleration (m/s^2) per +1.0 of the speed multiplier, while gas is held
+#define SPEED_CAP 1000.f  // never push beyond this many m/s
+#define JUMP_BASE 7.0f    // m/s of upward speed per 1.0 of the car jump multiplier (JUMP button)
 static BOOL gCarJumpOn, gCarSpeedOn, gSteal; static float gCarJumpMult = 1.f, gCarSpeedMult = 1.f;
+static BOOL gNitroOn, gNitroHeld; static float gNitroAccel = 40.f;
 static BOOL SaneF(float v) { return v == v && fabsf(v) > 0.001f && fabsf(v) < 1e6f; }
 static BOOL RdF(void *b, int off, float *o) { return b && SafeRead((char *)b + off, o, 4) && SaneF(*o); }
 static void WrF(void *b, int off, float v) { float t; if (b && SafeRead((char *)b + off, &t, 4)) *(float *)((char *)b + off) = v; }
@@ -495,7 +499,35 @@ static void *RccOf(void *car) {
     if (strncmp(n, "RCC_CarControll", 15)) return NULL;   // name check matches any version suffix
     return r;
 }
-// RCC gearSpeed is a float[] (IL2CPP array: length at +0x18, elements from +0x20). Returns a pointer to the elements or NULL.
+// The car's Rigidbody (RCC.rigid): found by class name so no hard-coded offset is needed.
+static void *RigOf(void *r) {
+    static int off = -1;
+    if (!r) return NULL;
+    void *p = NULL;
+    if (off >= 0) { if (SafeRead((char *)r + off, &p, 8) && p && ObjIs(p, "Rigidbody")) return p; off = -1; }
+    for (int o = 24; o < 200; o += 8) {
+        p = NULL; if (!SafeRead((char *)r + o, &p, 8) || (uintptr_t)p < 0x100000000ULL) continue;
+        char n[16]; ClassName(p, n);
+        if (!strcmp(n, "Rigidbody")) { off = o; return p; }
+    }
+    return NULL;
+}
+static BOOL PhysOK(void) {
+    return IcallAddr("UnityEngine.Rigidbody::INTERNAL_get_velocity") && IcallAddr("UnityEngine.Rigidbody::INTERNAL_set_velocity") && IcallAddr("UnityEngine.Rigidbody::INTERNAL_CALL_AddForce");
+}
+static BOOL RigVel(void *rb, V3 *v) { ICALL(g, "UnityEngine.Rigidbody::INTERNAL_get_velocity"); if (!g || !rb) return NO; ((void (*)(void *, V3 *))g)(rb, v); return YES; }
+static BOOL RigSetVel(void *rb, V3 v) { ICALL(s, "UnityEngine.Rigidbody::INTERNAL_set_velocity"); if (!s || !rb) return NO; ((void (*)(void *, V3 *))s)(rb, &v); return YES; }
+static void RigAccel(void *rb, V3 dir, float a) {   // ForceMode.Acceleration (5): mass-independent push
+    ICALL(af, "UnityEngine.Rigidbody::INTERNAL_CALL_AddForce"); if (!af || !rb) return;
+    V3 f = { dir.x * a, dir.y * a, dir.z * a }; ((void (*)(void *, V3 *, int))af)(rb, &f, 5);
+}
+static BOOL CarFwd(void *car, V3 *f) {
+    void *t = GetTransform(car); if (!t) return NO;
+    Q4 q = GetRot(t);
+    f->x = 2 * (q.x * q.z + q.w * q.y); f->y = 2 * (q.y * q.z - q.w * q.x); f->z = 1 - 2 * (q.x * q.x + q.y * q.y);
+    return YES;
+}
+// RCC gearSpeed is a float[] (IL2CPP array: length at +0x18, elements from +0x20). Used for display in CHECK ALL only.
 static float *GearArr(void *r, int *n) {
     void *arr = NULL; long long len = 0;
     if (!r || !SafeRead((char *)r + OFF_RCC_GEAR, &arr, 8) || !arr || (uintptr_t)arr < 0x100000000ULL) return NULL;
@@ -503,29 +535,24 @@ static float *GearArr(void *r, int *n) {
     for (long long i = 0; i < len; i++) { float t; if (!SafeRead((char *)arr + 0x20 + i * 4, &t, 4) || t != t || fabsf(t) > 1e5f) return NULL; }
     *n = (int)len; return (float *)((char *)arr + 0x20);
 }
-typedef struct {
-    void *car; BOOL aj, as; float oj, om, od, ot, oi, oq; BOOL hd, ht, hi, hq; float gear[16]; int gn;
-} CarSave;
+typedef struct { void *car; BOOL aj, as, hd, hi; float oj, om, od, oi; } CarSave;
 static CarSave gCS;
+static void CarRestoreSpeed(CarSave *z, void *c) {
+    void *r = RccOf(c);
+    if (r) { WrF(r, OFF_RCC_MAXSPD, z->om); if (z->hd) WrF(r, OFF_RCC_DEFMAX, z->od); }
+    if (z->hi) WrF(c, OFF_CAR_INITSPD, z->oi);
+    z->as = NO;
+}
 static void CarRestore(CarSave *z) {
     void *c = z->car;
     if (c && ObjIs(c, "CarBehavior")) {
         if (z->aj) WrF(c, L.carJumpOff, z->oj);
-        if (z->as) {
-            void *r = RccOf(c);
-            if (z->hi) WrF(c, OFF_CAR_INITSPD, z->oi);
-            if (z->hq) WrF(c, OFF_CAR_INITTQ, z->oq);
-            if (r) {
-                WrF(r, OFF_RCC_MAXSPD, z->om);
-                if (z->hd) WrF(r, OFF_RCC_DEFMAX, z->od);
-                if (z->ht) WrF(r, OFF_RCC_TORQUE, z->ot);
-                int n = 0; float *g = GearArr(r, &n);
-                if (g && z->gn > 0 && n == z->gn) for (int i = 0; i < n; i++) g[i] = z->gear[i];
-            }
-        }
+        if (z->as) CarRestoreSpeed(z, c);
     }
     memset(z, 0, sizeof *z);
 }
+// Vehicle speed: lifts the game's own top-speed limits (RCC maxspeed/defMaxSpeed and CarBehavior.initialMaxSpeed) by the multiplier and,
+// while gas is held, adds forward acceleration so the car really gets there. Gears and torque are left alone (scaling them starved the RPM).
 static void CarModsTick(void) {
     CarSave *z = &gCS;
     BOOL wj = gCarJumpOn && L.carJumpOff >= 0, ws = gCarSpeedOn && L.carSpeedOff >= 0;
@@ -534,7 +561,7 @@ static void CarModsTick(void) {
     if (c != z->car) { CarRestore(z); z->car = c; }   // left the car or changed car: put the old one back first
     if (!c) return;
     float v = 0;
-    if (wj) {
+    if (wj) {   // jumpForce is only used by the game's own jump button (e.g. Rocket Ball); our JUMP button uses the multiplier directly
         if (RdF(c, L.carJumpOff, &v) || z->aj) {
             if (!z->aj) { z->oj = v; z->aj = YES; }
             WrF(c, L.carJumpOff, z->oj * gCarJumpMult);
@@ -545,29 +572,40 @@ static void CarModsTick(void) {
         float ms = 0;
         if (z->as || RdF(r, OFF_RCC_MAXSPD, &ms)) {
             if (!z->as) {
-                z->om = ms;
-                z->hd = RdF(r, OFF_RCC_DEFMAX, &z->od);
-                z->ht = RdF(r, OFF_RCC_TORQUE, &z->ot);
-                z->hi = RdF(c, OFF_CAR_INITSPD, &z->oi);
-                z->hq = RdF(c, OFF_CAR_INITTQ, &z->oq);
-                int n = 0; float *g = GearArr(r, &n);
-                z->gn = 0; if (g) { z->gn = n; for (int i = 0; i < n; i++) z->gear[i] = g[i]; }
-                z->as = YES;
+                z->om = ms; z->hd = RdF(r, OFF_RCC_DEFMAX, &z->od); z->hi = RdF(c, OFF_CAR_INITSPD, &z->oi); z->as = YES;
             }
             float m = gCarSpeedMult;
             WrF(r, OFF_RCC_MAXSPD, z->om * m);
             if (z->hd) WrF(r, OFF_RCC_DEFMAX, z->od * m);
-            if (z->ht) WrF(r, OFF_RCC_TORQUE, z->ot * m);
-            if (z->hi) WrF(c, OFF_CAR_INITSPD, z->oi * m);   // the game's own copies: stops it resetting the RCC values
-            if (z->hq) WrF(c, OFF_CAR_INITTQ, z->oq * m);
-            int n = 0; float *g = GearArr(r, &n);
-            if (g && z->gn > 0 && n == z->gn) for (int i = 0; i < n; i++) g[i] = z->gear[i] * m;
+            if (z->hi) WrF(c, OFF_CAR_INITSPD, z->oi * m);
+            if (m > 1.001f && PhysOK()) {
+                float gas = 0, brk = 0; V3 vel = {0}, fw;
+                BOOL g = SafeRead((char *)r + OFF_RCC_GAS, &gas, 4) && gas == gas && gas > 0.1f && gas <= 1.5f;
+                BOOL b = SafeRead((char *)r + OFF_RCC_BRAKE, &brk, 4) && brk == brk && brk > 0.1f && brk <= 1.5f;
+                void *rb = RigOf(r);
+                if (g && !b && rb && RigVel(rb, &vel) && CarFwd(c, &fw) && sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z) < SPEED_CAP)
+                    RigAccel(rb, fw, (m - 1.f) * SPEED_PUSH);
+            }
         }
-    } else if (z->as && !ws) {
-        CarSave keep = *z; BOOL kj = z->aj;
-        z->aj = NO; CarRestore(z);   // restores speed fields (jump is handled below)
-        z->car = c; z->aj = kj; z->oj = keep.oj;
-    }
+    } else if (z->as && !ws) CarRestoreSpeed(z, c);
+}
+// Nitro: while the on-screen NITRO button is held, push the car forward with the nitro power (m/s^2).
+static void NitroTick(void) {
+    if (!gNitroOn || !gNitroHeld || !PhysOK()) return;
+    void *c = CurCar(); if (!c) return;
+    void *r = RccOf(c); void *rb = RigOf(r); V3 vel = {0}, fw;
+    if (!rb || !RigVel(rb, &vel) || !CarFwd(c, &fw)) return;
+    if (sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z) >= SPEED_CAP) return;
+    RigAccel(rb, fw, gNitroAccel);
+}
+// Car jump (JUMP button): adds upward speed = JUMP_BASE x the car jump multiplier.
+static NSString *DoCarJump(void) {
+    if (!PhysOK()) return @"Car jump button needs the newer 6.5.6 build";
+    void *c = CurCar(); if (!c) return @"Sit in a car first";
+    void *rb = RigOf(RccOf(c)); V3 v = {0};
+    if (!rb || !RigVel(rb, &v)) return @"Car rigidbody not found";
+    v.y += JUMP_BASE * gCarJumpMult; RigSetVel(rb, v);
+    return @"Jump!";
 }
 // Steal cars: points the game's own "car I want to get into" at the nearest car every tick, so the door button targets it.
 static void StealTick(void) {
@@ -604,7 +642,7 @@ static NSString *CarScan(void) {
     if (first) for (int off = 0; off < 1400; off += 8) {
         void *c = NULL; if (!SafeRead((char *)first + off, &c, 8) || (uintptr_t)c < 0x100000000ULL) continue;
         char n[16]; ClassName(c, n);
-        if (strncmp(n, "RCC", 3)) continue;
+        if (strncmp(n, "RCC", 3) && strncmp(n, "Basic", 5)) continue;
         [o appendFormat:@"car+%d=%s | ", off, n];
     }
     return o.length ? o : @"Nothing found - sit in a car first";
@@ -634,9 +672,19 @@ static NSString *CarVerify(void) {
     if (r && SafeRead((char *)r + OFF_RCC_MAXSPD, &v, 4)) [s appendFormat:@"maxspeed @%d = %.4g%s | ", OFF_RCC_MAXSPD, v, SaneF(v) ? "" : " (odd value)"];
     if (r && SafeRead((char *)r + OFF_RCC_DEFMAX, &v, 4)) [s appendFormat:@"defMaxSpeed @%d = %.4g | ", OFF_RCC_DEFMAX, v];
     if (r && SafeRead((char *)r + OFF_RCC_TORQUE, &v, 4)) [s appendFormat:@"engineTorque @%d = %.4g | ", OFF_RCC_TORQUE, v];
+    if (r && SafeRead((char *)r + OFF_RCC_GAS, &v, 4)) [s appendFormat:@"gasInput @%d = %.3g (hold gas and re-check: should be ~1) | ", OFF_RCC_GAS, v];
+    if (r && SafeRead((char *)r + OFF_RCC_BRAKE, &v, 4)) [s appendFormat:@"brakeInput @%d = %.3g | ", OFF_RCC_BRAKE, v];
+    if (r && SafeRead((char *)r + OFF_RCC_NOS, &v, 4)) [s appendFormat:@"NoS @%d = %.4g | ", OFF_RCC_NOS, v];
+    if (r && SafeRead((char *)r + OFF_RCC_NOSUSE, &v, 4)) [s appendFormat:@"NoSConsumption @%d = %.4g | ", OFF_RCC_NOSUSE, v];
+    if (r && SafeRead((char *)r + OFF_RCC_NOSREGEN, &v, 4)) [s appendFormat:@"NoSRegen @%d = %.4g | ", OFF_RCC_NOSREGEN, v];
     int gn = 0; float *g = r ? GearArr(r, &gn) : NULL;
     if (g) { [s appendString:@"gearSpeed[] = "]; for (int i = 0; i < gn; i++) [s appendFormat:@"%.4g ", g[i]]; [s appendString:@"| "]; }
     else if (r) [s appendString:@"gearSpeed[]: not readable | "];
+    [s appendFormat:@"Physics icalls (nitro/jump/speed push): %s | ", PhysOK() ? "OK" : "MISSING - older build, those features are off"];
+    void *rb = r ? RigOf(r) : NULL; V3 vel = {0};
+    [s appendFormat:@"Rigidbody: %s", rb ? "OK" : "NOT FOUND"];
+    if (rb && RigVel(rb, &vel)) [s appendFormat:@" (speed %.1f m/s)", sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z)];
+    [s appendString:@" | "];
     unsigned char b = 9; BOOL okb = L.carDmg >= 0 && SafeRead((char *)p + L.carDmg, &b, 1);
     [s appendFormat:@"Anti-bulldoze byte @%d = %d %s | ", L.carDmg, b, (okb && b <= 1) ? "(ok)" : "(not a 0/1 flag)"];
     void *nc = NULL; SafeRead((char *)p + OFF_NEARCAR, &nc, 8); ClassName(nc, n);
@@ -648,8 +696,7 @@ static NSString *CarVerify(void) {
     return s;
 }
 
-// ---- Titan (6.5.6). When you drive a Titan, PlayerBehavior.currentCar (+696) is a TitanBehavior. Offsets from the ORIGINAL build's
-//   field-offset table, re-checked identical for the new build:
+// ---- Titan (6.5.6). When you drive a Titan, PlayerBehavior.currentCar (+696) is a TitanBehavior. Offsets from the field-offset table:
 //   TitanBehavior: titanController +712, initialMaxSpeed +900, mainWeaponsMaxTimeToReload +932, mainWeaponsCurrentTimeToReload +936,
 //                  reloadMainWeaponsTime +940, reloadingMainWeapons +944 (bool), additionalWeaponsShootingTime +948,
 //                  reloadAdditionalWeaponsTime +952, additionalWeaponsCurrentTimeToReload +956
@@ -693,7 +740,6 @@ static void TitanTick(void) {
     if (!t) return;
     void *tc = NULL; SafeRead((char *)t + OFF_TB_CTRL, &tc, 8);
     BOOL tcOk = tc && ObjIs(tc, "TitanController");
-    // speed
     if (ws && tcOk) {
         if (!z->as) { z->hs = RdF(tc, OFF_TC_MOVE, &z->spd); z->hi = RdF(t, OFF_TB_INITSPD, &z->init); z->as = (z->hs || z->hi); }
         float m = gTitanSpeedMod.val > 0 ? gTitanSpeedMod.val : 1.f;
@@ -704,7 +750,6 @@ static void TitanTick(void) {
         if (z->hi) WrF(t, OFF_TB_INITSPD, z->init);
         z->as = NO; z->hs = z->hi = NO;
     }
-    // rapid fire: every reload / repeat-shot time x0.1
     if (wr) {
         if (!z->ar) { for (int i = 0; i < 4; i++) z->hr[i] = RdF(t, kTRapid[i], &z->rp[i]); z->ar = YES; }
         for (int i = 0; i < 4; i++) if (z->hr[i]) WrF(t, kTRapid[i], z->rp[i] * TITAN_RAPID);
@@ -712,7 +757,6 @@ static void TitanTick(void) {
         for (int i = 0; i < 4; i++) if (z->hr[i]) WrF(t, kTRapid[i], z->rp[i]);
         z->ar = NO; memset(z->hr, 0, sizeof z->hr);
     }
-    // unlimited ammo: both weapon groups are never "reloading" and never wait
     if (wa) {
         unsigned char b = 0; float zero = 0.f, tmp;
         if (SafeRead((char *)t + OFF_TB_RELOADING, &b, 1) && b <= 1) *(unsigned char *)((char *)t + OFF_TB_RELOADING) = 0;
@@ -781,8 +825,8 @@ static void WeaponModsTick(void) {
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
-// runs every 20 ms: weapons, plus the vehicle/Titan/respawn hooks so the game can't overwrite them between the slower 0.1 s ticks
-static void FastTick(void) { WeaponModsTick(); CarModsTick(); TitanTick(); LockRespawnTick(); }
+// runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro hooks so the game can't overwrite them between the slower 0.1 s ticks
+static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); TitanTick(); LockRespawnTick(); }
 
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -830,6 +874,7 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if (([n hasPrefix:@"Titan"] || [n hasPrefix:@"Lock respawn"]) && gVer != 656 && ![n hasPrefix:@"Lock"]) return [n stringByAppendingString:@": 6.5.6 only"];
     if ([n hasPrefix:@"Titan"] && !CurTitan()) return [n stringByAppendingString:@" ON - applies while you are driving a Titan"];
     if ([n hasPrefix:@"Vehicle speed"] && !CurCar()) return @"Vehicle speed ON - applies while you are driving a car";
+    if ([n hasPrefix:@"Vehicle speed"] && !PhysOK()) return @"Vehicle speed ON - limits lifted, but the gas push needs the newer build";
     if ([n hasPrefix:@"FOV"] && gFOV >= 0 && !IcallAddr("UnityEngine.Camera::set_fieldOfView")) return @"FOV: not mapped for 4.4.1 yet";
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - no player yet, start a mission"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
@@ -950,6 +995,37 @@ static UIImage *ThumbImg(void) {
 }
 @end
 
+// ---- On-screen NITRO (hold) and JUMP (tap) buttons for the car ----
+@interface OEFl : NSObject
++ (void)nitroDown; + (void)nitroUp; + (void)jumpDown;
+@end
+@implementation OEFl
++ (void)nitroDown { gNitroHeld = YES; }
++ (void)nitroUp { gNitroHeld = NO; }
++ (void)jumpDown { DoCarJump(); }
+@end
+static UIButton *gNitroBtn, *gJumpBtn;
+static UIButton *MakeFloat(NSString *t, CGRect fr, int color, SEL dn, SEL up) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom]; b.frame = fr;
+    b.backgroundColor = [RGB(color) colorWithAlphaComponent:0.78]; b.layer.cornerRadius = fr.size.height / 2;
+    b.layer.borderWidth = 2; b.layer.borderColor = UIColor.whiteColor.CGColor;
+    [b setTitle:t forState:UIControlStateNormal]; b.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    [b addTarget:OEFl.class action:dn forControlEvents:UIControlEventTouchDown];
+    if (up) [b addTarget:OEFl.class action:up forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [gWin addSubview:b]; return b;
+}
+static void FloatBtn(int which, BOOL on) {
+    if (!on) {
+        if (which == 0) { [gNitroBtn removeFromSuperview]; gNitroBtn = nil; gNitroHeld = NO; }
+        else { [gJumpBtn removeFromSuperview]; gJumpBtn = nil; }
+        return;
+    }
+    if (!gWin) return;
+    CGRect b = gWin.bounds; CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height);
+    if (which == 0 && !gNitroBtn) gNitroBtn = MakeFloat(@"NITRO", CGRectMake(W - 130, H - 150, 90, 90), 0xE03A1E, @selector(nitroDown), @selector(nitroUp));
+    if (which == 1 && !gJumpBtn) gJumpBtn = MakeFloat(@"JUMP", CGRectMake(W - 240, H - 110, 80, 80), 0x2B7FFF, @selector(jumpDown), nil);
+}
+
 #define NPAGES 7
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
@@ -1053,7 +1129,7 @@ static UIImage *ThumbImg(void) {
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     // ==== Vehicles tab (pg:1) ====
-    [self note:@"Car and Titan mods (6.5.6). Every offset is verified on both builds. If something still does nothing, tap CHECK ALL while driving and read the Log tab." pg:1];
+    [self note:@"Car and Titan mods (6.5.6). NITRO/JUMP buttons, the speed push and the nitro slider need the NEWER 6.5.6 build. If something does nothing, tap CHECK ALL while driving and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
     [self check:@"Steal cars (door button targets the nearest car, even enemy ones)" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
     [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
@@ -1062,10 +1138,17 @@ static UIImage *ThumbImg(void) {
     [self action:@"CHECK ALL car-tab mods (sit in a car first)" pg:1 act:^{ dumpLog(CarVerify()); [me setInfo:@"Check done - see Log tab"]; }];
     [self action:@"Dump RCC float fields" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
     [self action:@"Dump car float fields" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
-    [self check:@"Car jump height boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
-    [self slider:@"Car jump height (x multiplier)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) { gCarJumpMult = v; [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
+    [self check:@"Car jump button (on-screen JUMP, uses the multiplier below)" pg:1 on:NO act:^(BOOL on) {
+        FloatBtn(1, on);
+        [me setInfo:on ? (PhysOK() ? @"JUMP button shown - tap it while driving" : @"JUMP button needs the newer 6.5.6 build") : @"JUMP button hidden"]; }];
+    [self check:@"Car jump height boost (also raises the game's own jumpForce)" pg:1 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
+    [self slider:@"Car jump height (x multiplier - slide or type up to 1000)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) { gCarJumpMult = v; [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
+    [self check:@"Nitro boost button (on-screen NITRO - hold to boost)" pg:1 on:NO act:^(BOOL on) {
+        gNitroOn = on; FloatBtn(0, on);
+        [me setInfo:on ? (PhysOK() ? @"NITRO button shown - hold it while driving" : @"NITRO needs the newer 6.5.6 build") : @"NITRO button hidden"]; }];
+    [self slider:@"Nitro boost power (m/s^2 forward push - slide or type up to 1000)" pg:1 min:1.f max:1000.f def:40.f tmax:1000.f log:YES act:^(float v) { gNitroAccel = v; [me setInfo:[NSString stringWithFormat:@"Nitro power = %.3g", v]]; }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
-    [self slider:@"Vehicle speed (x multiplier)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
+    [self slider:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
     [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
     [self check:@"Titan: rapid fire (reload + repeat-shot times x0.1)" pg:1 on:NO act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
     [self slider:@"Titan speed (x multiplier, while driving a Titan)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
@@ -1208,7 +1291,7 @@ static UIImage *ThumbImg(void) {
 - (OESldRow *)slider:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm log:(BOOL)lg act:(void (^)(float))a {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = t;
-    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
+    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.7; [sv addSubview:l]; [_texts addObject:l];
     OESldRow *r = [[OESldRow alloc] initWithFrame:CGRectMake(0, y + 18, _cw, 30) min:mn max:mx def:d tmax:tm log:lg act:a];
     [sv addSubview:r]; [_sliders addObject:r];
     _cy[pg] = y + 54; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
@@ -1542,7 +1625,7 @@ static OEOpener *gOpener;
 // ===================== CROC LOGIN SYSTEM =====================
 #define API @"https://croc-mod2.bcwcroc.workers.dev"   // your Worker URL, no slash at the end
 #define HB_FAILS_MAX 2   // heartbeat every 30s; 2 failed checks in a row (e.g. wifi off) = crash
-static NSString *gUser, *gToken; static int gHbFails; static UIWindow *gWin;
+static NSString *gUser, *gToken; static int gHbFails;
 
 static void CrashNow(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1691,7 +1774,7 @@ static void StartMod(void) {
         gSub = 0;
         if (gVer == 656 && gHdr) {
             // Tell the two 6.5.6 "standard" builds apart by their __TEXT segment vmsize (unaffected by ASLR):
-            // the original build (v16) is 0x20d8000; the newer build you sent is 0x24b4000.
+            // the original build is 0x20d8000; the newer build is 0x24b4000.
             const struct load_command *lc = (const struct load_command *)(gHdr + 1);
             for (uint32_t i = 0; i < gHdr->ncmds; i++) {
                 if (lc->cmd == LC_SEGMENT_64) {

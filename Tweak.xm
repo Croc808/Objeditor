@@ -1,13 +1,15 @@
-// ObjEditor v17.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v17.6 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v17.3: on-screen NITRO / JUMP / DRIFT buttons now use the real artwork from the Rocket Ball screenshot (oe_btn.h, must sit next to this file)
-//   in the same screen positions. New DRIFT button toggle (holds the car's handbrake input while pressed, works on every car).
-// v17.2: Vehicle speed rewritten (lifts the game's own top-speed limits + gas-held push, no gear/torque scaling). Nitro + jump buttons,
-//   nitro power slider to 1000, car jump multiplier to 1000. Rigidbody icalls exist for the NEWER 6.5.6 build only (gSub==1).
+// v17.6: Light theme added (right below Dark). Custom hex-color theme: type a 6-digit hex code on the Settings tab and tap Apply to
+//   recolor the whole menu from it. The top title bar always matches the active theme's accent color, and its text/close button
+//   color auto-switches between white and near-black so it stays readable on every theme, including custom hex ones.
+//   "Day" and "Night" skybox colors updated to real colors sampled from the supplied sky image and the croc v13 skybox - this still
+//   only sets a flat clear color + matching fog (see the comment above kSky), it does NOT render the actual pictured sky/clouds.
+//   Removed the "mods are for offline missions" note from the General tab to save space.
+// v17.5: 5-theme system (now 6 named + custom hex). v17.4: redesigned login/welcome screen (OEGate).
+// v17.3: on-screen NITRO / JUMP / DRIFT buttons use real artwork from oe_btn.h. v17.2: vehicle speed rewrite, nitro + jump buttons.
 // v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1). v17.0: second 6.5.6 build support (gSub).
 // v16.0: vehicle/Titan offsets from the 6.5.6 metadata. v15.x: login, Anti-water, FOV, Invisibility, Car jump, Steal cars, etc.
-// v17.4: redesigned login/welcome screen (OEGate) - frame-based layout, bigger buttons, "Mod Made by Croc" header, success popup.
-// v17.5: 5-theme system for the menu (Dark default, Navy, Red, Purple, Green), replacing the single Dark-theme toggle.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -892,11 +894,14 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     return [n stringByAppendingString:@" ON"];
 }
 
+// NOTE on "force" here: these only set the camera's clear color + matching fog - they do NOT render the actual pictured sky
+// (gradient/clouds/dome). "Day" uses a color sampled from the blue sky image you supplied; "Night" uses a color sampled from the
+// croc v13 build's own night skybox texture. A real textured-skybox swap needs more engine calls that aren't verified yet.
 static const struct { const char *n; Col c; } kSky[5] = {
-    { "Day  (skybox)",              { 0.380f, 0.776f, 0.945f, 1 } },
+    { "Day  (your sky image)",      { 0.129f, 0.624f, 0.988f, 1 } },
     { "Morning  (skybox_morning)",  { 0.498f, 0.580f, 0.631f, 1 } },
     { "Route 66  (skybox_route66)", { 0.616f, 0.475f, 0.471f, 1 } },
-    { "Night  (sky_night_up)",      { 0.098f, 0.176f, 0.345f, 1 } },
+    { "Night  (croc v13 skybox)",   { 0.098f, 0.176f, 0.345f, 1 } },
     { "Night horizon  (sky_night_down)", { 0.145f, 0.235f, 0.439f, 1 } },
 };
 static BOOL gSkySaved; static int gOrigClear; static Col gOrigBg, gOrigFog;
@@ -944,70 +949,108 @@ static BOOL Pick(CGPoint p, void **outT) {
 
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
 
-// ===================== THEME SYSTEM (5 dark themes) =====================
-// 0 = Dark (default), 1 = Navy, 2 = Red, 3 = Purple, 4 = Green
+// ===================== THEME SYSTEM (6 named themes + custom hex) =====================
+// 0 = Dark (default), 1 = Light, 2 = Navy, 3 = Red, 4 = Purple, 5 = Green, 6 = Custom (typed hex code)
+#define TH_DARK 0
+#define TH_LIGHT 1
+#define TH_NAVY 2
+#define TH_RED 3
+#define TH_PURPLE 4
+#define TH_GREEN 5
+#define TH_CUSTOM 6
 static int gTheme = 0;
-static NSString *const kThemeNames[5] = { @"Dark", @"Navy", @"Red", @"Purple", @"Green" };
+static unsigned int gCustomHex = 0x2B4A8B;   // last-applied custom hex color, persisted
+static NSString *const kThemeNames[6] = { @"Dark", @"Light", @"Navy", @"Red", @"Purple", @"Green" };
+static UIColor *HexColor(unsigned int h) { return RGB((int)h); }
+// Blends a custom hex color toward near-black by `amt` (0..1) so menu surfaces stay dark and readable regardless of the hex chosen.
+static UIColor *BlendDark(unsigned int hex, CGFloat amt) {
+    int r = (hex >> 16) & 255, g = (hex >> 8) & 255, b = hex & 255;
+    CGFloat base = 10.0; // near-black floor so text stays readable even with amt small
+    CGFloat rr = MIN(255.0, base + r * amt * 0.30);
+    CGFloat gg = MIN(255.0, base + g * amt * 0.30);
+    CGFloat bb = MIN(255.0, base + b * amt * 0.30);
+    return [UIColor colorWithRed:rr / 255.0 green:gg / 255.0 blue:bb / 255.0 alpha:1];
+}
+static CGFloat Luma(UIColor *c) {
+    CGFloat r = 0, g = 0, b = 0, a = 0; [c getRed:&r green:&g blue:&b alpha:&a];
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+// Always-readable text/icon color for whatever sits on top of `bg` (used for the top bar, which is always the theme's accent color).
+static UIColor *ContrastOn(UIColor *bg) { return Luma(bg) > 0.6 ? RGB(0x14151A) : UIColor.whiteColor; }
 static UIColor *cBg(void) {
     switch (gTheme) {
-        case 1: return RGB(0x0A1220);
-        case 2: return RGB(0x1A0E0E);
-        case 3: return RGB(0x160E1F);
-        case 4: return RGB(0x0E1A12);
+        case TH_LIGHT: return RGB(0xF2F3F7);
+        case TH_NAVY: return RGB(0x0A1220);
+        case TH_RED: return RGB(0x1A0E0E);
+        case TH_PURPLE: return RGB(0x160E1F);
+        case TH_GREEN: return RGB(0x0E1A12);
+        case TH_CUSTOM: return BlendDark(gCustomHex, 0.22);
         default: return RGB(0x101312);
     }
 }
 static UIColor *cSide(void) {
     switch (gTheme) {
-        case 1: return RGB(0x0F1A2E);
-        case 2: return RGB(0x241212);
-        case 3: return RGB(0x1F1429);
-        case 4: return RGB(0x14241A);
+        case TH_LIGHT: return RGB(0xE7E9F0);
+        case TH_NAVY: return RGB(0x0F1A2E);
+        case TH_RED: return RGB(0x241212);
+        case TH_PURPLE: return RGB(0x1F1429);
+        case TH_GREEN: return RGB(0x14241A);
+        case TH_CUSTOM: return BlendDark(gCustomHex, 0.32);
         default: return RGB(0x181B1A);
     }
 }
 static UIColor *cBox(void) {
     switch (gTheme) {
-        case 1: return RGB(0x16233C);
-        case 2: return RGB(0x331818);
-        case 3: return RGB(0x2A1B3A);
-        case 4: return RGB(0x1C3224);
+        case TH_LIGHT: return RGB(0xFFFFFF);
+        case TH_NAVY: return RGB(0x16233C);
+        case TH_RED: return RGB(0x331818);
+        case TH_PURPLE: return RGB(0x2A1B3A);
+        case TH_GREEN: return RGB(0x1C3224);
+        case TH_CUSTOM: return BlendDark(gCustomHex, 0.42);
         default: return RGB(0x1F2024);
     }
 }
 static UIColor *cTxt(void) {
     switch (gTheme) {
-        case 1: return RGB(0x7C8FAE);
-        case 2: return RGB(0xB58A8A);
-        case 3: return RGB(0xAE9AC2);
-        case 4: return RGB(0x9AC2A8);
+        case TH_LIGHT: return RGB(0x53586A);
+        case TH_NAVY: return RGB(0x7C8FAE);
+        case TH_RED: return RGB(0xB58A8A);
+        case TH_PURPLE: return RGB(0xAE9AC2);
+        case TH_GREEN: return RGB(0x9AC2A8);
+        case TH_CUSTOM: return RGB(0x9AA3B5);
         default: return RGB(0x8A8F9C);
     }
 }
 static UIColor *cSel(void) {
     switch (gTheme) {
-        case 1: return RGB(0x1C2C4A);
-        case 2: return RGB(0x3A1A1A);
-        case 3: return RGB(0x33224A);
-        case 4: return RGB(0x223A2C);
+        case TH_LIGHT: return RGB(0xDDE1EE);
+        case TH_NAVY: return RGB(0x1C2C4A);
+        case TH_RED: return RGB(0x3A1A1A);
+        case TH_PURPLE: return RGB(0x33224A);
+        case TH_GREEN: return RGB(0x223A2C);
+        case TH_CUSTOM: return BlendDark(gCustomHex, 0.55);
         default: return RGB(0x25262B);
     }
 }
 static UIColor *cThumb(void) {
     switch (gTheme) {
-        case 1: return RGB(0x2E4468);
-        case 2: return RGB(0x5C2424);
-        case 3: return RGB(0x4A3268);
-        case 4: return RGB(0x32573E);
+        case TH_LIGHT: return RGB(0xC3C8D6);
+        case TH_NAVY: return RGB(0x2E4468);
+        case TH_RED: return RGB(0x5C2424);
+        case TH_PURPLE: return RGB(0x4A3268);
+        case TH_GREEN: return RGB(0x32573E);
+        case TH_CUSTOM: return BlendDark(gCustomHex, 0.75);
         default: return RGB(0x3A3C45);
     }
 }
 static UIColor *cAccent(void) {
     switch (gTheme) {
-        case 1: return RGB(0x2F6BFF);
-        case 2: return RGB(0xC0392B);
-        case 3: return RGB(0x8E44AD);
-        case 4: return RGB(0x27AE60);
+        case TH_LIGHT: return RGB(0x2F6BFF);
+        case TH_NAVY: return RGB(0x2F6BFF);
+        case TH_RED: return RGB(0xC0392B);
+        case TH_PURPLE: return RGB(0x8E44AD);
+        case TH_GREEN: return RGB(0x27AE60);
+        case TH_CUSTOM: return HexColor(gCustomHex);
         default: return RGB(0x2B4A8B);
     }
 }
@@ -1115,7 +1158,7 @@ static void FloatBtn(int which, BOOL on) {
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
     NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels, *_themeChecks;
-    UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UITextField *_nameTf; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
+    UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
 - (void)selectTransform:(void *)t;
@@ -1151,10 +1194,10 @@ static void FloatBtn(int which, BOOL on) {
     CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
     _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, th)]; _title.backgroundColor = cAccent(); [self addSubview:_title];
     _ttl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, W - 50, th)]; _ttl.text = @"ObjEditor  -  three-finger tap closes this menu";
-    _ttl.textColor = UIColor.whiteColor; _ttl.font = [UIFont boldSystemFontOfSize:10]; [_title addSubview:_ttl];
-    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem]; x.frame = CGRectMake(W - 34, 0, 34, th);
-    [x setTitle:@"\u00D7" forState:UIControlStateNormal]; [x setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [x addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:x];
+    _ttl.textColor = ContrastOn(cAccent()); _ttl.font = [UIFont boldSystemFontOfSize:10]; [_title addSubview:_ttl];
+    _closeBtn = [UIButton buttonWithType:UIButtonTypeSystem]; _closeBtn.frame = CGRectMake(W - 34, 0, 34, th);
+    [_closeBtn setTitle:@"\u00D7" forState:UIControlStateNormal]; [_closeBtn setTitleColor:ContrastOn(cAccent()) forState:UIControlStateNormal];
+    [_closeBtn addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:_closeBtn];
     [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     _side = [[UIView alloc] initWithFrame:CGRectMake(8, th + 8, sw, H - th - 16)]; _side.layer.cornerRadius = 12; [self addSubview:_side];
     NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"tray.full.fill", @"gear", @"list.bullet.rectangle"]; NSArray *fb = @[@"G", @"V", @"E", @"H", @"W", @"*", @"L"];
@@ -1180,7 +1223,6 @@ static void FloatBtn(int which, BOOL on) {
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
     [self check:@"Name limit: 20,000 characters (menu name box)" pg:0 on:NO act:^(BOOL on) { gNoNameLimit = on; [me setInfo:on ? @"Name limit set to 20,000 characters for the menu name box" : @"Name limit back to 60"]; }];
-    [self note:@"Mods are for OFFLINE single-player missions and need a running mission (the player must exist). Speed/jump/jetpack speed are multipliers - slide or type a number. No fall damage and 300-bullet rapid fire are 6.5.6 only. Jetpack fuel, currency and unlock are 4.4.1 only." pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
@@ -1303,14 +1345,30 @@ static void FloatBtn(int which, BOOL on) {
     }
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:4 act:^{ [me saveSlot:i]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:4 act:^{ [me loadSlot:i]; }];
-    // ==== Settings (pg:5): theme picker + close ====
+    // ==== Settings (pg:5): theme picker + custom hex + close ====
     [self note:@"Menu theme" pg:5];
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         int idx = i;
         OEBtn *b = [self check:kThemeNames[i] pg:5 on:(i == gTheme) act:^(BOOL on) {
             if (on) [me setThemeIndex:idx]; else { [(OEBtn *)me->_themeChecks[idx] setSelected:YES]; [me styleCheck:me->_themeChecks[idx]]; }
         }];
         [_themeChecks addObject:b];
+    }
+    {
+        UIScrollView *sv5 = _scrolls[5]; CGFloat y = _cy[5];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Or type a hex color and tap Apply (e.g. FF8800)";
+        l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv5 addSubview:l]; [_texts addObject:l]; y += 18;
+        _hexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
+        _hexTf.layer.cornerRadius = 8; _hexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _hexTf.textAlignment = NSTextAlignmentCenter;
+        _hexTf.placeholder = @"Hex, e.g. FF8800"; _hexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        _hexTf.autocorrectionType = UITextAutocorrectionTypeNo; _hexTf.returnKeyType = UIReturnKeyDone; _hexTf.delegate = self; _hexTf.tag = 300;
+        [sv5 addSubview:_hexTf]; [_typed addObject:_hexTf];
+        OEBtn *applyHexBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyHexBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyHexBtn.layer.cornerRadius = 8;
+        [applyHexBtn setTitle:@"Apply" forState:UIControlStateNormal]; applyHexBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        applyHexBtn.act = ^{ [me applyHex]; };
+        [applyHexBtn addTarget:applyHexBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [sv5 addSubview:applyHexBtn]; [_boxes addObject:applyHexBtn]; [_stepBtns addObject:applyHexBtn];
+        _cy[5] = y + 40; sv5.contentSize = CGSizeMake(_cw, _cy[5] + 8);
     }
     [self action:@"Close menu" pg:5 act:^{ [me closeMenu]; }];
     // ==== Log (pg:6) ====
@@ -1322,10 +1380,24 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)setThemeIndex:(int)idx {
     gTheme = idx;
-    for (int j = 0; j < 5; j++) { OEBtn *o = _themeChecks[j]; o.selected = (j == idx); [self styleCheck:o]; }
+    for (int j = 0; j < 6; j++) { OEBtn *o = _themeChecks[j]; o.selected = (j == idx); [self styleCheck:o]; }
     [NSUserDefaults.standardUserDefaults setInteger:idx forKey:@"oe_theme"];
     [self applyTheme];
     [self setInfo:[NSString stringWithFormat:@"Theme: %@", kThemeNames[idx]]];
+}
+- (void)applyHex {
+    NSString *s = [_hexTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    s = [s stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    if (s.length != 6) { [self setInfo:@"Type a 6-digit hex code, like FF8800"]; return; }
+    NSScanner *sc = [NSScanner scannerWithString:s]; unsigned int v = 0;
+    if (![sc scanHexInt:&v] || !sc.isAtEnd) { [self setInfo:@"That's not a valid hex code"]; return; }
+    gCustomHex = v; gTheme = TH_CUSTOM;
+    [NSUserDefaults.standardUserDefaults setInteger:TH_CUSTOM forKey:@"oe_theme"];
+    [NSUserDefaults.standardUserDefaults setInteger:v forKey:@"oe_customhex"];
+    for (int j = 0; j < 6; j++) { OEBtn *o = _themeChecks[j]; o.selected = NO; [self styleCheck:o]; }
+    [self endEditing:YES];
+    [self applyTheme];
+    [self setInfo:[NSString stringWithFormat:@"Custom theme #%06X applied", v]];
 }
 - (void)addLog:(NSString *)t on:(BOOL)on {
     static NSDateFormatter *df; if (!df) { df = [NSDateFormatter new]; df.dateFormat = @"HH:mm:ss"; }
@@ -1447,7 +1519,8 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)styleCheck:(OEBtn *)b { b.box.backgroundColor = b.selected ? cAccent() : cBox(); b.mark.hidden = !b.selected; }
 - (void)applyTheme {
-    self.backgroundColor = cBg(); _side.backgroundColor = cSide(); _title.backgroundColor = cAccent();
+    self.backgroundColor = cBg(); _side.backgroundColor = cSide();
+    _title.backgroundColor = cAccent(); _ttl.textColor = ContrastOn(cAccent()); [_closeBtn setTitleColor:ContrastOn(cAccent()) forState:UIControlStateNormal];
     for (UIView *v in _boxes) v.backgroundColor = cBox();
     for (UILabel *l in _texts) l.textColor = cTxt();
     for (OEBtn *b in _stepBtns) [b setTitleColor:cTxt() forState:UIControlStateNormal];
@@ -1462,7 +1535,7 @@ static void FloatBtn(int which, BOOL on) {
     for (int i = 0; i < NPAGES; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
         t.backgroundColor = on ? cSel() : UIColor.clearColor;
-        UIColor *c = on ? RGB(0xECEFF5) : RGB(0x8A90A0);
+        UIColor *c = on ? ContrastOn(cSel()) : cTxt();
         t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
     }
 }
@@ -1556,7 +1629,7 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)sky:(int)i {
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
-    SkySet(2, kSky[i].c, kSky[i].c); [self setInfo:[NSString stringWithFormat:@"Sky: %s (fog color matched; raise Fog Density to see it)", kSky[i].n]];
+    SkySet(2, kSky[i].c, kSky[i].c); [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat clear color + matching fog - see the comment above kSky)", kSky[i].n]];
 }
 - (void)skyReset {
     if (!gSkySaved) { [self setInfo:@"Already the game's own sky"]; return; }
@@ -1601,6 +1674,7 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)tf {
     if (tf.tag == 200) [self nameApply];
+    else if (tf.tag == 300) [self applyHex];
     else if (tf.tag >= 100) [self commitTyped:(int)tf.tag - 100];
     else [tf resignFirstResponder];
     return YES;
@@ -1998,7 +2072,9 @@ static void ShowToast(UIWindow *w, NSString *text) {
         }
         InitLayout();
         gTheme = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_theme"]; // 0 (Dark) if never set
-        if (gTheme < 0 || gTheme > 4) gTheme = 0;
+        if (gTheme < 0 || gTheme > TH_CUSTOM) gTheme = 0;
+        unsigned int savedHex = (unsigned int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_customhex"];
+        if (savedHex) gCustomHex = savedHex;
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
         if (saved.length) gName = saved;
         UIWindow *w = nil;

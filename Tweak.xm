@@ -6,7 +6,8 @@
 //   nitro power slider to 1000, car jump multiplier to 1000. Rigidbody icalls exist for the NEWER 6.5.6 build only (gSub==1).
 // v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1). v17.0: second 6.5.6 build support (gSub).
 // v16.0: vehicle/Titan offsets from the 6.5.6 metadata. v15.x: login, Anti-water, FOV, Invisibility, Car jump, Steal cars, etc.
-// v17.4: redesigned login/welcome screen (OEGate) - same functions, cleaner visuals only.
+// v17.4: redesigned login/welcome screen (OEGate) - frame-based layout, bigger buttons, "Mod Made by Croc" header, success popup.
+// v17.5: 5-theme system for the menu (Dark default, Navy, Red, Purple, Green), replacing the single Dark-theme toggle.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -942,13 +943,74 @@ static BOOL Pick(CGPoint p, void **outT) {
 }
 
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
-static BOOL gDark;
-static UIColor *cBg(void) { return gDark ? RGB(0x101312) : RGB(0xDADDE7); }
-static UIColor *cSide(void) { return gDark ? RGB(0x181B1A) : RGB(0xE7E9F1); }
-static UIColor *cBox(void) { return gDark ? RGB(0x1F2024) : RGB(0xF8F9FE); }
-static UIColor *cTxt(void) { return gDark ? RGB(0x8A8F9C) : RGB(0x8C91A4); }
-static UIColor *cSel(void) { return gDark ? RGB(0x25262B) : RGB(0xFAFBFF); }
-static UIColor *cThumb(void) { return gDark ? RGB(0x3A3C45) : RGB(0xD0D0D3); }
+
+// ===================== THEME SYSTEM (5 dark themes) =====================
+// 0 = Dark (default), 1 = Navy, 2 = Red, 3 = Purple, 4 = Green
+static int gTheme = 0;
+static NSString *const kThemeNames[5] = { @"Dark", @"Navy", @"Red", @"Purple", @"Green" };
+static UIColor *cBg(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x0A1220);
+        case 2: return RGB(0x1A0E0E);
+        case 3: return RGB(0x160E1F);
+        case 4: return RGB(0x0E1A12);
+        default: return RGB(0x101312);
+    }
+}
+static UIColor *cSide(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x0F1A2E);
+        case 2: return RGB(0x241212);
+        case 3: return RGB(0x1F1429);
+        case 4: return RGB(0x14241A);
+        default: return RGB(0x181B1A);
+    }
+}
+static UIColor *cBox(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x16233C);
+        case 2: return RGB(0x331818);
+        case 3: return RGB(0x2A1B3A);
+        case 4: return RGB(0x1C3224);
+        default: return RGB(0x1F2024);
+    }
+}
+static UIColor *cTxt(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x7C8FAE);
+        case 2: return RGB(0xB58A8A);
+        case 3: return RGB(0xAE9AC2);
+        case 4: return RGB(0x9AC2A8);
+        default: return RGB(0x8A8F9C);
+    }
+}
+static UIColor *cSel(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x1C2C4A);
+        case 2: return RGB(0x3A1A1A);
+        case 3: return RGB(0x33224A);
+        case 4: return RGB(0x223A2C);
+        default: return RGB(0x25262B);
+    }
+}
+static UIColor *cThumb(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x2E4468);
+        case 2: return RGB(0x5C2424);
+        case 3: return RGB(0x4A3268);
+        case 4: return RGB(0x32573E);
+        default: return RGB(0x3A3C45);
+    }
+}
+static UIColor *cAccent(void) {
+    switch (gTheme) {
+        case 1: return RGB(0x2F6BFF);
+        case 2: return RGB(0xC0392B);
+        case 3: return RGB(0x8E44AD);
+        case 4: return RGB(0x27AE60);
+        default: return RGB(0x2B4A8B);
+    }
+}
 static UIImage *ThumbImg(void) {
     static UIImage *im;
     if (!im) {
@@ -1052,7 +1114,7 @@ static void FloatBtn(int which, BOOL on) {
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
-    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels;
+    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels, *_themeChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UITextField *_nameTf; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -1084,9 +1146,10 @@ static void FloatBtn(int which, BOOL on) {
     _boxes = [NSMutableArray array]; _texts = [NSMutableArray array]; _checks = [NSMutableArray array]; _sliders = [NSMutableArray array];
     _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _hTf = [NSMutableArray array];
     _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array]; _logLabels = [NSMutableArray array];
+    _themeChecks = [NSMutableArray array];
     self.layer.cornerRadius = 12; self.clipsToBounds = YES;
     CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
-    _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, th)]; _title.backgroundColor = RGB(0x2B4A8B); [self addSubview:_title];
+    _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, th)]; _title.backgroundColor = cAccent(); [self addSubview:_title];
     _ttl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, W - 50, th)]; _ttl.text = @"ObjEditor  -  three-finger tap closes this menu";
     _ttl.textColor = UIColor.whiteColor; _ttl.font = [UIFont boldSystemFontOfSize:10]; [_title addSubview:_ttl];
     UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem]; x.frame = CGRectMake(W - 34, 0, 34, th);
@@ -1240,14 +1303,29 @@ static void FloatBtn(int which, BOOL on) {
     }
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:4 act:^{ [me saveSlot:i]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:4 act:^{ [me loadSlot:i]; }];
-    // ==== Settings (pg:5) + Log (pg:6) ====
-    [self check:@"Dark theme" pg:5 on:NO act:^(BOOL on) { gDark = on; [me applyTheme]; }];
+    // ==== Settings (pg:5): theme picker + close ====
+    [self note:@"Menu theme" pg:5];
+    for (int i = 0; i < 5; i++) {
+        int idx = i;
+        OEBtn *b = [self check:kThemeNames[i] pg:5 on:(i == gTheme) act:^(BOOL on) {
+            if (on) [me setThemeIndex:idx]; else { [(OEBtn *)me->_themeChecks[idx] setSelected:YES]; [me styleCheck:me->_themeChecks[idx]]; }
+        }];
+        [_themeChecks addObject:b];
+    }
     [self action:@"Close menu" pg:5 act:^{ [me closeMenu]; }];
+    // ==== Log (pg:6) ====
     [self action:@"Clear log" pg:6 act:^{ [me clearLog]; }];
     _logStart = _cy[6];
     if (gName.length) _nameTf.text = gName;
     [self applyTheme]; [self showPage:0];
     return self;
+}
+- (void)setThemeIndex:(int)idx {
+    gTheme = idx;
+    for (int j = 0; j < 5; j++) { OEBtn *o = _themeChecks[j]; o.selected = (j == idx); [self styleCheck:o]; }
+    [NSUserDefaults.standardUserDefaults setInteger:idx forKey:@"oe_theme"];
+    [self applyTheme];
+    [self setInfo:[NSString stringWithFormat:@"Theme: %@", kThemeNames[idx]]];
 }
 - (void)addLog:(NSString *)t on:(BOOL)on {
     static NSDateFormatter *df; if (!df) { df = [NSDateFormatter new]; df.dateFormat = @"HH:mm:ss"; }
@@ -1367,9 +1445,9 @@ static void FloatBtn(int which, BOOL on) {
     }
     _cy[pg] = y + 38; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
-- (void)styleCheck:(OEBtn *)b { b.box.backgroundColor = b.selected ? RGB(0x2B4A8B) : cBox(); b.mark.hidden = !b.selected; }
+- (void)styleCheck:(OEBtn *)b { b.box.backgroundColor = b.selected ? cAccent() : cBox(); b.mark.hidden = !b.selected; }
 - (void)applyTheme {
-    self.backgroundColor = cBg(); _side.backgroundColor = cSide();
+    self.backgroundColor = cBg(); _side.backgroundColor = cSide(); _title.backgroundColor = cAccent();
     for (UIView *v in _boxes) v.backgroundColor = cBox();
     for (UILabel *l in _texts) l.textColor = cTxt();
     for (OEBtn *b in _stepBtns) [b setTitleColor:cTxt() forState:UIControlStateNormal];
@@ -1384,7 +1462,7 @@ static void FloatBtn(int which, BOOL on) {
     for (int i = 0; i < NPAGES; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
         t.backgroundColor = on ? cSel() : UIColor.clearColor;
-        UIColor *c = on ? (gDark ? RGB(0xE2E5EE) : RGB(0x3A3F4E)) : RGB(0x8A90A0);
+        UIColor *c = on ? RGB(0xECEFF5) : RGB(0x8A90A0);
         t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
     }
 }
@@ -1696,24 +1774,46 @@ static void StartMod(void) {
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];
 }
 
-// ===================== REDESIGNED WELCOME / LOGIN SCREEN (OEGate) =====================
+// ---- Small reusable "toast" popup shown after a successful login ----
+static void ShowToast(UIWindow *w, NSString *text) {
+    if (!w) return;
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text; l.textColor = UIColor.whiteColor; l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    l.textAlignment = NSTextAlignmentCenter; l.numberOfLines = 1;
+    [l sizeToFit];
+    CGFloat pad = 20, w2 = l.bounds.size.width + pad * 2, h2 = 44;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((w.bounds.size.width - w2) / 2, 60, w2, h2)];
+    card.backgroundColor = [RGB(0x101216) colorWithAlphaComponent:0.96]; card.layer.cornerRadius = h2 / 2;
+    card.layer.borderWidth = 1; card.layer.borderColor = RGB(0x2F6BFF).CGColor;
+    card.layer.shadowColor = UIColor.blackColor.CGColor; card.layer.shadowOpacity = 0.4; card.layer.shadowRadius = 14; card.layer.shadowOffset = CGSizeMake(0, 6);
+    l.frame = CGRectMake(pad, 0, l.bounds.size.width, h2);
+    [card addSubview:l]; [w addSubview:card];
+    card.alpha = 0; card.transform = CGAffineTransformMakeTranslation(0, -16);
+    [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.4 options:0 animations:^{
+        card.alpha = 1; card.transform = CGAffineTransformIdentity;
+    } completion:^(BOOL done) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{ card.alpha = 0; card.transform = CGAffineTransformMakeTranslation(0, -16); }
+                              completion:^(BOOL d2) { [card removeFromSuperview]; }];
+        });
+    }];
+}
+
+// ===================== WELCOME / LOGIN SCREEN (OEGate) - frame-based layout ====================
 @interface OEGate : UIView <UITextFieldDelegate> @end
 @implementation OEGate {
-    UIVisualEffectView *_blur; UIView *_card; UIView *_dot;
-    UILabel *_title, *_sub; UITextField *_u, *_p; UILabel *_msg;
-    UIButton *_main, *_alt; BOOL _req; NSTimer *_poll; NSString *_name;
-    NSLayoutConstraint *_cardH;
+    UIVisualEffectView *_blur; UIView *_card;
+    UIView *_badge; UILabel *_badgeL;
+    UILabel *_brandTop; UILabel *_title; UILabel *_sub;
+    UIView *_uWrap, *_pWrap; UITextField *_u, *_p;
+    UIView *_dot; UILabel *_msg;
+    UIButton *_main, *_alt;
+    BOOL _req; NSTimer *_poll; NSString *_name;
 }
-- (UIView *)fieldWrap:(UITextField *)t {
-    UIView *w = [[UIView alloc] init]; w.translatesAutoresizingMaskIntoConstraints = NO;
+- (UIView *)fieldWrap {
+    UIView *w = [[UIView alloc] init];
     w.backgroundColor = RGB(0x15181C); w.layer.cornerRadius = 10;
     w.layer.borderWidth = 1; w.layer.borderColor = RGB(0x262A30).CGColor;
-    t.translatesAutoresizingMaskIntoConstraints = NO; [w addSubview:t];
-    [NSLayoutConstraint activateConstraints:@[
-        [t.leadingAnchor constraintEqualToAnchor:w.leadingAnchor constant:14],
-        [t.trailingAnchor constraintEqualToAnchor:w.trailingAnchor constant:-14],
-        [t.topAnchor constraintEqualToAnchor:w.topAnchor], [t.bottomAnchor constraintEqualToAnchor:w.bottomAnchor],
-        [w.heightAnchor constraintEqualToConstant:46]]];
     return w;
 }
 - (UITextField *)field:(NSString *)ph {
@@ -1724,9 +1824,9 @@ static void StartMod(void) {
     return t;
 }
 - (UIButton *)btn:(NSString *)t sel:(SEL)s fill:(BOOL)f {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom]; b.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     [b setTitle:t forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]; b.layer.cornerRadius = 10;
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; b.layer.cornerRadius = 12;
     if (f) {
         b.backgroundColor = RGB(0x3B6FE0);
         b.layer.shadowColor = RGB(0x3B6FE0).CGColor; b.layer.shadowOpacity = 0.35; b.layer.shadowRadius = 10; b.layer.shadowOffset = CGSizeMake(0, 4);
@@ -1737,7 +1837,6 @@ static void StartMod(void) {
     [b addTarget:self action:s forControlEvents:UIControlEventTouchUpInside];
     [b addTarget:self action:@selector(press:) forControlEvents:UIControlEventTouchDown];
     [b addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-    [b.heightAnchor constraintEqualToConstant:46].active = YES;
     return b;
 }
 - (void)press:(UIButton *)b { [UIView animateWithDuration:0.1 animations:^{ b.transform = CGAffineTransformMakeScale(0.97, 0.97); b.alpha = 0.85; }]; }
@@ -1749,85 +1848,37 @@ static void StartMod(void) {
     _blur.frame = self.bounds; _blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self addSubview:_blur];
 
-    _card = [[UIView alloc] init]; _card.translatesAutoresizingMaskIntoConstraints = NO;
-    _card.backgroundColor = RGB(0x101216); _card.layer.cornerRadius = 20; _card.layer.borderWidth = 1; _card.layer.borderColor = RGB(0x24282E).CGColor;
+    _card = [[UIView alloc] init];
+    _card.backgroundColor = RGB(0x101216); _card.layer.cornerRadius = 22; _card.layer.borderWidth = 1; _card.layer.borderColor = RGB(0x24282E).CGColor;
     _card.layer.shadowColor = UIColor.blackColor.CGColor; _card.layer.shadowOpacity = 0.5; _card.layer.shadowRadius = 30; _card.layer.shadowOffset = CGSizeMake(0, 12);
     [self addSubview:_card];
 
-    CGFloat cw = MIN(f.size.width - 40, 380);
-    [NSLayoutConstraint activateConstraints:@[
-        [_card.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-        [_card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-        [_card.widthAnchor constraintEqualToConstant:cw]]];
-    _cardH = [_card.heightAnchor constraintEqualToConstant:280]; _cardH.active = YES;
+    _brandTop = [[UILabel alloc] init]; _brandTop.text = @"MOD MADE BY CROC";
+    _brandTop.textColor = RGB(0x5B6270); _brandTop.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+    _brandTop.textAlignment = NSTextAlignmentCenter; [_card addSubview:_brandTop];
 
-    // Badge/icon circle
-    UIView *badge = [[UIView alloc] init]; badge.translatesAutoresizingMaskIntoConstraints = NO;
-    badge.backgroundColor = RGB(0x3B6FE0); badge.layer.cornerRadius = 22;
-    UILabel *badgeL = [[UILabel alloc] init]; badgeL.translatesAutoresizingMaskIntoConstraints = NO;
-    badgeL.text = @"C"; badgeL.textColor = UIColor.whiteColor; badgeL.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
-    badgeL.textAlignment = NSTextAlignmentCenter; [badge addSubview:badgeL];
-    [NSLayoutConstraint activateConstraints:@[[badgeL.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor], [badgeL.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor]]];
-    [_card addSubview:badge];
-    [NSLayoutConstraint activateConstraints:@[
-        [badge.topAnchor constraintEqualToAnchor:_card.topAnchor constant:26],
-        [badge.centerXAnchor constraintEqualToAnchor:_card.centerXAnchor],
-        [badge.widthAnchor constraintEqualToConstant:44], [badge.heightAnchor constraintEqualToConstant:44]]];
+    _badge = [[UIView alloc] init]; _badge.backgroundColor = RGB(0x3B6FE0); _badge.layer.cornerRadius = 22;
+    _badgeL = [[UILabel alloc] init]; _badgeL.text = @"C"; _badgeL.textColor = UIColor.whiteColor; _badgeL.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    _badgeL.textAlignment = NSTextAlignmentCenter; [_badge addSubview:_badgeL]; [_card addSubview:_badge];
 
-    _title = [[UILabel alloc] init]; _title.translatesAutoresizingMaskIntoConstraints = NO;
-    _title.text = @"Welcome to Croc\u2019s Mod"; _title.textColor = UIColor.whiteColor; _title.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+    _title = [[UILabel alloc] init]; _title.text = @"Welcome to Croc\u2019s Mod";
+    _title.textColor = UIColor.whiteColor; _title.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     _title.textAlignment = NSTextAlignmentCenter; [_card addSubview:_title];
 
-    _sub = [[UILabel alloc] init]; _sub.translatesAutoresizingMaskIntoConstraints = NO;
-    _sub.text = @"Sign in to continue"; _sub.textColor = RGB(0x7A8290); _sub.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _sub = [[UILabel alloc] init]; _sub.text = @"Sign in to continue";
+    _sub.textColor = RGB(0x7A8290); _sub.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     _sub.textAlignment = NSTextAlignmentCenter; [_card addSubview:_sub];
 
-    _u = [self field:@"Username"]; UIView *uw = [self fieldWrap:_u]; [_card addSubview:uw];
-    _p = [self field:@"Request password"]; _p.secureTextEntry = YES; UIView *pw = [self fieldWrap:_p]; [_card addSubview:pw];
+    _u = [self field:@"Username"]; _uWrap = [self fieldWrap]; [_uWrap addSubview:_u]; [_card addSubview:_uWrap];
+    _p = [self field:@"Request password"]; _p.secureTextEntry = YES; _pWrap = [self fieldWrap]; [_pWrap addSubview:_p]; [_card addSubview:_pWrap];
 
-    _dot = [[UIView alloc] init]; _dot.translatesAutoresizingMaskIntoConstraints = NO;
-    _dot.backgroundColor = RGB(0x5B6270); _dot.layer.cornerRadius = 3; [_card addSubview:_dot];
-    [NSLayoutConstraint activateConstraints:@[[_dot.widthAnchor constraintEqualToConstant:6], [_dot.heightAnchor constraintEqualToConstant:6]]];
+    _dot = [[UIView alloc] init]; _dot.backgroundColor = RGB(0x5B6270); _dot.layer.cornerRadius = 3; [_card addSubview:_dot];
 
-    _msg = [[UILabel alloc] init]; _msg.translatesAutoresizingMaskIntoConstraints = NO;
-    _msg.numberOfLines = 2; _msg.textColor = RGB(0x8A8F9C); _msg.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    _msg = [[UILabel alloc] init]; _msg.numberOfLines = 2; _msg.textColor = RGB(0x8A8F9C); _msg.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     [_card addSubview:_msg];
 
     _main = [self btn:@"Login" sel:@selector(mainTap) fill:YES]; [_card addSubview:_main];
     _alt = [self btn:@"Request login account" sel:@selector(altTap) fill:NO]; [_card addSubview:_alt];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_title.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:14],
-        [_title.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
-        [_title.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-
-        [_sub.topAnchor constraintEqualToAnchor:_title.bottomAnchor constant:4],
-        [_sub.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
-        [_sub.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-
-        [uw.topAnchor constraintEqualToAnchor:_sub.bottomAnchor constant:22],
-        [uw.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
-        [uw.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-
-        [pw.topAnchor constraintEqualToAnchor:uw.bottomAnchor constant:10],
-        [pw.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
-        [pw.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-
-        [_dot.centerYAnchor constraintEqualToAnchor:_msg.centerYAnchor],
-        [_dot.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:21],
-        [_msg.leadingAnchor constraintEqualToAnchor:_dot.trailingAnchor constant:8],
-        [_msg.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-        [_msg.topAnchor constraintEqualToAnchor:pw.bottomAnchor constant:14],
-
-        [_main.topAnchor constraintEqualToAnchor:_msg.bottomAnchor constant:14],
-        [_main.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
-        [_main.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-
-        [_alt.topAnchor constraintEqualToAnchor:_main.bottomAnchor constant:10],
-        [_alt.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
-        [_alt.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
-        [_alt.bottomAnchor constraintEqualToAnchor:_card.bottomAnchor constant:-22],
-    ]];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     _card.alpha = 0; _card.transform = CGAffineTransformMakeScale(0.92, 0.92);
@@ -1839,17 +1890,39 @@ static void StartMod(void) {
 - (void)setDot:(int)state { // 0 idle, 1 working, 2 error
     _dot.backgroundColor = state == 2 ? RGB(0xE0543B) : (state == 1 ? RGB(0xE0B23B) : RGB(0x3BE07A));
 }
+// Bigger buttons (56pt), frame-based layout recomputed every time the screen switches login <-> request.
 - (void)layoutFor:(BOOL)req {
-    _req = req; _p.superview.hidden = !req;
-    _sub.text = req ? @"Create a new account request" : @"Sign in to continue";
+    _req = req;
+    CGFloat cw = MIN(self.bounds.size.width - 40, 380);
+    CGFloat pad = 22, w = cw - pad * 2, y = 0;
+
+    y += 18; _brandTop.frame = CGRectMake(0, y, cw, 14); y += 14 + 14;
+    CGFloat badgeSize = 44; _badge.frame = CGRectMake((cw - badgeSize) / 2, y, badgeSize, badgeSize);
+    _badgeL.frame = _badge.bounds; y += badgeSize + 14;
+    _title.frame = CGRectMake(pad, y, w, 24); y += 24 + 4;
+    _sub.frame = CGRectMake(pad, y, w, 18); _sub.text = req ? @"Create a new account request" : @"Sign in to continue"; y += 18 + 18;
+
+    _uWrap.frame = CGRectMake(pad, y, w, 48); _u.frame = CGRectMake(14, 0, w - 28, 48); y += 48 + 10;
+
+    _pWrap.hidden = !req;
+    if (req) { _pWrap.frame = CGRectMake(pad, y, w, 48); _p.frame = CGRectMake(14, 0, w - 28, 48); y += 48 + 14; }
+    else y += 4;
+
+    _dot.frame = CGRectMake(pad + 1, y + 8, 6, 6);
+    _msg.frame = CGRectMake(pad + 15, y, w - 15, 28); y += 28 + 14;
+
+    _main.frame = CGRectMake(pad, y, w, 56); y += 56 + 10;
+    _alt.frame = CGRectMake(pad, y, w, 50); y += 50 + 20;
+
+    _card.frame = CGRectMake((self.bounds.size.width - cw) / 2, (self.bounds.size.height - y) / 2, cw, y);
+
     [_main setTitle:req ? @"Send request" : @"Login" forState:UIControlStateNormal];
     [_alt setTitle:req ? @"Back to login" : @"Request login account" forState:UIControlStateNormal];
     [self setDot:0]; _msg.text = @"";
-    [UIView animateWithDuration:0.2 animations:^{ [self layoutIfNeeded]; }];
 }
 - (void)altTap {
     [self endEditing:YES]; [_poll invalidate]; _poll = nil;
-    [self layoutFor:!_req];
+    [UIView animateWithDuration:0.2 animations:^{ [self layoutFor:!self->_req]; }];
     if (_req) _msg.text = @"Pick a username and enter the request password.";
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)t { [t resignFirstResponder]; return YES; }
@@ -1859,11 +1932,11 @@ static void StartMod(void) {
     if (n.length < 3 || n.length > 20) { [self setDot:2]; _msg.text = @"Username: 3-20 letters, numbers or _"; return; }
     if (_req) {
         __weak OEGate *me = self;
-        NSString *pw = [(_p.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *pw = [(_p.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; // case is NOT changed
         [self setDot:1]; _msg.text = @"Sending request...";
         Api(@"/request", @{@"user": n, @"password": pw, @"device": DevID()}, ^(int c, NSDictionary *j) {
             OEGate *s = me; if (!s) return;
-            if (c == 403) { CrashNow(); return; }
+            if (c == 403) { CrashNow(); return; } // wrong password (case-sensitive)
             if (c == -1) { [s setDot:2]; s->_msg.text = [NSString stringWithFormat:@"Can't reach server: %@", j[@"_err"] ?: @"?"]; return; }
             if (c == 200) {
                 [s setDot:1]; s->_msg.text = @"Request sent! Waiting for approval...";
@@ -1885,7 +1958,11 @@ static void StartMod(void) {
             [g->_poll invalidate]; g->_poll = nil;
             gUser = n; gToken = j[@"token"]; gHbFails = 0;
             [NSUserDefaults.standardUserDefaults setObject:n forKey:@"croc_user"];
-            [UIView animateWithDuration:0.2 animations:^{ g.alpha = 0; } completion:^(BOOL done) { [g removeFromSuperview]; }];
+            UIWindow *w = g.window ?: gWin;
+            [UIView animateWithDuration:0.2 animations:^{ g.alpha = 0; } completion:^(BOOL done) {
+                [g removeFromSuperview];
+                ShowToast(w, @"Welcome to SoftwareX");
+            }];
             StartMod(); StartHeartbeat(); return;
         }
         if (c == 202) { if (!s) { [g setDot:1]; g->_msg.text = @"Your request is still waiting for approval."; } return; }
@@ -1920,6 +1997,8 @@ static void StartMod(void) {
             }
         }
         InitLayout();
+        gTheme = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_theme"]; // 0 (Dark) if never set
+        if (gTheme < 0 || gTheme > 4) gTheme = 0;
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
         if (saved.length) gName = saved;
         UIWindow *w = nil;

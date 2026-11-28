@@ -6,6 +6,7 @@
 //   nitro power slider to 1000, car jump multiplier to 1000. Rigidbody icalls exist for the NEWER 6.5.6 build only (gSub==1).
 // v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1). v17.0: second 6.5.6 build support (gSub).
 // v16.0: vehicle/Titan offsets from the 6.5.6 metadata. v15.x: login, Anti-water, FOV, Invisibility, Car jump, Steal cars, etc.
+// v17.4: redesigned login/welcome screen (OEGate) - same functions, cleaner visuals only.
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -1695,92 +1696,202 @@ static void StartMod(void) {
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];
 }
 
+// ===================== REDESIGNED WELCOME / LOGIN SCREEN (OEGate) =====================
 @interface OEGate : UIView <UITextFieldDelegate> @end
 @implementation OEGate {
-    UIView *_card; UITextField *_u, *_p; UILabel *_msg; UIButton *_main, *_alt; BOOL _req; NSTimer *_poll; NSString *_name;
+    UIVisualEffectView *_blur; UIView *_card; UIView *_dot;
+    UILabel *_title, *_sub; UITextField *_u, *_p; UILabel *_msg;
+    UIButton *_main, *_alt; BOOL _req; NSTimer *_poll; NSString *_name;
+    NSLayoutConstraint *_cardH;
+}
+- (UIView *)fieldWrap:(UITextField *)t {
+    UIView *w = [[UIView alloc] init]; w.translatesAutoresizingMaskIntoConstraints = NO;
+    w.backgroundColor = RGB(0x15181C); w.layer.cornerRadius = 10;
+    w.layer.borderWidth = 1; w.layer.borderColor = RGB(0x262A30).CGColor;
+    t.translatesAutoresizingMaskIntoConstraints = NO; [w addSubview:t];
+    [NSLayoutConstraint activateConstraints:@[
+        [t.leadingAnchor constraintEqualToAnchor:w.leadingAnchor constant:14],
+        [t.trailingAnchor constraintEqualToAnchor:w.trailingAnchor constant:-14],
+        [t.topAnchor constraintEqualToAnchor:w.topAnchor], [t.bottomAnchor constraintEqualToAnchor:w.bottomAnchor],
+        [w.heightAnchor constraintEqualToConstant:46]]];
+    return w;
 }
 - (UITextField *)field:(NSString *)ph {
-    UITextField *t = [[UITextField alloc] init]; t.backgroundColor = RGB(0x1F2024); t.textColor = UIColor.whiteColor;
-    t.attributedPlaceholder = [[NSAttributedString alloc] initWithString:ph attributes:@{NSForegroundColorAttributeName: RGB(0x8A8F9C)}];
-    t.layer.cornerRadius = 8; t.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)]; t.leftViewMode = UITextFieldViewModeAlways;
+    UITextField *t = [[UITextField alloc] init]; t.textColor = UIColor.whiteColor; t.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    t.attributedPlaceholder = [[NSAttributedString alloc] initWithString:ph attributes:@{NSForegroundColorAttributeName: RGB(0x5B6270)}];
     t.autocorrectionType = UITextAutocorrectionTypeNo; t.autocapitalizationType = UITextAutocapitalizationTypeNone;
     t.spellCheckingType = UITextSpellCheckingTypeNo; t.returnKeyType = UIReturnKeyDone; t.delegate = self;
-    [_card addSubview:t]; return t;
+    return t;
 }
 - (UIButton *)btn:(NSString *)t sel:(SEL)s fill:(BOOL)f {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom]; [b setTitle:t forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:13]; b.layer.cornerRadius = 8;
-    b.backgroundColor = f ? RGB(0x2B4A8B) : RGB(0x1F2024); [b addTarget:self action:s forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:b]; return b;
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom]; b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b setTitle:t forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]; b.layer.cornerRadius = 10;
+    if (f) {
+        b.backgroundColor = RGB(0x3B6FE0);
+        b.layer.shadowColor = RGB(0x3B6FE0).CGColor; b.layer.shadowOpacity = 0.35; b.layer.shadowRadius = 10; b.layer.shadowOffset = CGSizeMake(0, 4);
+    } else {
+        b.backgroundColor = UIColor.clearColor; [b setTitleColor:RGB(0x9AA1AE) forState:UIControlStateNormal];
+        b.layer.borderWidth = 1; b.layer.borderColor = RGB(0x2A2E35).CGColor;
+    }
+    [b addTarget:self action:s forControlEvents:UIControlEventTouchUpInside];
+    [b addTarget:self action:@selector(press:) forControlEvents:UIControlEventTouchDown];
+    [b addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [b.heightAnchor constraintEqualToConstant:46].active = YES;
+    return b;
 }
+- (void)press:(UIButton *)b { [UIView animateWithDuration:0.1 animations:^{ b.transform = CGAffineTransformMakeScale(0.97, 0.97); b.alpha = 0.85; }]; }
+- (void)unpress:(UIButton *)b { [UIView animateWithDuration:0.15 animations:^{ b.transform = CGAffineTransformIdentity; b.alpha = 1.0; }]; }
 - (instancetype)initWithFrame:(CGRect)f {
     if (!(self = [super initWithFrame:f])) return nil;
-    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.94];
-    CGFloat cw = MIN(f.size.width - 20, 440);
-    _card = [[UIView alloc] initWithFrame:CGRectMake((f.size.width - cw) / 2, 8, cw, 210)];
-    _card.backgroundColor = RGB(0x181B1A); _card.layer.cornerRadius = 14; [self addSubview:_card];
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(0, 6, cw, 32)]; t.text = @"Welcome to Croc\u2019s Mod!";
-    t.textAlignment = NSTextAlignmentCenter; t.textColor = UIColor.whiteColor; t.font = [UIFont boldSystemFontOfSize:18]; [_card addSubview:t];
-    _u = [self field:@"Username"]; _p = [self field:@"Request password"]; _p.secureTextEntry = YES;
-    _msg = [[UILabel alloc] init]; _msg.numberOfLines = 2; _msg.textColor = RGB(0x8A8F9C); _msg.font = [UIFont systemFontOfSize:11]; [_card addSubview:_msg];
-    _main = [self btn:@"Login" sel:@selector(mainTap) fill:YES]; _alt = [self btn:@"Request login account" sel:@selector(altTap) fill:NO];
+    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+    _blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    _blur.frame = self.bounds; _blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self addSubview:_blur];
+
+    _card = [[UIView alloc] init]; _card.translatesAutoresizingMaskIntoConstraints = NO;
+    _card.backgroundColor = RGB(0x101216); _card.layer.cornerRadius = 20; _card.layer.borderWidth = 1; _card.layer.borderColor = RGB(0x24282E).CGColor;
+    _card.layer.shadowColor = UIColor.blackColor.CGColor; _card.layer.shadowOpacity = 0.5; _card.layer.shadowRadius = 30; _card.layer.shadowOffset = CGSizeMake(0, 12);
+    [self addSubview:_card];
+
+    CGFloat cw = MIN(f.size.width - 40, 380);
+    [NSLayoutConstraint activateConstraints:@[
+        [_card.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_card.widthAnchor constraintEqualToConstant:cw]]];
+    _cardH = [_card.heightAnchor constraintEqualToConstant:280]; _cardH.active = YES;
+
+    // Badge/icon circle
+    UIView *badge = [[UIView alloc] init]; badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.backgroundColor = RGB(0x3B6FE0); badge.layer.cornerRadius = 22;
+    UILabel *badgeL = [[UILabel alloc] init]; badgeL.translatesAutoresizingMaskIntoConstraints = NO;
+    badgeL.text = @"C"; badgeL.textColor = UIColor.whiteColor; badgeL.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    badgeL.textAlignment = NSTextAlignmentCenter; [badge addSubview:badgeL];
+    [NSLayoutConstraint activateConstraints:@[[badgeL.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor], [badgeL.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor]]];
+    [_card addSubview:badge];
+    [NSLayoutConstraint activateConstraints:@[
+        [badge.topAnchor constraintEqualToAnchor:_card.topAnchor constant:26],
+        [badge.centerXAnchor constraintEqualToAnchor:_card.centerXAnchor],
+        [badge.widthAnchor constraintEqualToConstant:44], [badge.heightAnchor constraintEqualToConstant:44]]];
+
+    _title = [[UILabel alloc] init]; _title.translatesAutoresizingMaskIntoConstraints = NO;
+    _title.text = @"Welcome to Croc\u2019s Mod"; _title.textColor = UIColor.whiteColor; _title.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+    _title.textAlignment = NSTextAlignmentCenter; [_card addSubview:_title];
+
+    _sub = [[UILabel alloc] init]; _sub.translatesAutoresizingMaskIntoConstraints = NO;
+    _sub.text = @"Sign in to continue"; _sub.textColor = RGB(0x7A8290); _sub.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _sub.textAlignment = NSTextAlignmentCenter; [_card addSubview:_sub];
+
+    _u = [self field:@"Username"]; UIView *uw = [self fieldWrap:_u]; [_card addSubview:uw];
+    _p = [self field:@"Request password"]; _p.secureTextEntry = YES; UIView *pw = [self fieldWrap:_p]; [_card addSubview:pw];
+
+    _dot = [[UIView alloc] init]; _dot.translatesAutoresizingMaskIntoConstraints = NO;
+    _dot.backgroundColor = RGB(0x5B6270); _dot.layer.cornerRadius = 3; [_card addSubview:_dot];
+    [NSLayoutConstraint activateConstraints:@[[_dot.widthAnchor constraintEqualToConstant:6], [_dot.heightAnchor constraintEqualToConstant:6]]];
+
+    _msg = [[UILabel alloc] init]; _msg.translatesAutoresizingMaskIntoConstraints = NO;
+    _msg.numberOfLines = 2; _msg.textColor = RGB(0x8A8F9C); _msg.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    [_card addSubview:_msg];
+
+    _main = [self btn:@"Login" sel:@selector(mainTap) fill:YES]; [_card addSubview:_main];
+    _alt = [self btn:@"Request login account" sel:@selector(altTap) fill:NO]; [_card addSubview:_alt];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_title.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:14],
+        [_title.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+        [_title.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+
+        [_sub.topAnchor constraintEqualToAnchor:_title.bottomAnchor constant:4],
+        [_sub.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+        [_sub.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+
+        [uw.topAnchor constraintEqualToAnchor:_sub.bottomAnchor constant:22],
+        [uw.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+        [uw.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+
+        [pw.topAnchor constraintEqualToAnchor:uw.bottomAnchor constant:10],
+        [pw.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+        [pw.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+
+        [_dot.centerYAnchor constraintEqualToAnchor:_msg.centerYAnchor],
+        [_dot.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:21],
+        [_msg.leadingAnchor constraintEqualToAnchor:_dot.trailingAnchor constant:8],
+        [_msg.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+        [_msg.topAnchor constraintEqualToAnchor:pw.bottomAnchor constant:14],
+
+        [_main.topAnchor constraintEqualToAnchor:_msg.bottomAnchor constant:14],
+        [_main.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+        [_main.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+
+        [_alt.topAnchor constraintEqualToAnchor:_main.bottomAnchor constant:10],
+        [_alt.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+        [_alt.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+        [_alt.bottomAnchor constraintEqualToAnchor:_card.bottomAnchor constant:-22],
+    ]];
+
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
-    [self layoutFor:NO]; return self;
+    _card.alpha = 0; _card.transform = CGAffineTransformMakeScale(0.92, 0.92);
+    [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.4 options:0 animations:^{
+        self->_card.alpha = 1; self->_card.transform = CGAffineTransformIdentity; } completion:nil];
+    [self layoutFor:NO];
+    return self;
+}
+- (void)setDot:(int)state { // 0 idle, 1 working, 2 error
+    _dot.backgroundColor = state == 2 ? RGB(0xE0543B) : (state == 1 ? RGB(0xE0B23B) : RGB(0x3BE07A));
 }
 - (void)layoutFor:(BOOL)req {
-    _req = req; CGFloat w = _card.bounds.size.width - 40; CGFloat y = 44;
-    _u.frame = CGRectMake(20, y, w, 34); y += 40;
-    _p.hidden = !req; if (req) { _p.frame = CGRectMake(20, y, w, 34); y += 40; }
-    _msg.frame = CGRectMake(20, y, w, 30); y += 34;
-    _main.frame = CGRectMake(20, y, w, 34); y += 40; _alt.frame = CGRectMake(20, y, w, 34); y += 42;
+    _req = req; _p.superview.hidden = !req;
+    _sub.text = req ? @"Create a new account request" : @"Sign in to continue";
     [_main setTitle:req ? @"Send request" : @"Login" forState:UIControlStateNormal];
     [_alt setTitle:req ? @"Back to login" : @"Request login account" forState:UIControlStateNormal];
-    CGRect f = _card.frame; f.size.height = y; _card.frame = f;
+    [self setDot:0]; _msg.text = @"";
+    [UIView animateWithDuration:0.2 animations:^{ [self layoutIfNeeded]; }];
 }
 - (void)altTap {
     [self endEditing:YES]; [_poll invalidate]; _poll = nil;
-    _msg.text = _req ? @"" : @"Pick a username and enter the request password.";
     [self layoutFor:!_req];
+    if (_req) _msg.text = @"Pick a username and enter the request password.";
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)t { [t resignFirstResponder]; return YES; }
 - (void)mainTap {
     [self endEditing:YES];
     NSString *n = [_u.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString; _name = n;
-    if (n.length < 3 || n.length > 20) { _msg.text = @"Username: 3-20 letters, numbers or _"; return; }
+    if (n.length < 3 || n.length > 20) { [self setDot:2]; _msg.text = @"Username: 3-20 letters, numbers or _"; return; }
     if (_req) {
         __weak OEGate *me = self;
-        NSString *pw = [(_p.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; // case is NOT changed
-        _msg.text = @"Sending request...";
+        NSString *pw = [(_p.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        [self setDot:1]; _msg.text = @"Sending request...";
         Api(@"/request", @{@"user": n, @"password": pw, @"device": DevID()}, ^(int c, NSDictionary *j) {
             OEGate *s = me; if (!s) return;
-            if (c == 403) { CrashNow(); return; } // wrong password (case-sensitive)
-            if (c == -1) { s->_msg.text = [NSString stringWithFormat:@"Can't reach server: %@", j[@"_err"] ?: @"?"]; return; }
+            if (c == 403) { CrashNow(); return; }
+            if (c == -1) { [s setDot:2]; s->_msg.text = [NSString stringWithFormat:@"Can't reach server: %@", j[@"_err"] ?: @"?"]; return; }
             if (c == 200) {
-                s->_msg.text = @"Request sent! Waiting for approval...";
+                [s setDot:1]; s->_msg.text = @"Request sent! Waiting for approval...";
                 [s->_poll invalidate];
                 s->_poll = [NSTimer scheduledTimerWithTimeInterval:4 target:s selector:@selector(pollTick) userInfo:nil repeats:YES];
-            } else if (c == 409) s->_msg.text = @"That username is taken.";
-            else if (c == 400) s->_msg.text = @"Username: 3-20 letters, numbers or _ only";
-            else s->_msg.text = [NSString stringWithFormat:@"Server error (code %d)", c];
+            } else if (c == 409) { [s setDot:2]; s->_msg.text = @"That username is taken."; }
+            else if (c == 400) { [s setDot:2]; s->_msg.text = @"Username: 3-20 letters, numbers or _ only"; }
+            else { [s setDot:2]; s->_msg.text = [NSString stringWithFormat:@"Server error (code %d)", c]; }
         });
-    } else { _msg.text = @"Logging in..."; [self tryLogin:n silent:NO]; }
+    } else { [self setDot:1]; _msg.text = @"Logging in..."; [self tryLogin:n silent:NO]; }
 }
 - (void)pollTick { [self tryLogin:_name silent:YES]; }
 - (void)tryLogin:(NSString *)n silent:(BOOL)s {
     __weak OEGate *me = self;
     Api(@"/login", @{@"user": n, @"device": DevID()}, ^(int c, NSDictionary *j) {
         OEGate *g = me; if (!g) return;
-        if (c == -1) { if (!s) g->_msg.text = [NSString stringWithFormat:@"Can't reach server: %@", j[@"_err"] ?: @"?"]; return; }
+        if (c == -1) { if (!s) { [g setDot:2]; g->_msg.text = [NSString stringWithFormat:@"Can't reach server: %@", j[@"_err"] ?: @"?"]; } return; }
         if (c == 200 && j[@"token"]) {
             [g->_poll invalidate]; g->_poll = nil;
             gUser = n; gToken = j[@"token"]; gHbFails = 0;
             [NSUserDefaults.standardUserDefaults setObject:n forKey:@"croc_user"];
-            [g removeFromSuperview]; StartMod(); StartHeartbeat(); return;
+            [UIView animateWithDuration:0.2 animations:^{ g.alpha = 0; } completion:^(BOOL done) { [g removeFromSuperview]; }];
+            StartMod(); StartHeartbeat(); return;
         }
-        if (c == 202) { if (!s) g->_msg.text = @"Your request is still waiting for approval."; return; }
-        [g->_poll invalidate]; g->_poll = nil;
+        if (c == 202) { if (!s) { [g setDot:1]; g->_msg.text = @"Your request is still waiting for approval."; } return; }
+        [g->_poll invalidate]; g->_poll = nil; [g setDot:2];
         if (c == 400) g->_msg.text = @"Username: 3-20 letters, numbers or _ only";
-        else g->_msg.text = @"No approved account for this username on this device (denied, banned, or never requested).";
+        else g->_msg.text = @"No approved account for this username on this device.";
     });
 }
 @end

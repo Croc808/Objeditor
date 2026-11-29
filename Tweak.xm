@@ -144,9 +144,9 @@ static NSString *NameOf(void *go) {
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len <= 0 || len > 40 || !SafeRead((char *)s + 0x14, b, len * 2)) return @"?";
     return [NSString stringWithCharacters:b length:len];
 }
-static __attribute__((unused)) NSString *ReadMStr(void *s) {
-    int len = 0; unichar b[64];
-    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 63) return nil;
+static NSString *ReadMStr(void *s) {
+    int len = 0; unichar b[256];
+    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 255) return nil;
     if (len == 0) return @"";
     if (!SafeRead((char *)s + 0x14, b, len * 2)) return nil;
     return [NSString stringWithCharacters:b length:len];
@@ -189,7 +189,7 @@ static BOOL gInvis, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
 static __attribute__((unused)) BOOL gAntiInvis;
 static float gFOV = -1.f;
 static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
-static NSString *gName; static BOOL gNoNameLimit;
+static NSString *gName;
 static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
@@ -841,20 +841,148 @@ static void WeaponModsTick(void) {
 // runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift hooks so the game can't overwrite them between the slower 0.1 s ticks
 static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); }
 
+// ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
+// Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
+// class_get_type, type_get_object, class_get_methods, method_get_name, method_get_param_count, runtime_invoke, string_new,
+// class_get_parent, class_get_fields, field_get_name, field_get_type, field_get_offset, field_get_flags, type_get_type,
+// object_get_class, class_get_name. This lets the lobby-name scan work the same way the old 4.4.1 LobbyRename did, but through the
+// real embedding API instead of hand-walking Il2CppClass, so it needs no struct-layout offsets at all.
+typedef struct { void *(*domain_get)(void); void *(*domain_assembly_open)(void *, const char *); void *(*assembly_get_image)(void *);
+    void *(*class_from_name)(void *, const char *, const char *); void *(*class_get_type)(void *); void *(*type_get_object)(void *);
+    void *(*class_get_methods)(void *, void **); const char *(*method_get_name)(void *); unsigned (*method_get_param_count)(void *);
+    void *(*runtime_invoke)(void *, void *, void **, void **); void *(*string_new)(const char *); void *(*class_get_parent)(void *);
+    void *(*class_get_fields)(void *, void **); const char *(*field_get_name)(void *); void *(*field_get_type)(void *);
+    size_t (*field_get_offset)(void *); int (*field_get_flags)(void *); int (*type_get_type)(void *);
+    void *(*object_get_class)(void *); const char *(*class_get_name)(void *); BOOL ok, tried; } IL2Api;
+static IL2Api gIL2;
+static BOOL IL2Ready(void) {
+    if (gVer != 656) return NO;
+    if (gIL2.tried) return gIL2.ok;
+    gIL2.tried = YES;
+#define DL(f) (*(void **)&gIL2.f = dlsym(RTLD_DEFAULT, "il2cpp_" #f))
+    BOOL ok = DL(domain_get) && DL(domain_assembly_open) && DL(assembly_get_image) && DL(class_from_name) && DL(class_get_type) &&
+        DL(type_get_object) && DL(class_get_methods) && DL(method_get_name) && DL(method_get_param_count) && DL(runtime_invoke) &&
+        DL(string_new) && DL(class_get_parent) && DL(class_get_fields) && DL(field_get_name) && DL(field_get_type) &&
+        DL(field_get_offset) && DL(field_get_flags) && DL(type_get_type) && DL(object_get_class) && DL(class_get_name);
+#undef DL
+    gIL2.ok = ok; return ok;
+}
+static void *IL2Image(const char *asmName) {
+    void *dom = gIL2.domain_get(); if (!dom) return NULL;
+    void *asm_ = gIL2.domain_assembly_open(dom, asmName); if (!asm_) return NULL;
+    return gIL2.assembly_get_image(asm_);
+}
+static void *IL2TypeObject(const char *ns, const char *cls, const char *asmName) {
+    void *img = IL2Image(asmName); if (!img) return NULL;
+    void *k = gIL2.class_from_name(img, ns, cls); if (!k) return NULL;
+    void *ty = gIL2.class_get_type(k); if (!ty) return NULL;
+    return gIL2.type_get_object(ty);
+}
+static void *IL2FindMethod(void *klass, const char *name, int paramCount) {
+    void *it = NULL, *m;
+    while ((m = gIL2.class_get_methods(klass, &it))) {
+        const char *n = gIL2.method_get_name(m);
+        if (n && !strcmp(n, name) && (paramCount < 0 || (int)gIL2.method_get_param_count(m) == paramCount)) return m;
+    }
+    return NULL;
+}
+// Every live MonoBehaviour-derived object in the game right now (lobby UI included), via the real UnityEngine.Object.FindObjectsOfType(Type)
+// (falling back to Resources.FindObjectsOfTypeAll, which also catches inactive objects). Returns the count; *arr is the managed array.
+static long long IL2LiveBehaviours(void **arr) {
+    *arr = NULL; if (!IL2Ready()) return 0;
+    static void *mbType, *objKlass, *resKlass, *findM, *findAllM; static BOOL tried;
+    if (!tried) {
+        tried = YES;
+        void *imgUE = IL2Image("UnityEngine"); if (!imgUE) imgUE = IL2Image("UnityEngine.CoreModule");
+        void *mbKlass = imgUE ? gIL2.class_from_name(imgUE, "UnityEngine", "MonoBehaviour") : NULL;
+        if (mbKlass) { void *ty = gIL2.class_get_type(mbKlass); if (ty) mbType = gIL2.type_get_object(ty); }
+        objKlass = imgUE ? gIL2.class_from_name(imgUE, "UnityEngine", "Object") : NULL;
+        resKlass = imgUE ? gIL2.class_from_name(imgUE, "UnityEngine", "Resources") : NULL;
+        if (objKlass) findM = IL2FindMethod(objKlass, "FindObjectsOfType", 1);
+        if (resKlass) findAllM = IL2FindMethod(resKlass, "FindObjectsOfTypeAll", 1);
+    }
+    if (!mbType) return 0;
+    void *exc = NULL; void *ret = NULL; void *args[1] = { mbType };
+    if (findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }
+    if (!ret && findM) { exc = NULL; ret = gIL2.runtime_invoke(findM, NULL, args, &exc); if (exc) ret = NULL; }
+    if (!ret) return 0;
+    long long len = 0;
+    if (!SafeRead((char *)ret + 0x18, &len, 8) || len <= 0 || len > 20000) return 0;
+    *arr = ret; return len;
+}
+typedef void (^StrFieldCB)(void *obj, void *klass, const char *fname, size_t off, void *strPtr);
+static void IL2EachStringField(void *obj, StrFieldCB cb) {
+    void *k = gIL2.object_get_class(obj); if (!k) return;
+    for (int depth = 0; k && depth < 12; depth++, k = gIL2.class_get_parent(k)) {
+        void *iter = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &iter))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;               // static - skip
+            void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 14) continue;   // 14 = System.String
+            size_t off = gIL2.field_get_offset(fi); if (off == 0 || off > 8192) continue;
+            void *sp = NULL; if (!SafeRead((char *)obj + off, &sp, 8) || !sp) continue;
+            cb(obj, k, gIL2.field_get_name(fi), off, sp);
+        }
+    }
+}
+// Replaces every string field on every live MonoBehaviour that currently equals one of `olds` with `newName`, then calls the
+// object's own set_text/set_value/SetName/text setter (if it has one taking a single string) so the UI actually redraws.
+static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
+    *objs = 0; if (!IL2Ready() || !olds.count) return -1;
+    void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return -1;
+    void *ns = gIL2.string_new(newName.UTF8String); if (!ns) return -1;
+    __block int hits = 0;
+    for (long long i = 0; i < n; i++) {
+        void *o = ArrAt(arr, i); if (!o) continue;
+        __block BOOL any = NO;
+        IL2EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
+            NSString *cur = ReadMStr(sp);
+            if (!cur.length || ![olds containsObject:cur]) return;
+            *(void **)((char *)obj + off) = ns; hits++; any = YES;
+            NSString *f = fn ? [NSString stringWithUTF8String:fn] : @"";
+            const char *setter = NULL;
+            if ([f rangeOfString:@"alue" options:NSCaseInsensitiveSearch].location != NSNotFound) setter = "set_value";
+            else if ([f rangeOfString:@"ext" options:NSCaseInsensitiveSearch].location != NSNotFound) setter = "set_text";
+            else if ([f rangeOfString:@"ame" options:NSCaseInsensitiveSearch].location != NSNotFound) setter = "SetName";
+            if (setter) {
+                void *mi = IL2FindMethod(k, setter, 1);
+                if (mi) { void *exc = NULL; void *args[1] = { ns }; gIL2.runtime_invoke(mi, obj, args, &exc); }
+            }
+        });
+        if (any) (*objs)++;
+    }
+    return hits;
+}
+
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
+// 4.4.1: direct field write (unchanged). 6.5.6: calls the game's own setName() for the in-mission label (when a player exists),
+// and separately runs IL2LobbyRename (real il2cpp reflection, see above) to overwrite every live script's matching string field -
+// this is what actually updates the lobby name display, with or without a mission running, and has no character limit at all.
+static NSMutableSet *gOldNames;   // every name we've ever force-set or read, so IL2LobbyRename knows what to look for
 static NSString *SetNick(NSString *n) {
-    void *p = MyPlayer(); if (!p) return @"no player yet";
-    void *s = FakeStr(n); if (!s) return @"string class not found yet";
     if (gVer == 441) {
+        void *p = MyPlayer(); if (!p) return @"no player yet";
+        void *s = FakeStr(n); if (!s) return @"string class not found yet";
         *(void **)((char *)p + L.pNick) = s; return nil;
     }
-    if (gSetNameAddr) { ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL); return nil; }
-    return @"setName isn't verified for this build yet";
+    // gVer == 656
+    void *p = MyPlayer();
+    if (p && gSetNameAddr) {
+        void *s = FakeStr(n);
+        if (s) ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL);
+    }
+    if (!gOldNames) gOldNames = [NSMutableSet set];
+    NSString *keyNamePref = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
+    if (keyNamePref.length) [gOldNames addObject:keyNamePref];
+    NSMutableSet *olds = [gOldNames mutableCopy]; [olds removeObject:n];
+    int objs = 0; int hits = IL2LobbyRename(olds, n, &objs);
+    [gOldNames addObject:n];
+    if (hits > 0) return nil;   // lobby (and anything else showing the name) was found and overwritten
+    if (hits == 0) return @"name saved, but no on-screen text currently shows the old name to replace - it should still appear once you leave and re-enter a menu that reads keyName";
+    return p ? @"applied to your live player; the lobby text scan isn't available on this build" : @"no player yet, and the lobby text scan isn't available on this build";
 }
-static void SkyTick(void);   // defined in oe_sky.h (imported further down, below the sky helpers)
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -867,16 +995,9 @@ static void Enforce(void) {
     InvisTick();
     FOVTick();
     StealTick();
-    SkyTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
-    if (gName.length && tick % 5 == 0) {
-        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        if (![[d stringForKey:@"keyName"] isEqualToString:gName]) { [d setObject:gName forKey:@"keyName"]; }
-        void *p = MyPlayer();
-        if (p) SetNick(gName);
-    }
 }
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
@@ -895,8 +1016,6 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
 }
-
-#import "oe_sky.h"
 
 // NOTE on "force" here: these only set the camera's clear color + matching fog - they do NOT render the actual pictured sky
 // (gradient/clouds/dome). "Day" uses a color sampled from the blue sky image you supplied; "Night" uses a color sampled from the
@@ -1226,7 +1345,6 @@ static void FloatBtn(int which, BOOL on) {
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
-    [self check:@"Name limit: 20,000 characters (menu name box)" pg:0 on:NO act:^(BOOL on) { gNoNameLimit = on; [me setInfo:on ? @"Name limit set to 20,000 characters for the menu name box" : @"Name limit back to 60"]; }];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
@@ -1478,7 +1596,7 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)nameRowPg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Force set keyName (saved, and re-applied every 0.5 s)";
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Force set name (no character limit) - updates the lobby and in-game";
     l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
     UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(0, y + 18, _cw - 96, 30)];
     tf.layer.cornerRadius = 8; tf.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]; tf.placeholder = @"type a name";
@@ -1567,11 +1685,14 @@ static void FloatBtn(int which, BOOL on) {
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { [self setInfo:@"Type a name first"]; return; }
-    NSUInteger cap = gNoNameLimit ? 20000 : 60; if (n.length > cap) n = [n substringToIndex:cap];
-    WriteKeyName(n); gName = n;
+    WriteKeyName(n);
+    if (!gOldNames) gOldNames = [NSMutableSet set];
+    if (gName.length) [gOldNames addObject:gName];
+    gName = n;
     NSString *err = SetNick(n);
-    [self setInfo:err ? [NSString stringWithFormat:@"keyName '%@' saved and will be forced as soon as possible (%@)", n, err] : [NSString stringWithFormat:@"keyName '%@' saved, and forced onto your live player", n]];
-    [self addLog:[NSString stringWithFormat:@"keyName forced to '%@'", n] on:YES];
+    if (!err) [self setInfo:[NSString stringWithFormat:@"Name set to '%@' - lobby and in-game text updated", n]];
+    else [self setInfo:[NSString stringWithFormat:@"Name '%@' saved (%@)", n, err]];
+    [self addLog:[NSString stringWithFormat:@"Name forced to '%@'", n] on:YES];
 }
 - (void)setMod:(int)m value:(float)v {
     FMod *f = &gMod[m]; NSString *nm = m == 2 ? @"Jetpack speed" : (m ? @"Jump" : @"Speed");
@@ -1633,20 +1754,10 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)sky:(int)i {
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
-    SkySet(2, kSky[i].c, kSky[i].c);
-    if (i == 0 || i == 3) {
-        NSString *why = nil; gSkyKind = (i == 0) ? 0 : 1;
-        BOOL ok = SkyApply(gSkyKind, &why);
-        [self setInfo:ok ? [NSString stringWithFormat:@"Sky: %s - real sky picture swapped in (fog color matched)", kSky[i].n]
-                         : [NSString stringWithFormat:@"Sky: %s - fog set, picture not swapped yet: %@", kSky[i].n, why ?: @"unknown"]];
-        return;
-    }
-    SkyRestore();
-    [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat color + matching fog)", kSky[i].n]];
+    SkySet(2, kSky[i].c, kSky[i].c); [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat clear color + matching fog - see the comment above kSky)", kSky[i].n]];
 }
 - (void)skyReset {
-    SkyRestore();
-    if (!gSkySaved) { [self setInfo:@"Sky restored to the game's own picture"]; return; }
+    if (!gSkySaved) { [self setInfo:@"Already the game's own sky"]; return; }
     SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to the game's originals"];
 }
 - (void)tpEnemy {

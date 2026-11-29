@@ -854,6 +854,7 @@ static NSString *SetNick(NSString *n) {
     if (gSetNameAddr) { ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL); return nil; }
     return @"setName isn't verified for this build yet";
 }
+static void SkyTick(void);   // defined in oe_sky.h (imported further down, below the sky helpers)
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -866,6 +867,7 @@ static void Enforce(void) {
     InvisTick();
     FOVTick();
     StealTick();
+    SkyTick();
     tick++;
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
@@ -893,6 +895,8 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
 }
+
+#import "oe_sky.h"
 
 // NOTE on "force" here: these only set the camera's clear color + matching fog - they do NOT render the actual pictured sky
 // (gradient/clouds/dome). "Day" uses a color sampled from the blue sky image you supplied; "Night" uses a color sampled from the
@@ -1629,10 +1633,20 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)sky:(int)i {
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
-    SkySet(2, kSky[i].c, kSky[i].c); [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat clear color + matching fog - see the comment above kSky)", kSky[i].n]];
+    SkySet(2, kSky[i].c, kSky[i].c);
+    if (i == 0 || i == 3) {
+        NSString *why = nil; gSkyKind = (i == 0) ? 0 : 1;
+        BOOL ok = SkyApply(gSkyKind, &why);
+        [self setInfo:ok ? [NSString stringWithFormat:@"Sky: %s - real sky picture swapped in (fog color matched)", kSky[i].n]
+                         : [NSString stringWithFormat:@"Sky: %s - fog set, picture not swapped yet: %@", kSky[i].n, why ?: @"unknown"]];
+        return;
+    }
+    SkyRestore();
+    [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat color + matching fog)", kSky[i].n]];
 }
 - (void)skyReset {
-    if (!gSkySaved) { [self setInfo:@"Already the game's own sky"]; return; }
+    SkyRestore();
+    if (!gSkySaved) { [self setInfo:@"Sky restored to the game's own picture"]; return; }
     SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to the game's originals"];
 }
 - (void)tpEnemy {

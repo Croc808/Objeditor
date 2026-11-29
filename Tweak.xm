@@ -858,6 +858,43 @@ static NSString *SetNick(NSString *n) {
     return @"setName isn't verified for this build yet";
 }
 
+// ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back. ----
+static float gPScale = 1.f, gEScale = 1.f;
+static void *gPObj; static V3 gPOrig; static BOOL gPApplied;
+static NSMutableDictionary *gEOrig; static BOOL gEApplied; static int gEN;
+static void PlayerScaleTick(void) {
+    if (gPScale == 1.f && !gPApplied) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *t = GetTransform(p); if (!t) return;
+    if (t != gPObj) { gPObj = t; gPOrig = GetScale(t); gPApplied = NO; }   // new player object: remember its real size
+    if (gPScale == 1.f) { SetScale(t, gPOrig); gPApplied = NO; return; }
+    V3 s = { gPOrig.x * gPScale, gPOrig.y * gPScale, gPOrig.z * gPScale };
+    SetScale(t, s); gPApplied = YES;
+}
+// Enemies are found the same way "Tp to enemy" finds them: colliders whose object name starts with "enemy".
+// Each one's real size is remembered the first time it is seen; enemies that no longer exist are forgotten every pass.
+static void EnemyScaleTick(void) {
+    if (gEScale == 1.f && !gEApplied) return;
+    void *cam = MainCam(); if (!cam) return;
+    void *arr = NULL; long long len = Overlap(GetPos(GetTransform(cam)), &arr);
+    NSMutableDictionary *seen = [NSMutableDictionary dictionary]; int n = 0;
+    for (long long i = 0; i < len; i++) {
+        void *col = ArrAt(arr, i); if (!col) continue;
+        void *go = GOOf(col); if (!go) continue;
+        if (![NameOf(go).lowercaseString hasPrefix:@"enemy"]) continue;
+        void *t = GetTransform(col); if (!t) continue;
+        NSValue *k = [NSValue valueWithPointer:t]; if (seen[k]) continue;
+        NSData *od = gEOrig[k]; V3 o;
+        if (od) [od getBytes:&o length:sizeof o]; else { o = GetScale(t); od = [NSData dataWithBytes:&o length:sizeof o]; }
+        seen[k] = od;
+        if (gEScale == 1.f) SetScale(t, o);
+        else { V3 s = { o.x * gEScale, o.y * gEScale, o.z * gEScale }; SetScale(t, s); }
+        n++;
+    }
+    gEOrig = (gEScale == 1.f) ? nil : seen;
+    gEN = n; gEApplied = (gEScale != 1.f);
+}
+
 // ---- Real sky pictures (oe_sky.h): the sky dome material's picture is swapped. SkyTick() is called from Enforce() below. ----
 #import "oe_sky.h"
 #import "oe_skydiag.h"
@@ -876,6 +913,8 @@ static void Enforce(void) {
     StealTick();
     SkyTick();
     tick++;
+    PlayerScaleTick();
+    if (tick % 3 == 0) EnemyScaleTick();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     if (gName.length && tick % 5 == 0) {
@@ -1236,6 +1275,12 @@ static void FloatBtn(int which, BOOL on) {
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
     [self action:@"Reset jump" pg:0 act:^{ [me resetMod:1]; }];
+    [self slider:@"Player size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
+        gPScale = v; PlayerScaleTick();
+        [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Player size x%.3g", v] : @"Player size set - applies once a mission is running"]; }];
+    [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
+        gEScale = v; EnemyScaleTick();
+        [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];

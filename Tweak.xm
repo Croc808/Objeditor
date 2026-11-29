@@ -860,6 +860,7 @@ static NSString *SetNick(NSString *n) {
 
 // ---- Real sky pictures (oe_sky.h): the sky dome material's picture is swapped. SkyTick() is called from Enforce() below. ----
 #import "oe_sky.h"
+#import "oe_skydiag.h"
 
 static void Enforce(void) {
     static int tick;
@@ -1646,7 +1647,7 @@ static void FloatBtn(int which, BOOL on) {
 - (void)sky:(int)i {
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
     SkySet(2, kSky[i].c, kSky[i].c);
-    static const int kKind[5] = { 0, 2, 3, 1, -1 };   // sky option -> picture kind used by SkyApply
+    static const int kKind[5] = { 0, 0, 0, 1, -1 };   // sky option -> picture kind used by SkyApply
     gSkyVerbose = YES;
     if (kKind[i] >= 0) {
         NSString *why = nil; gSkyKind = kKind[i];

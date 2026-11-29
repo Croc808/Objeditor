@@ -872,7 +872,7 @@ static void *IL2Image(const char *asmName) {
     void *asm_ = gIL2.domain_assembly_open(dom, asmName); if (!asm_) return NULL;
     return gIL2.assembly_get_image(asm_);
 }
-static void *IL2TypeObject(const char *ns, const char *cls, const char *asmName) {
+static __attribute__((unused)) void *IL2TypeObject(const char *ns, const char *cls, const char *asmName) {
     void *img = IL2Image(asmName); if (!img) return NULL;
     void *k = gIL2.class_from_name(img, ns, cls); if (!k) return NULL;
     void *ty = gIL2.class_get_type(k); if (!ty) return NULL;

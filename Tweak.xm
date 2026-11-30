@@ -1,26 +1,25 @@
-// ObjEditor v18.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.4 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v18.3: Free camera X/Y/Z buttons now keep a persistent offset on the real camera (CamTick, runs every 20 ms). Infinite ammo now writes
-//   clip AND reserve to 999/999 on EVERY weapon every 20 ms (no more skipping guns whose original max was 0). Invisibility now hides every
+// v18.4: (names below were taken from the IPA's global-metadata.dat: isShooting / _isShooting / isShootHold, PhotonNetwork.playerName,
+//   LobbyName, curNickName, PlayerNick, FloatingPlayerName, keyName.)
+//   SILENT AIM now kills enemies AND other players inside the radius slider, automatically, every 0.2 s (no shooting needed). Players are
+//   killed by zeroing their health and destroying their object (local view).
+//   TELEKILL is back to what it was meant to be: every enemy AND every other player inside the Telekill radius is teleported (whole model +
+//   meshes: the object's root transform) into a row in front of you, kept there every 20 ms. Local only. New slider: distance in front.
+//   SET NAME fixed. The real bug: the old name was overwritten in PlayerPrefs BEFORE the scan looked for it, so the lobby text was never
+//   found. Now the old name(s) are remembered first (keyName pref + PhotonNetwork.playerName), the lobby/in-game labels are replaced, and
+//   fields named LobbyName / curNickName / PlayerNick / FloatingPlayerName are forced. Re-applied every 3 s (also in the lobby).
+//   AUTO SHOOT rewritten: it now holds the game's own "shoot pressed" flags (isShooting / _isShooting / isShootHold ... found by name on
+//   your weapon, weapon manager, player and controller) AND calls the weapon's Shoot/Fire method at its fire interval.
+//   INFINITE AMMO now also finds every live BaseWeapon in the scene (not only the ones in your weapon slots) and writes 999 clip + 999
+//   reserve (current AND max) to all of them every 20 ms, so shooting never changes the 999/999.
+// v18.3: Free camera X/Y/Z buttons now keep a persistent offset on the real camera (CamTick, runs every 20 ms). Invisibility now hides every
 //   Renderer under your player (GetComponentsInChildren via il2cpp), local only. Set name now also pushes the name through PlayerPrefs /
 //   Photon and rewrites UI Text labels (get_text/set_text) that show an old name.
-// v18.2: Telekill now fires on EVERY shoot press AND every melee press (a touch observer watches the right side of the screen, holding the
-//   button keeps killing ~7x/second) as well as on clip-ammo drops, and it now kills OTHER PLAYERS (every live PlayerBehavior that isn't you)
-//   as well as mission enemies inside the radius. Overlap() cap raised from 4000 to 20000 colliders so big maps work.
-//   Fly rewritten: instead of teleporting you back to a fixed height every tick (which fought the character controller and made walking
-//   choppy) it zeroes the ThirdPersonController's gravity / vertical-speed float fields (found by name via il2cpp reflection) so you float and
-//   walk smoothly. Falls back to the old height-lock only if no such field is found.
-// v18.1: Telekill rewritten: every time you fire a weapon (detected by the weapon's clip ammo dropping), every mission enemy inside the
-//   Telekill radius slider is killed. NEW Fly toggle (freezes your height where you switched it on, you can still walk; Fly height +/-
-//   stepper nudges it). NEW Auto shoot toggle (calls the current weapon's own fire method at its fire interval; method name is guessed).
-// v18.0: Infinite jetpack rewrite. The old version only looked for the JetpackBehavior inside ThirdPersonController and always wrote the
-//   fuel at a hard-coded +36, so if either guess was wrong it silently did nothing. Now: (1) the JetpackBehavior is searched on the
-//   ThirdPersonController, then the whole PlayerBehavior, then every live MonoBehaviour through il2cpp reflection; (2) the real fuel
-//   field(s) are found by NAME through il2cpp reflection ("fuel", skipping max/consumption/rate fields) with +36 only as a last
-//   fallback; (3) it runs from the 0.02s FastTick so the game can't drain the tank between checks. It also fills to the jetpack's own
-//   max-fuel field when it has one.
-// v18.0: NEW Silent aim toggle + radius slider (General tab): every mission enemy inside the radius (metres, measured from you) is
-//   killed (its whole enemy object is destroyed, found through Transform.get_root with il2cpp reflection). Offline missions only.
+// v18.2: Overlap() cap raised from 4000 to 20000 colliders. Fly rewritten (zeroes the controller's gravity / vertical-speed floats).
+// v18.1: NEW Fly toggle, NEW Auto shoot toggle.
+// v18.0: Infinite jetpack rewrite (finds the JetpackBehavior + fuel field by name through il2cpp reflection, runs every 20 ms).
+//   NEW Silent aim toggle + radius slider.
 // v17.9: Player size slider fix - PlayerScaleTick() now runs from the 0.02s FastTick().
 // v17.8: Enemy size slider fix - EnemyScaleTick now matches enemy objects the same way "Tp to enemy" does.
 // v17.7: REAL skybox pictures via oe_sky.h (6.5.6 builds): Day/Morning/Route 66/Night swap the actual sky dome picture.
@@ -210,6 +209,7 @@ static __attribute__((unused)) BOOL gAntiInvis;
 static float gFOV = -1.f;
 static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
 static NSString *gName;
+static NSMutableSet *gOldNames;   // v18.4: every name we've ever read or force-set, so the scan knows what text to replace
 static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
@@ -848,7 +848,7 @@ static void WeaponModsTick(void) {
         } else if (sv->applied & 4) { for (int k = 2; k < 6; k++) WPut(w, k, sv->o[k]); sv->applied &= ~4; }
         if (gRapid && L.wBul > 0 && sv->bo[0] > 0 && sv->bo[0] < 1000) { WPutI(w, L.wBul, RAPID_BULLETS); WPutI(w, L.wCBul, RAPID_BULLETS); sv->applied |= 8; }
         else if (sv->applied & 8) { WPutI(w, L.wBul, sv->bo[0]); WPutI(w, L.wCBul, sv->bo[1]); sv->applied &= ~8; }
-        if (gAmmo) {   // v18.3: EVERY weapon, clip AND reserve, always 999/999 (the number never changes when you shoot)
+        if (gAmmo) {   // EVERY weapon in your slots, clip AND reserve, current AND max, always 999/999
             WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);   // clip 999/999
             WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);   // reserve 999/999
             sv->applied |= 16;
@@ -879,13 +879,14 @@ static void CamTick(void) {
     if (!nz) gCamActive = NO;   // offsets back to 0: camera was just put back on the game's position
 }
 
-// runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale/jetpack hooks so the game can't overwrite them between the slower 0.1 s ticks
-// ShotKillTick runs BEFORE WeaponModsTick so it sees the clip ammo drop before infinite ammo refills it.
+// runs every 20 ms: weapons + ammo + the vehicle/Titan/respawn/nitro/drift/player-scale/jetpack/fly/auto-shoot/telekill hooks so the game
+// can't overwrite them between the slower 0.1 s ticks
 static void PlayerScaleTick(void);   // defined further down with the size sliders
-static void ShotKillTick(void);      // Telekill (defined further down)
+static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
-static void FastTick(void) { ShotKillTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); CamTick(); if (gJet) JetTick(); }
+static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
+static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -948,7 +949,7 @@ static void SetAllRenderers(void *p, BOOL vis) {
 }
 // Every live MonoBehaviour-derived object in the game right now (lobby UI included), via the real UnityEngine.Object.FindObjectsOfType(Type)
 // (falling back to Resources.FindObjectsOfTypeAll, which also catches inactive objects). Returns the count; *arr is the managed array.
-// v18.2: activeOnly = YES uses ONLY FindObjectsOfType (active scene objects, never prefabs/assets) - used by Telekill to find other players.
+// activeOnly = YES uses ONLY FindObjectsOfType (active scene objects, never prefabs/assets) - used to find players / live weapons.
 static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     *arr = NULL; if (!IL2Ready()) return 0;
     static void *mbType, *objKlass, *resKlass, *findM, *findAllM; static BOOL tried;
@@ -986,8 +987,8 @@ static void IL2EachStringField(void *obj, StrFieldCB cb) {
         }
     }
 }
-// v18.3 name helpers: call a static (1- or 2-string-arg) method by name, push the name into PlayerPrefs "keyName" and Photon, and
-// search a class and its parents for a method (used to find get_text/set_text on UI Text labels).
+// name helpers: call a static (1- or 2-string-arg) method by name, read a static string getter, push the name into PlayerPrefs "keyName" and
+// Photon, and search a class and its parents for a method (used to find get_text/set_text on UI Text labels).
 static void IL2StaticStr(void *img, const char *ns, const char *cls, const char *meth, NSString *a, NSString *b) {
     if (!img) return;
     void *k = gIL2.class_from_name(img, ns, cls); if (!k) return;
@@ -995,16 +996,31 @@ static void IL2StaticStr(void *img, const char *ns, const char *cls, const char 
     void *sa = gIL2.string_new(a.UTF8String), *sb = b ? gIL2.string_new(b.UTF8String) : NULL;
     void *args[2] = { sa, sb }, *exc = NULL; gIL2.runtime_invoke(m, NULL, args, &exc);
 }
+static NSString *IL2StaticGetStr(void *img, const char *ns, const char *cls, const char *meth) {
+    if (!img) return nil;
+    void *k = gIL2.class_from_name(img, ns, cls); if (!k) return nil;
+    void *m = IL2FindMethod(k, meth, 0); if (!m) return nil;
+    void *exc = NULL; void *r = gIL2.runtime_invoke(m, NULL, NULL, &exc);
+    return exc ? nil : ReadMStr(r);
+}
 static void IL2PushName(NSString *n) {
     static NSString *lastPushed;
     if (!IL2Ready() || !n.length) return;
-    if ([lastPushed isEqualToString:n]) return;   // Enforce() calls SetNick every 0.5 s: only touch PlayerPrefs/Photon when the name changes
-    lastPushed = [n copy];
+    if ([lastPushed isEqualToString:n]) return;   // only touch PlayerPrefs/Photon when the name changes
+    if (!gOldNames) gOldNames = [NSMutableSet set];
     void *ue = IL2Image("UnityEngine"); if (!ue) ue = IL2Image("UnityEngine.CoreModule");
+    const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
+    for (int i = 0; i < 2; i++) {   // remember the name Photon currently has BEFORE replacing it, so the lobby text can be found
+        void *img = IL2Image(asms[i]);
+        NSString *c1 = IL2StaticGetStr(img, "", "PhotonNetwork", "get_playerName");
+        NSString *c2 = IL2StaticGetStr(img, "", "PhotonNetwork", "get_NickName");
+        if (c1.length && ![c1 isEqualToString:n]) [gOldNames addObject:c1];
+        if (c2.length && ![c2 isEqualToString:n]) [gOldNames addObject:c2];
+    }
+    lastPushed = [n copy];
     IL2StaticStr(ue, "UnityEngine", "PlayerPrefs", "SetString", @"keyName", n);
     void *k = ue ? gIL2.class_from_name(ue, "UnityEngine", "PlayerPrefs") : NULL;
     void *sv = k ? IL2FindMethod(k, "Save", 0) : NULL; if (sv) { void *e = NULL; gIL2.runtime_invoke(sv, NULL, NULL, &e); }
-    const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
     for (int i = 0; i < 2; i++) {   // Photon nickname (best effort)
         void *img = IL2Image(asms[i]);
         IL2StaticStr(img, "", "PhotonNetwork", "set_playerName", n, nil);
@@ -1015,20 +1031,33 @@ static void *IL2MethodUp(void *k, const char *nm, int pc) {
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, pc); if (m) return m; }
     return NULL;
 }
-// Replaces every string field on every live MonoBehaviour that currently equals one of `olds` with `newName`, then calls the
-// object's own set_text/set_value/SetName/text setter (if it has one taking a single string) so the UI actually redraws.
-// v18.3: also reads get_text on every object that has one (UI Text / TMP labels) and rewrites it through set_text if it shows an old name.
+// Name fields the game uses for the player's own name (names from the metadata). These are overwritten whatever they currently hold.
+static BOOL IsForcedNameField(const char *fn) {
+    static const char *ok[] = { "lobbyname", "curnickname", "playernick", "floatingplayername", "mynickname", "myname", "playername", "nickname", "nick" };
+    for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) if (!strcasecmp(fn, ok[i])) return YES;
+    return NO;
+}
+// Replaces every string field on every live MonoBehaviour that currently equals one of `olds` with `newName` (and forces the known
+// own-name fields above), then calls the object's own set_text/set_value/SetName setter so the UI actually redraws. Also reads get_text
+// on every object that has one (UI Text / NGUI UILabel) and rewrites it through set_text if it shows an old name. Other players' own
+// PlayerBehavior objects are skipped by the forced pass so their names are not touched.
 static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
-    *objs = 0; if (!IL2Ready() || !olds.count) return -1;
+    *objs = 0; if (!IL2Ready()) return -1;
     void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return -1;
     void *ns = gIL2.string_new(newName.UTF8String); if (!ns) return -1;
+    void *myp = MyPlayer();
     __block int hits = 0;
     for (long long i = 0; i < n; i++) {
         void *o = ArrAt(arr, i); if (!o) continue;
         __block BOOL any = NO;
+        BOOL remotePlayer = (o != myp) && ObjIs(o, "PlayerBehavior");
         IL2EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
             NSString *cur = ReadMStr(sp);
-            if (!cur.length || ![olds containsObject:cur]) return;
+            BOOL forced = fn && !remotePlayer && IsForcedNameField(fn);
+            BOOL matched = cur.length && [olds containsObject:cur];
+            if (!matched && !forced) return;
+            if (!cur.length && !matched) return;
+            if ([cur isEqualToString:newName]) return;
             *(void **)((char *)obj + off) = ns; hits++; any = YES;
             NSString *f = fn ? [NSString stringWithUTF8String:fn] : @"";
             const char *setter = NULL;
@@ -1041,7 +1070,7 @@ static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
             }
         });
         if (any) (*objs)++;
-        {   // UI Text / TMP labels: read get_text, replace via set_text if it shows an old name
+        if (olds.count) {   // UI Text / NGUI labels: read get_text, replace via set_text if it shows an old name
             void *kc = gIL2.object_get_class(o);
             void *gt = IL2MethodUp(kc, "get_text", 0), *st = gt ? IL2MethodUp(kc, "set_text", 1) : NULL;
             if (gt && st) {
@@ -1166,12 +1195,11 @@ static void JetTick(void) {
     }
 }
 
-// ===================== SILENT AIM + KILL-IN-RADIUS (v18.1, players added in v18.2) =====================
-// KillInRadiusEx(R, players): every mission enemy (collider names starting with "enemy" or "collidepoint", the same objects Tp to enemy use)
-// whose distance from YOUR position is inside R metres is killed: its whole object (Transform.get_root, through il2cpp reflection)
-// is destroyed. With players = YES, every OTHER live PlayerBehavior (found through il2cpp reflection, active scene objects only) inside R
-// metres is killed the same way. Your own root object is never touched. Offline missions only.
-// Silent aim calls it with players = NO (every 0.1 s); Telekill calls it with players = YES (per shot / shoot press / melee press).
+// ===================== SILENT AIM (kills enemies AND players) + TELEKILL (pulls them in front of you) =====================
+// Both work on the same two sets of targets:
+//   * mission enemies: colliders whose name starts with "enemy" or "collidepoint" (the same objects Tp to enemy uses), and
+//   * other players: every live PlayerBehavior that is not you (active scene objects, found through il2cpp reflection).
+// A target's "object" is its root Transform (Transform.get_root). Your own root is never touched. Local view only.
 static BOOL gSilent; static float gSilentR = 50.f; static int gSilentKills;
 static void *TransformRoot(void *t) {
     static void *m; static BOOL tried;
@@ -1186,6 +1214,7 @@ static void *TransformRoot(void *t) {
     void *exc = NULL; void *r = gIL2.runtime_invoke(m, t, NULL, &exc);
     return exc ? NULL : r;
 }
+// Kills every enemy and every other player closer than R metres to you: health is zeroed (players) and the object is destroyed.
 static int KillInRadiusEx(float R, BOOL players) {
     void *p = MyPlayer(); if (!p) return 0;
     void *pt = GetTransform(p); if (!pt) return 0;
@@ -1209,7 +1238,7 @@ static int KillInRadiusEx(float R, BOOL players) {
         [done addObject:k];
         ((void (*)(void *, float))df)(victim, 0.f); n++;
     }
-    if (players && IL2Ready()) {   // other players: every live PlayerBehavior that is not you
+    if (players && IL2Ready()) {
         void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
@@ -1222,23 +1251,95 @@ static int KillInRadiusEx(float R, BOOL players) {
             void *victim = root ? GOOf(root) : GOOf(o); if (!victim) continue;
             NSValue *k = [NSValue valueWithPointer:victim]; if ([done containsObject:k]) continue;
             [done addObject:k];
+            int z = 0; if (L.hp > 0 && SafeRead((char *)o + L.hp, &z, 4)) *(int *)((char *)o + L.hp) = 0;   // zero their health first
             ((void (*)(void *, float))df)(victim, 0.f); n++;
         }
     }
     return n;
 }
-static int KillInRadius(float R) { return KillInRadiusEx(R, NO); }
-static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadius(gSilentR); }
+static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadiusEx(gSilentR, YES); }   // enemies AND players, no shooting needed
+
+// ---- Telekill: every enemy and every other player inside gTkDist metres is teleported (whole object = root transform, so the model and all
+//   meshes come along) into a row gTkFront metres in front of the camera. TelekillScan() (0.1 s, from Enforce) builds the list;
+//   TelekillMove() (20 ms, from FastTick) keeps them there so the network / AI can't pull them back. Local view only. ----
+static BOOL gTelekill; static float gTkDist = 50.f, gTkFront = 6.f; static int gTkN;
+static NSMutableArray *gTkT;
+static void TelekillScan(void) {
+    if (!gTkT) gTkT = [NSMutableArray array];
+    if (!gTelekill) { if (gTkT.count) [gTkT removeAllObjects]; return; }
+    void *p = MyPlayer(); if (!p) { [gTkT removeAllObjects]; return; }
+    void *pt = GetTransform(p); if (!pt) return;
+    V3 pp = GetPos(pt); void *proot = TransformRoot(pt);
+    float r2 = gTkDist * gTkDist;
+    NSMutableArray *list = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+    enum { MAXC = 256 };
+    void *cts[MAXC], *roots[MAXC]; BOOL sh[MAXC]; int nc = 0;
+    void *arr = NULL; long long len = Overlap(pp, &arr);
+    for (long long i = 0; i < len && nc < MAXC; i++) {
+        void *col = ArrAt(arr, i); if (!col) continue;
+        void *go = GOOf(col); if (!go) continue;
+        NSString *nm = NameOf(go).lowercaseString;
+        if (![nm hasPrefix:@"enemy"] && ![nm hasPrefix:@"collidepoint"]) continue;
+        void *ct = GetTransform(col); if (!ct) continue;
+        V3 ep = GetPos(ct); float dx = ep.x - pp.x, dy = ep.y - pp.y, dz = ep.z - pp.z;
+        if (dx*dx + dy*dy + dz*dz > r2) continue;
+        void *root = TransformRoot(ct);
+        if (root && (root == pt || (proot && root == proot))) continue;
+        cts[nc] = ct; roots[nc] = root; sh[nc] = NO; nc++;
+    }
+    // if several colliders share one root but sit far apart, that root is a shared container (not one enemy): move the colliders themselves
+    for (int i = 0; i < nc; i++) for (int j = 0; j < i; j++) if (roots[i] && roots[i] == roots[j]) {
+        V3 a = GetPos(cts[i]), b = GetPos(cts[j]); float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        if (dx*dx + dy*dy + dz*dz > 16.f) sh[i] = sh[j] = YES;
+    }
+    for (int i = 0; i < nc; i++) {
+        void *t = (roots[i] && !sh[i]) ? roots[i] : cts[i];
+        NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
+        [seen addObject:k]; [list addObject:k];
+    }
+    if (IL2Ready()) {
+        void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
+        for (long long i = 0; i < pn && parr; i++) {
+            void *o = ArrAt(parr, i);
+            if (!o || o == p || !ObjIs(o, "PlayerBehavior")) continue;
+            void *ot = GetTransform(o); if (!ot || ot == pt) continue;
+            V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
+            if (dx*dx + dy*dy + dz*dz > r2) continue;
+            void *root = TransformRoot(ot);
+            if (root && (root == pt || (proot && root == proot))) continue;
+            void *t = root ? root : ot;
+            NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
+            [seen addObject:k]; [list addObject:k];
+        }
+    }
+    gTkT = list; gTkN = (int)list.count;
+}
+static void TelekillMove(void) {
+    if (!gTelekill || !gTkT.count) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *pt = GetTransform(p), *cam = MainCam(); if (!pt || !cam) return;
+    void *ct = GetTransform(cam); if (!ct) return;
+    V3 cp = GetPos(ct), pp = GetPos(pt); Q4 q = GetRot(ct);
+    V3 f = { 2 * (q.x * q.z + q.w * q.y), 0, 1 - 2 * (q.x * q.x + q.y * q.y) };
+    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) return;
+    f.x /= fl; f.z /= fl;
+    V3 r = { f.z, 0, -f.x };
+    int n = (int)gTkT.count;
+    for (int i = 0; i < n; i++) {
+        float lat = (i - (n - 1) * 0.5f) * 1.4f;
+        V3 pos = { cp.x + f.x * gTkFront + r.x * lat, pp.y, cp.z + f.z * gTkFront + r.z * lat };
+        SetPos([gTkT[i] pointerValue], pos);
+    }
+}
 
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
-// 4.4.1: direct field write (unchanged). 6.5.6: calls the game's own setName() for the in-mission label (when a player exists),
-// and separately runs IL2LobbyRename (real il2cpp reflection, see above) to overwrite every live script's matching string field -
-// this is what actually updates the lobby name display, with or without a mission running, and has no character limit at all.
-// v18.3: also pushes the name through PlayerPrefs "keyName" / Photon (IL2PushName) first.
-static NSMutableSet *gOldNames;   // every name we've ever force-set or read, so IL2LobbyRename knows what to look for
+// 4.4.1: direct field write (unchanged). 6.5.6: pushes the name through PlayerPrefs / Photon (IL2PushName), calls the game's own setName()
+// for the in-mission label (when a player exists), and runs IL2LobbyRename (real il2cpp reflection, see above) to overwrite every live
+// script's matching string field, the known own-name fields and the UI labels - this is what updates the lobby, with or without a
+// mission running, and has no character limit at all. gOldNames (declared near the top) holds every old name it must look for.
 static NSString *SetNick(NSString *n) {
     if (gVer == 441) {
         void *p = MyPlayer(); if (!p) return @"no player yet";
@@ -1246,20 +1347,18 @@ static NSString *SetNick(NSString *n) {
         *(void **)((char *)p + L.pNick) = s; return nil;
     }
     // gVer == 656
+    if (!gOldNames) gOldNames = [NSMutableSet set];
     IL2PushName(n);
     void *p = MyPlayer();
     if (p && gSetNameAddr) {
         void *s = FakeStr(n);
         if (s) ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL);
     }
-    if (!gOldNames) gOldNames = [NSMutableSet set];
-    NSString *keyNamePref = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
-    if (keyNamePref.length) [gOldNames addObject:keyNamePref];
     NSMutableSet *olds = [gOldNames mutableCopy]; [olds removeObject:n];
     int objs = 0; int hits = IL2LobbyRename(olds, n, &objs);
     [gOldNames addObject:n];
     if (hits > 0) return nil;   // lobby (and anything else showing the name) was found and overwritten
-    if (hits == 0) return @"name saved, but no on-screen text currently shows the old name to replace - it should still appear once you leave and re-enter a menu that reads keyName";
+    if (hits == 0) return @"name saved, but no on-screen text currently shows an old name to replace - open the lobby/profile screen and tap Set name again";
     return p ? @"applied to your live player; the lobby text scan isn't available on this build" : @"no player yet, and the lobby text scan isn't available on this build";
 }
 
@@ -1294,39 +1393,6 @@ static void EnemyScaleTick(void) {
     }
     gEOrig = (gEScale == 1.f) ? nil : seen;
     gEN = n; gEApplied = (gEScale != 1.f);
-}
-
-// ---- Telekill (General tab) v18.2. Kills every mission enemy AND every other player within gTkDist metres of you whenever:
-//   (a) a weapon's current clip (L.ch) drops (a gun was fired), (b) you PRESS the shoot or melee button (a touch observer, OETkTouch, sees
-//   touches on the right side of the screen and sets gTkPulse), or (c) you HOLD that button (gTkHeld: keeps killing ~7x per second).
-//   Runs from FastTick BEFORE WeaponModsTick, so infinite ammo (which refills the clip) can't hide the drop. Offline missions only. ----
-static BOOL gTelekill; static float gTkDist = 50.f; static int gTkN;
-static BOOL gTkPulse, gTkHeld;   // set by the touch observer (OETkTouch, defined next to OEOpener)
-static BOOL ShotDetected(void) {
-    static void *ws[16]; static int last[16], cnt;
-    void *vals = NULL; int n = WeaponSlots(&vals); BOOL shot = NO;
-    for (int i = 0; i < n; i++) {
-        void *slot = ArrAt(vals, i), *w = NULL; int c = 0;
-        if (!slot || !SafeRead((char *)slot + 40, &w, 8) || !w || !SafeRead((char *)w + L.ch, &c, 4)) continue;
-        int idx = -1; for (int k = 0; k < cnt; k++) if (ws[k] == w) { idx = k; break; }
-        if (idx < 0) { if (cnt < 16) { ws[cnt] = w; last[cnt] = c; cnt++; } continue; }
-        if (c < last[idx] && last[idx] - c <= 400) shot = YES;
-        last[idx] = c;
-    }
-    return shot;
-}
-static void ShotKillTick(void) {
-    static CFAbsoluteTime lastTk;
-    if (!gTelekill) { gTkPulse = NO; return; }
-    if (!MyPlayer()) return;
-    BOOL shot = ShotDetected();                 // gun fired (clip dropped)
-    BOOL pulse = gTkPulse; gTkPulse = NO;       // shoot OR melee button just pressed
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!shot && !pulse) {
-        if (!(gTkHeld && now - lastTk >= 0.15)) return;   // button held: keep killing ~7x/second
-    }
-    lastTk = now;
-    gTkN += KillInRadiusEx(gTkDist, YES);       // enemies AND players
 }
 
 // ---- Fly v18.2: instead of teleporting you back to a fixed height every tick (which fought the character controller and made walking
@@ -1377,9 +1443,46 @@ static void FlyTick(void) {
     else if (fabsf(v.y - gFlyY) > 0.001f) { v.y = gFlyY; SetPos(t, v); }               // fallback: old height-lock behaviour
 }
 
-// ---- Auto shoot: finds the weapon manager's current weapon through il2cpp reflection and calls the weapon's own fire method
-//   (tries a list of likely names) at the weapon's own fire interval. 6.5.6 only. ----
-static BOOL gAutoShoot; static char gAutoName[48];
+// ---- Auto shoot (v18.4). The game keeps "the shoot button is down" in bool fields called isShooting / _isShooting / isShootHold (names from
+//   the IPA metadata). Every 20 ms those flags are held true on your weapon, weapon manager, player and controller (found by name through
+//   il2cpp reflection, offsets cached per class), AND the weapon's own Shoot/Fire method (0-argument) is called at the weapon's fire
+//   interval. Turning it off sets the flags back to false. 6.5.6 only. ----
+static BOOL gAutoShoot;
+static NSMutableDictionary *gShootFlagCache;
+static BOOL IsShootFlagName(const char *fn) {
+    static const char *ok[] = { "isShooting", "_isShooting", "isShootHold", "shootHold", "isShoot", "isFiring", "isFire", "shootPressed", "firePressed", "isAttacking" };
+    for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) if (!strcasecmp(fn, ok[i])) return YES;
+    return NO;
+}
+// Writes val (1/0) to every shoot flag found on o; returns how many flags it found.
+static int ShootFlags(void *o, int val) {
+    if (!o || !IL2Ready()) return 0;
+    void *k0 = gIL2.object_get_class(o); if (!k0) return 0;
+    if (!gShootFlagCache) gShootFlagCache = [NSMutableDictionary dictionary];
+    NSValue *key = [NSValue valueWithPointer:k0];
+    NSArray *offs = gShootFlagCache[key];
+    if (!offs) {
+        NSMutableArray *a = [NSMutableArray array];
+        void *k = k0;
+        for (int d = 0; k && d < 8; d++, k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *fi;
+            while ((fi = gIL2.class_get_fields(k, &it))) {
+                if (gIL2.field_get_flags(fi) & 0x10) continue;
+                void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 2) continue;   // 2 = bool
+                const char *fn = gIL2.field_get_name(fi); if (!fn || !IsShootFlagName(fn)) continue;
+                size_t off = gIL2.field_get_offset(fi); if (!off || off > 4096) continue;
+                [a addObject:@(off)];
+            }
+        }
+        gShootFlagCache[key] = a; offs = a;
+    }
+    int n = 0;
+    for (NSNumber *x in offs) {
+        unsigned char *pb = (unsigned char *)o + x.intValue, cur = 0;
+        if (SafeRead(pb, &cur, 1)) { *pb = (unsigned char)val; n++; }
+    }
+    return n;
+}
 static void *IL2FindDeep(void *k, const char *nm) {
     for (int d = 0; k && d < 8; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, 0); if (m) return m; }
     return NULL;
@@ -1406,21 +1509,29 @@ static void *CurWeapon(void **all, int *nAll) {
     }
     return NULL;
 }
+static const char *kFireNames[] = { "Shoot", "StartShoot", "Fire", "ShootAndAltShoot", "Attack", "OnShoot", "TryShoot", "DoShoot", "ShootBullet", "MakeShoot", "Shot", "FireAlways" };
+static void AutoShootObjs(int val) {
+    void *p = MyPlayer(); if (!p) return;
+    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    ShootFlags(p, val); ShootFlags(ModObj(L.pTC), val); ShootFlags(ModObj(L.pWM), val); if (w) ShootFlags(w, val);
+}
 static NSString *AutoShootProbe(void) {
     if (gVer != 656 || !IL2Ready()) return @"Auto shoot needs the 6.5.6 build (il2cpp reflection)";
-    if (!MyPlayer()) return @"Auto shoot ON - starts once a mission is running";
+    void *p = MyPlayer(); if (!p) return @"Auto shoot ON - starts once a mission is running";
     void *all[16]; int n; void *w = CurWeapon(all, &n);
-    if (!w) return @"Auto shoot ON - couldn't find your current weapon field (equip a gun)";
-    static const char *cand[] = { "Shoot", "Fire", "Attack", "OnShoot", "TryShoot", "DoShoot", "ShootBullet", "StartShoot", "MakeShoot", "Shot" };
-    for (size_t i = 0; i < sizeof cand / sizeof cand[0]; i++)
-        if (IL2FindDeep(gIL2.object_get_class(w), cand[i])) { strncpy(gAutoName, cand[i], 47); return [NSString stringWithFormat:@"Auto shoot ON (calling %s)", cand[i]]; }
-    return @"Auto shoot ON - no fire method with a known name found on your weapon";
+    int flags = ShootFlags(p, 0) + ShootFlags(ModObj(L.pTC), 0) + ShootFlags(ModObj(L.pWM), 0) + (w ? ShootFlags(w, 0) : 0);   // count only (set to 0, the tick sets them to 1)
+    const char *meth = NULL;
+    if (w) for (size_t i = 0; i < sizeof kFireNames / sizeof kFireNames[0] && !meth; i++) if (IL2FindDeep(gIL2.object_get_class(w), kFireNames[i])) meth = kFireNames[i];
+    return [NSString stringWithFormat:@"Auto shoot ON (%d shoot flag(s) held, fire method: %s%s)", flags, meth ?: "none found", w ? "" : ", current weapon not found"];
 }
 static void AutoShootTick(void) {
     static CFAbsoluteTime lastShot;
     if (!gAutoShoot || gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    ShootFlags(p, 1); ShootFlags(ModObj(L.pTC), 1); ShootFlags(ModObj(L.pWM), 1); if (w) ShootFlags(w, 1);   // "shoot button is down"
+    if (!w) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    void *all[16]; int n; void *w = CurWeapon(all, &n); if (!w) return;
     float tbs = 0.1f; SafeRead((char *)w + L.wTbs, &tbs, 4);
     if (!(tbs > 0.02f && tbs < 5.f)) tbs = 0.1f;
     if (now - lastShot < tbs) return;
@@ -1428,12 +1539,41 @@ static void AutoShootTick(void) {
     void *cls = gIL2.object_get_class(w);
     if (cls != kCls) {
         kCls = cls; kM = NULL;
-        static const char *cand[] = { "Shoot", "Fire", "Attack", "OnShoot", "TryShoot", "DoShoot", "ShootBullet", "StartShoot", "MakeShoot", "Shot" };
-        for (size_t i = 0; i < sizeof cand / sizeof cand[0] && !kM; i++) kM = IL2FindDeep(cls, cand[i]);
+        for (size_t i = 0; i < sizeof kFireNames / sizeof kFireNames[0] && !kM; i++) kM = IL2FindDeep(cls, kFireNames[i]);
     }
     if (!kM) return;
     lastShot = now;
     void *exc = NULL; gIL2.runtime_invoke(kM, w, NULL, &exc);
+}
+
+// ---- Infinite ammo on EVERY live weapon (v18.4): besides the weapons in your slots (WeaponModsTick), every active BaseWeapon in the scene is
+//   found (rate-limited scan, class chain checked by name) and its clip + reserve, current AND max, is written to 999 every 20 ms, so the
+//   number never changes when you shoot. A cached weapon is only written while its class pointer still matches (guards freed objects). ----
+static NSMutableArray *gAW; static CFAbsoluteTime gAWT;
+static BOOL KindOf(void *o, const char *nm) {
+    void *k = gIL2.object_get_class(o);
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { const char *n = gIL2.class_get_name(k); if (n && !strcmp(n, nm)) return YES; }
+    return NO;
+}
+static void AmmoAllTick(void) {
+    if (!gAmmo || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gAW || now - gAWT > 0.5) {
+        gAWT = now; NSMutableArray *a = [NSMutableArray array];
+        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+        for (long long i = 0; i < n && arr; i++) {
+            void *o = ArrAt(arr, i); if (!o || !KindOf(o, "BaseWeapon")) continue;
+            void *k = NULL; if (!SafeRead(o, &k, 8)) continue;
+            [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
+        }
+        gAW = a;
+    }
+    for (NSArray *e in gAW) {
+        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
+        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
+        WPutI(o, L.mch, AMMO_LOCK); WPutI(o, L.ch, AMMO_LOCK);
+        WPutI(o, L.mam, AMMO_LOCK); WPutI(o, L.am, AMMO_LOCK);
+    }
 }
 
 // ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back.
@@ -1483,14 +1623,14 @@ static void Enforce(void) {
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
     if (tick % 2 == 0) SilentAimTick();
+    TelekillScan();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     if (gName.length && tick % 5 == 0) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if (![[d stringForKey:@"keyName"] isEqualToString:gName]) { [d setObject:gName forKey:@"keyName"]; }
-        void *p = MyPlayer();
-        if (p) SetNick(gName);
     }
+    if (gName.length && tick % 30 == 0) SetNick(gName);   // v18.4: every 3 s, in the lobby too (SetNick works without a player on 6.5.6)
 }
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
@@ -1846,27 +1986,31 @@ static void FloatBtn(int which, BOOL on) {
     [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
         gEScale = v; EnemyScaleTick();
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
-    [self check:@"Telekill (every shoot / melee press kills enemies AND players inside the radius below)" pg:0 on:NO act:^(BOOL on) {
-        gTelekill = on; gTkN = 0;
-        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - radius %.3g m (shoot + melee, enemies + players)", gTkDist] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF"]; }];
-    [self slider:@"Telekill radius (metres - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
-        gTkDist = v; [me setInfo:[NSString stringWithFormat:@"Telekill radius = %.3g m (%d killed so far)", v, gTkN]]; }];
+    [self check:@"Telekill (pulls enemies AND players inside the radius in front of you - local view only)" pg:0 on:NO act:^(BOOL on) {
+        gTelekill = on; gTkN = 0; if (on) TelekillScan();
+        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - radius %.3g m, pulled %.3g m in front of you", gTkDist, gTkFront] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (they go back to their own positions)"]; }];
+    [self slider:@"Telekill radius (metres - who gets pulled; slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
+        gTkDist = v; [me setInfo:[NSString stringWithFormat:@"Telekill radius = %.3g m (%d pulled right now)", v, gTkN]]; }];
+    [self slider:@"Telekill distance in front of you (metres)" pg:0 min:1.f max:40.f def:6.f tmax:100.f act:^(float v) {
+        gTkFront = v; [me setInfo:[NSString stringWithFormat:@"Telekill distance = %.3g m in front of you", v]]; }];
     [self check:@"Fly (floats you in the air where you are now - walk around smoothly)" pg:0 on:NO act:^(BOOL on) {
         gFly = on; if (on) FlyCapture();
         [me setInfo:on ? (MyPlayer() ? @"Fly ON - gravity off, height kept (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
     [self stepper:@"Fly height - / +" pg:0 minus:^{ gFlyY -= 1.f; } plus:^{ gFlyY += 1.f; }];
-    [self check:@"Auto shoot (fires your current weapon without pressing the button)" pg:0 on:NO act:^(BOOL on) {
-        gAutoShoot = on; [me setInfo:on ? AutoShootProbe() : @"Auto shoot OFF"]; }];
-    [self check:@"Silent aim (kills every enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
+    [self check:@"Auto shoot (holds the shoot button down + fires your current weapon)" pg:0 on:NO act:^(BOOL on) {
+        gAutoShoot = on;
+        if (on) [me setInfo:AutoShootProbe()];
+        else { AutoShootObjs(0); [me setInfo:@"Auto shoot OFF"]; } }];
+    [self check:@"Silent aim (auto-kills every enemy AND player inside the radius below)" pg:0 on:NO act:^(BOOL on) {
         gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
         if (!on) { [me setInfo:@"Silent aim OFF"]; return; }
         [me setInfo:!MyPlayer() ? @"Silent aim ON - starts once a mission is running"
-                    : (gVer == 656 && !IL2Ready()) ? @"Silent aim ON - reflection isn't available, killing the hit object only"
-                    : [NSString stringWithFormat:@"Silent aim ON - radius %.3g m", gSilentR]]; }];
+                    : (gVer == 656 && !IL2Ready()) ? @"Silent aim ON - reflection isn't available, killing the hit enemy object only"
+                    : [NSString stringWithFormat:@"Silent aim ON - radius %.3g m (enemies + players)", gSilentR]]; }];
     [self slider:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
         gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
-    [self check:@"Infinite ammo (every gun locked at 999/999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
+    [self check:@"Infinite ammo (EVERY gun locked at 999/999, even while shooting)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
@@ -2209,9 +2353,12 @@ static void FloatBtn(int which, BOOL on) {
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { [self setInfo:@"Type a name first"]; return; }
-    WriteKeyName(n);
     if (!gOldNames) gOldNames = [NSMutableSet set];
+    // v18.4: remember the CURRENT name(s) BEFORE overwriting them, otherwise the scan can never find the old lobby text
+    NSString *oldPref = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
+    if (oldPref.length) [gOldNames addObject:oldPref];
     if (gName.length) [gOldNames addObject:gName];
+    WriteKeyName(n);
     gName = n;
     NSString *err = SetNick(n);
     if (!err) [self setInfo:[NSString stringWithFormat:@"Name set to '%@' - lobby and in-game text updated", n]];
@@ -2240,8 +2387,8 @@ static void FloatBtn(int which, BOOL on) {
     [self setInfo:on ? (MyPlayer() ? @"God mode ON" : @"God mode ON - starts once a mission is running") : @"God mode OFF"];
 }
 - (void)setAmmo:(BOOL)on {
-    gAmmo = on; WeaponModsTick();
-    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 999/999)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
+    gAmmo = on; gAW = nil; WeaponModsTick(); AmmoAllTick();
+    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 999/999, even while shooting)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
 }
 - (void)setRapid:(BOOL)on {
     gRapid = on; WeaponModsTick();
@@ -2455,49 +2602,12 @@ static void FloatBtn(int which, BOOL on) {
 }
 @end
 
-// ---- Telekill touch observer (v18.2). Never recognises anything and never blocks the game's own touches; it only watches finger-downs on the
-//   right side of the screen (where the shoot and melee buttons are) and sets gTkPulse / gTkHeld so ShotKillTick fires on EVERY shoot or melee
-//   press, and keeps firing while the button is held. A finger that drags more than 40 pt (camera look) stops counting as a held button.
-//   Touches on the open menu are ignored. Narrow the zone by raising TK_ZONE_X if camera-look taps in that area trigger it too often. ----
-#define TK_ZONE_X 0.45f   // touches on the right 55% of the screen count as shoot/melee presses
-@interface OETkTouch : UIGestureRecognizer @end
-@implementation OETkTouch {
-    NSMutableDictionary *_start;
-}
-- (NSValue *)keyOf:(UITouch *)t { return [NSValue valueWithNonretainedObject:t]; }
-- (BOOL)inZone:(UITouch *)t {
-    if (!gWin) return NO;
-    CGPoint p = [t locationInView:gWin];
-    if (p.x < gWin.bounds.size.width * TK_ZONE_X) return NO;
-    OEPanel *pn = [OEPanel shared];
-    if (pn.superview && CGRectContainsPoint(pn.frame, p)) return NO;   // ignore taps on the menu
-    return YES;
-}
-- (void)touchesBegan:(NSSet *)ts withEvent:(UIEvent *)e {
-    if (!_start) _start = [NSMutableDictionary dictionary];
-    for (UITouch *t in ts) if ([self inZone:t]) { _start[[self keyOf:t]] = [NSValue valueWithCGPoint:[t locationInView:gWin]]; gTkPulse = YES; }
-    gTkHeld = _start.count > 0;
-}
-- (void)touchesMoved:(NSSet *)ts withEvent:(UIEvent *)e {
-    for (UITouch *t in ts) {
-        NSValue *sv = _start[[self keyOf:t]]; if (!sv) continue;
-        CGPoint a = sv.CGPointValue, b = [t locationInView:gWin];
-        if (hypot(b.x - a.x, b.y - a.y) > 40) [_start removeObjectForKey:[self keyOf:t]];   // it's a camera swipe, not a button hold
-    }
-    gTkHeld = _start.count > 0;
-}
-- (void)touchesEnded:(NSSet *)ts withEvent:(UIEvent *)e { for (UITouch *t in ts) [_start removeObjectForKey:[self keyOf:t]]; gTkHeld = _start.count > 0; }
-- (void)touchesCancelled:(NSSet *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
-- (void)reset { [_start removeAllObjects]; gTkHeld = NO; }
-@end
-
 @interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end
 @implementation OEOpener
 - (void)tap {
     OEPanel *p = [OEPanel shared];
     if (p.superview) [p removeFromSuperview]; else [self.w addSubview:p];
 }
-- (void)tkNoop {}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
 static OEOpener *gOpener;
@@ -2546,10 +2656,6 @@ static void StartMod(void) {
     UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc] initWithTarget:gOpener action:@selector(tap)];
     g.numberOfTouchesRequired = 3; g.cancelsTouchesInView = NO; g.delaysTouchesEnded = NO; g.delegate = gOpener;
     [gWin addGestureRecognizer:g];
-    // v18.2: Telekill touch observer (shoot / melee press + hold detection); never blocks the game's own touches
-    OETkTouch *tk = [[OETkTouch alloc] initWithTarget:gOpener action:@selector(tkNoop)];
-    tk.cancelsTouchesInView = NO; tk.delaysTouchesBegan = NO; tk.delaysTouchesEnded = NO; tk.delegate = gOpener;
-    [gWin addGestureRecognizer:tk];
     [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) { if (gAuto) { int c[2]; ApplyBoxes(c); } }];
     [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];
@@ -2783,6 +2889,10 @@ static void ShowToast(UIWindow *w, NSString *text) {
         if (savedHex) gCustomHex = savedHex;
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
         if (saved.length) gName = saved;
+        // v18.4: remember the game's own name (keyName) at startup, before this mod ever overwrites it, so the lobby text can be found later
+        if (!gOldNames) gOldNames = [NSMutableSet set];
+        NSString *origKey = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
+        if (origKey.length) [gOldNames addObject:origKey];
         UIWindow *w = nil;
         for (UIWindow *c in UIApplication.sharedApplication.windows) if (c.isKeyWindow) { w = c; break; }
         if (!w) w = UIApplication.sharedApplication.windows.firstObject;

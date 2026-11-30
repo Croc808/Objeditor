@@ -335,13 +335,35 @@ static void GodTick(void) {
     if (mh > 0 && mh < 1000000) *(int *)((char *)p + L.hp) = mh;
     if (ma > 0 && ma < 1000000) *(int *)((char *)p + L.armor) = ma;
 }
+// 6.5.6: the player's ThirdPersonController holds a JetpackBehavior pointer (found by class name at runtime, so it also works if the
+// offset differs between the two builds). JetpackBehavior.fuel is a SaveFloat struct = one plain float at +36 (from the 6.5.6 metadata).
+#define OFF_JB_FUEL_656 36
+static BOOL gJetOK;
 static void JetTick(void) {
-    if (gVer != 441) return;
     void *p = MyPlayer(); if (!p) return;
     void *tc = NULL, *jb = NULL, *fuel = NULL;
-    if (!SafeRead((char *)p + L.pTC, &tc, 8) || !tc || !SafeRead((char *)tc + L.jetpack, &jb, 8) || !jb || !ObjIs(jb, "JetpackBehavior")) return;
-    if (!SafeRead((char *)jb + OFF_JBFUEL, &fuel, 8) || !fuel || !ObjIs(fuel, "SaveFloat")) return;
-    SaveFloatSet(fuel, 1000.f);
+    if (!SafeRead((char *)p + L.pTC, &tc, 8) || !tc) return;
+    if (gVer == 441) {
+        if (!SafeRead((char *)tc + L.jetpack, &jb, 8) || !jb || !ObjIs(jb, "JetpackBehavior")) return;
+        if (!SafeRead((char *)jb + OFF_JBFUEL, &fuel, 8) || !fuel || !ObjIs(fuel, "SaveFloat")) return;
+        SaveFloatSet(fuel, 1000.f);
+        return;
+    }
+    static int off = -1;
+    if (off >= 0 && (!SafeRead((char *)tc + off, &jb, 8) || !jb || !ObjIs(jb, "JetpackBehavior"))) { jb = NULL; off = -1; }
+    if (!jb) {
+        for (int o = 32; o <= 512; o += 8) {
+            void *c = NULL;
+            if (!SafeRead((char *)tc + o, &c, 8) || (uintptr_t)c < 0x100000000ULL || !ObjIs(c, "JetpackBehavior")) continue;
+            off = o; jb = c; break;
+        }
+    }
+    gJetOK = NO;
+    if (!jb) return;
+    float f = 0;
+    if (!SafeRead((char *)jb + OFF_JB_FUEL_656, &f, 4) || f != f || f < -1.f || f > 1e7f) return;
+    gJetOK = YES;
+    if (f < 500.f) *(float *)((char *)jb + OFF_JB_FUEL_656) = 1000.f;
 }
 static void CashTick(void) {
     if (gVer != 441 || !KlassAt(1)) return;
@@ -1014,6 +1036,38 @@ static void EnemyScaleTick(void) {
     gEN = n; gEApplied = (gEScale != 1.f);
 }
 
+// ---- Telekill (General tab). Every 0.1 s the mission enemies (collider names starting with "enemy", the same objects
+//   Enemy size / Tp to enemy use) are placed in a row in front of the camera, gTkDist metres away. Local view only. Offline missions. ----
+static BOOL gTelekill; static float gTkDist = 6.f; static int gTkN;
+static void TelekillTick(void) {
+    if (!gTelekill) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *pt = GetTransform(p), *cam = MainCam(); if (!pt || !cam) return;
+    void *ct = GetTransform(cam); if (!ct) return;
+    V3 cp = GetPos(ct), pp = GetPos(pt); Q4 q = GetRot(ct);
+    V3 f = { 2 * (q.x * q.z + q.w * q.y), 0, 1 - 2 * (q.x * q.x + q.y * q.y) };
+    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) return;
+    f.x /= fl; f.z /= fl;
+    V3 r = { f.z, 0, -f.x };
+    void *arr = NULL; long long len = Overlap(cp, &arr);
+    NSMutableArray *ts = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+    for (long long i = 0; i < len; i++) {
+        void *col = ArrAt(arr, i); if (!col) continue;
+        void *go = GOOf(col); if (!go) continue;
+        if (![NameOf(go).lowercaseString hasPrefix:@"enemy"]) continue;
+        void *t = GetTransform(col); if (!t) continue;
+        NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
+        [seen addObject:k]; [ts addObject:k];
+    }
+    int n = (int)ts.count;
+    for (int i = 0; i < n; i++) {
+        float lat = (i - (n - 1) * 0.5f) * 1.4f;
+        V3 pos = { cp.x + f.x * gTkDist + r.x * lat, pp.y, cp.z + f.z * gTkDist + r.z * lat };
+        SetPos([ts[i] pointerValue], pos);
+    }
+    gTkN = n;
+}
+
 // ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back.
 //   Player size now scales the actual mesh's own transform (via PlayerBehavior.playerMesh, the same field Invisibility uses),
 //   not the root PlayerBehavior transform. On a rigged character the mesh's local scale is usually reset to (1,1,1) by the
@@ -1061,6 +1115,7 @@ static void Enforce(void) {
     SkyTick();
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
+    TelekillTick();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     if (gName.length && tick % 5 == 0) {
@@ -1424,6 +1479,10 @@ static void FloatBtn(int which, BOOL on) {
     [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
         gEScale = v; EnemyScaleTick();
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
+    [self check:@"Telekill (pulls mission enemies in front of you - local view only)" pg:0 on:NO act:^(BOOL on) {
+        gTelekill = on; TelekillTick();
+        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON (%d enemy object(s) pulled in front of you)", gTkN] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (enemies go back to their own AI)"]; }];
+    [self slider:@"Telekill distance in front of you (metres)" pg:0 min:1.f max:40.f def:6.f tmax:100.f act:^(float v) { gTkDist = v; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
@@ -1824,7 +1883,10 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)setJet:(BOOL)on {
     gJet = on; if (on) JetTick();
-    [self setInfo:on ? (gVer == 441 ? @"Infinite jetpack ON (needs a jetpack equipped)" : @"Infinite jetpack is 4.4.1 only") : @"Infinite jetpack OFF"];
+    if (!on) { [self setInfo:@"Infinite jetpack OFF"]; return; }
+    if (gVer == 441) { [self setInfo:@"Infinite jetpack ON (needs a jetpack equipped)"]; return; }
+    [self setInfo:MyPlayer() ? (gJetOK ? @"Infinite jetpack ON (fuel kept full)" : @"Infinite jetpack ON - waiting for your jetpack object")
+                             : @"Infinite jetpack ON - starts once a mission is running"];
 }
 - (void)setCash:(BOOL)on {
     gCash = on; if (on) CashTick();

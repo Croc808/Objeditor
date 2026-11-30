@@ -1010,14 +1010,29 @@ static void EnemyScaleTick(void) {
     gEN = n; gEApplied = (gEScale != 1.f);
 }
 
-// ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back. ----
+// ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back.
+//   Player size now scales the actual mesh's own transform (via PlayerBehavior.playerMesh, the same field Invisibility uses),
+//   not the root PlayerBehavior transform. On a rigged character the mesh's local scale is usually reset to (1,1,1) by the
+//   animation/controller every frame, which was silently cancelling out any scale put on the root - this runs every tick
+//   (like the other "fight the engine" mods here) so it keeps re-applying after that reset. Falls back to the root transform
+//   on 4.4.1, where there's no mapped mesh field. ----
 static float gPScale = 1.f;
 static void *gPObj; static V3 gPOrig; static BOOL gPApplied;
+static void *PlayerScaleTarget(void *p) {
+    if (L.rendererField >= 0) {
+        void *rend = NULL;
+        if (SafeRead((char *)p + L.rendererField, &rend, 8) && rend) {
+            void *t = GetTransform(rend);
+            if (t) return t;
+        }
+    }
+    return GetTransform(p);
+}
 static void PlayerScaleTick(void) {
     if (gPScale == 1.f && !gPApplied) return;
     void *p = MyPlayer(); if (!p) return;
-    void *t = GetTransform(p); if (!t) return;
-    if (t != gPObj) { gPObj = t; gPOrig = GetScale(t); gPApplied = NO; }   // new player object: remember its real size
+    void *t = PlayerScaleTarget(p); if (!t) return;
+    if (t != gPObj) { gPObj = t; gPOrig = GetScale(t); gPApplied = NO; }   // new player/mesh object: remember its real size
     if (gPScale == 1.f) { SetScale(t, gPOrig); gPApplied = NO; return; }
     V3 s = { gPOrig.x * gPScale, gPOrig.y * gPScale, gPOrig.z * gPScale };
     SetScale(t, s); gPApplied = YES;

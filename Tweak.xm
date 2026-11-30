@@ -1,15 +1,11 @@
-// ObjEditor v17.7 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v17.8 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v17.7: REAL skybox pictures. The World tab sky options now swap the actual sky picture on the game's sky dome (6.5.6 builds):
-//   Day = your blue sky image, Morning = croc updated-pack morning sky, Route 66 = croc updated-pack route 66 sky,
-//   Night = croc v13 night sky (stars). "Default sky" puts the game's own pictures back. Code + images live in oe_sky.h (put it next to oe_btn.h).
-//   If the first method fails it automatically falls back to loading the picture into the sky's own texture. A "Sky diagnostics" button
-//   on the World tab and every sky action write each step to the Log tab so a failure is visible.
-// v17.6: Light theme added (right below Dark). Custom hex-color theme: type a 6-digit hex code on the Settings tab and tap Apply to
-//   recolor the whole menu from it. The top title bar always matches the active theme's accent color, and its text/close button
-//   color auto-switches between white and near-black so it stays readable on every theme, including custom hex ones.
-//   Removed the "mods are for offline missions" note from the General tab to save space.
-// v17.5: 5-theme system (now 6 named + custom hex). v17.4: redesigned login/welcome screen (OEGate).
+// v17.8: Enemy size slider fix - EnemyScaleTick now matches enemy objects the same way "Tp to enemy" does (name starts with
+//   "enemy" OR "collidepoint"), plus a looser "contains enemy" fallback, instead of only a strict "enemy" prefix. The old,
+//   narrower match likely found zero enemy colliders on this IPA, so the slider silently did nothing.
+// v17.7: REAL skybox pictures via oe_sky.h (6.5.6 builds): Day/Morning/Route 66/Night swap the actual sky dome picture.
+// v17.6: Light theme + custom hex-color theme; top bar always matches the theme accent with auto-contrast text.
+// v17.5: 6-theme system. v17.4: redesigned login/welcome screen (OEGate).
 // v17.3: on-screen NITRO / JUMP / DRIFT buttons use real artwork from oe_btn.h. v17.2: vehicle speed rewrite, nitro + jump buttons.
 // v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1). v17.0: second 6.5.6 build support (gSub).
 // v16.0: vehicle/Titan offsets from the 6.5.6 metadata. v15.x: login, Anti-water, FOV, Invisibility, Car jump, Steal cars, etc.
@@ -858,21 +854,17 @@ static NSString *SetNick(NSString *n) {
     return @"setName isn't verified for this build yet";
 }
 
-// ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back. ----
-static float gPScale = 1.f, gEScale = 1.f;
-static void *gPObj; static V3 gPOrig; static BOOL gPApplied;
+// ---- Enemy size slider (General tab). Scale = x the object's real size; 1.0 puts everything back.
+//   Matches the SAME way "Tp to enemy" already does (collider name starts with "enemy" OR "collidepoint"), plus a
+//   looser "name contains enemy anywhere" fallback, in case the matched enemy objects don't literally start with "enemy". ----
+static float gEScale = 1.f;
 static NSMutableDictionary *gEOrig; static BOOL gEApplied; static int gEN;
-static void PlayerScaleTick(void) {
-    if (gPScale == 1.f && !gPApplied) return;
-    void *p = MyPlayer(); if (!p) return;
-    void *t = GetTransform(p); if (!t) return;
-    if (t != gPObj) { gPObj = t; gPOrig = GetScale(t); gPApplied = NO; }   // new player object: remember its real size
-    if (gPScale == 1.f) { SetScale(t, gPOrig); gPApplied = NO; return; }
-    V3 s = { gPOrig.x * gPScale, gPOrig.y * gPScale, gPOrig.z * gPScale };
-    SetScale(t, s); gPApplied = YES;
+static BOOL LooksLikeEnemy(NSString *nmLower) {
+    if (!nmLower.length) return NO;
+    if ([nmLower hasPrefix:@"enemy"] || [nmLower hasPrefix:@"collidepoint"]) return YES;
+    if ([nmLower rangeOfString:@"enemy"].location != NSNotFound) return YES;
+    return NO;
 }
-// Enemies are found the same way "Tp to enemy" finds them: colliders whose object name starts with "enemy".
-// Each one's real size is remembered the first time it is seen; enemies that no longer exist are forgotten every pass.
 static void EnemyScaleTick(void) {
     if (gEScale == 1.f && !gEApplied) return;
     void *cam = MainCam(); if (!cam) return;
@@ -881,7 +873,7 @@ static void EnemyScaleTick(void) {
     for (long long i = 0; i < len; i++) {
         void *col = ArrAt(arr, i); if (!col) continue;
         void *go = GOOf(col); if (!go) continue;
-        if (![NameOf(go).lowercaseString hasPrefix:@"enemy"]) continue;
+        if (!LooksLikeEnemy(NameOf(go).lowercaseString)) continue;
         void *t = GetTransform(col); if (!t) continue;
         NSValue *k = [NSValue valueWithPointer:t]; if (seen[k]) continue;
         NSData *od = gEOrig[k]; V3 o;
@@ -893,6 +885,19 @@ static void EnemyScaleTick(void) {
     }
     gEOrig = (gEScale == 1.f) ? nil : seen;
     gEN = n; gEApplied = (gEScale != 1.f);
+}
+
+// ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back. ----
+static float gPScale = 1.f;
+static void *gPObj; static V3 gPOrig; static BOOL gPApplied;
+static void PlayerScaleTick(void) {
+    if (gPScale == 1.f && !gPApplied) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *t = GetTransform(p); if (!t) return;
+    if (t != gPObj) { gPObj = t; gPOrig = GetScale(t); gPApplied = NO; }   // new player object: remember its real size
+    if (gPScale == 1.f) { SetScale(t, gPOrig); gPApplied = NO; return; }
+    V3 s = { gPOrig.x * gPScale, gPOrig.y * gPScale, gPOrig.z * gPScale };
+    SetScale(t, s); gPApplied = YES;
 }
 
 // ---- Real sky pictures (oe_sky.h): the sky dome material's picture is swapped. SkyTick() is called from Enforce() below. ----
@@ -943,8 +948,6 @@ static NSString *NewMsg(NSString *n, BOOL on) {
 }
 
 // Sky options. Day / Morning / Route 66 / Night swap the real sky picture on 6.5.6 (see oe_sky.h) and also set the matching flat color + fog.
-// "Night horizon" is a flat color + fog only. Picture sources: Day = your blue sky image, Morning and Route 66 = croc updated pack,
-// Night = croc v13 night sky.
 static const struct { const char *n; Col c; } kSky[5] = {
     { "Day  (your sky image)",      { 0.129f, 0.624f, 0.988f, 1 } },
     { "Morning  (croc morning sky)",  { 0.498f, 0.580f, 0.631f, 1 } },
@@ -2033,8 +2036,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     _card.alpha = 0; _card.transform = CGAffineTransformMakeScale(0.92, 0.92);
     [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.4 options:0 animations:^{
         self->_card.alpha = 1; self->_card.transform = CGAffineTransformIdentity; } completion:nil];
-    [self layoutFor:NO];
-    return self;
+    [self layoutFor:NO]; return self;
 }
 - (void)setDot:(int)state { // 0 idle, 1 working, 2 error
     _dot.backgroundColor = state == 2 ? RGB(0xE0543B) : (state == 1 ? RGB(0xE0B23B) : RGB(0x3BE07A));

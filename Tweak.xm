@@ -1,5 +1,11 @@
-// ObjEditor v18.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v18.2: Telekill now fires on EVERY shoot press AND every melee press (a touch observer watches the right side of the screen, holding the
+//   button keeps killing ~7x/second) as well as on clip-ammo drops, and it now kills OTHER PLAYERS (every live PlayerBehavior that isn't you)
+//   as well as mission enemies inside the radius. Overlap() cap raised from 4000 to 20000 colliders so big maps work.
+//   Fly rewritten: instead of teleporting you back to a fixed height every tick (which fought the character controller and made walking
+//   choppy) it zeroes the ThirdPersonController's gravity / vertical-speed float fields (found by name via il2cpp reflection) so you float and
+//   walk smoothly. Falls back to the old height-lock only if no such field is found.
 // v18.1: Telekill rewritten: every time you fire a weapon (detected by the weapon's clip ammo dropping), every mission enemy inside the
 //   Telekill radius slider is killed. NEW Fly toggle (freezes your height where you switched it on, you can still walk; Fly height +/-
 //   stepper nudges it). NEW Auto shoot toggle (calls the current weapon's own fire method at its fire interval; method name is guessed).
@@ -166,7 +172,7 @@ static long long Overlap(V3 c, void **arr) {
     ICALL(f, "UnityEngine.Physics::INTERNAL_CALL_OverlapSphere"); *arr = NULL; if (!f) return 0;
     *arr = ((void *(*)(V3 *, float, int, int))f)(&c, 100000.f, -1, 2);
     long long len = 0;
-    if (!*arr || !SafeRead((char *)*arr + 0x18, &len, 8) || len <= 0 || len > 4000) return 0;
+    if (!*arr || !SafeRead((char *)*arr + 0x18, &len, 8) || len <= 0 || len > 20000) return 0;   // v18.2: cap raised from 4000
     return len;
 }
 static void *ArrAt(void *arr, long long i) { void *p = NULL; return SafeRead((char *)arr + 0x20 + i * 8, &p, 8) ? p : NULL; }
@@ -892,7 +898,8 @@ static void *IL2FindMethod(void *klass, const char *name, int paramCount) {
 }
 // Every live MonoBehaviour-derived object in the game right now (lobby UI included), via the real UnityEngine.Object.FindObjectsOfType(Type)
 // (falling back to Resources.FindObjectsOfTypeAll, which also catches inactive objects). Returns the count; *arr is the managed array.
-static long long IL2LiveBehaviours(void **arr) {
+// v18.2: activeOnly = YES uses ONLY FindObjectsOfType (active scene objects, never prefabs/assets) - used by Telekill to find other players.
+static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     *arr = NULL; if (!IL2Ready()) return 0;
     static void *mbType, *objKlass, *resKlass, *findM, *findAllM; static BOOL tried;
     if (!tried) {
@@ -907,13 +914,14 @@ static long long IL2LiveBehaviours(void **arr) {
     }
     if (!mbType) return 0;
     void *exc = NULL; void *ret = NULL; void *args[1] = { mbType };
-    if (findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }
+    if (!activeOnly && findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }
     if (!ret && findM) { exc = NULL; ret = gIL2.runtime_invoke(findM, NULL, args, &exc); if (exc) ret = NULL; }
     if (!ret) return 0;
     long long len = 0;
     if (!SafeRead((char *)ret + 0x18, &len, 8) || len <= 0 || len > 20000) return 0;
     *arr = ret; return len;
 }
+static long long IL2LiveBehaviours(void **arr) { return IL2LiveBehavioursEx(arr, NO); }
 typedef void (^StrFieldCB)(void *obj, void *klass, const char *fname, size_t off, void *strPtr);
 static void IL2EachStringField(void *obj, StrFieldCB cb) {
     void *k = gIL2.object_get_class(obj); if (!k) return;
@@ -1066,10 +1074,12 @@ static void JetTick(void) {
     }
 }
 
-// ===================== SILENT AIM + KILL-IN-RADIUS (v18.1) =====================
-// KillInRadius(R): every mission enemy (collider names starting with "enemy" or "collidepoint", the same objects Tp to enemy use)
+// ===================== SILENT AIM + KILL-IN-RADIUS (v18.1, players added in v18.2) =====================
+// KillInRadiusEx(R, players): every mission enemy (collider names starting with "enemy" or "collidepoint", the same objects Tp to enemy use)
 // whose distance from YOUR position is inside R metres is killed: its whole object (Transform.get_root, through il2cpp reflection)
-// is destroyed. Your own root object is never touched. Offline missions only. Shared by Silent aim (every 0.1 s) and Telekill (per shot).
+// is destroyed. With players = YES, every OTHER live PlayerBehavior (found through il2cpp reflection, active scene objects only) inside R
+// metres is killed the same way. Your own root object is never touched. Offline missions only.
+// Silent aim calls it with players = NO (every 0.1 s); Telekill calls it with players = YES (per shot / shoot press / melee press).
 static BOOL gSilent; static float gSilentR = 50.f; static int gSilentKills;
 static void *TransformRoot(void *t) {
     static void *m; static BOOL tried;
@@ -1084,7 +1094,7 @@ static void *TransformRoot(void *t) {
     void *exc = NULL; void *r = gIL2.runtime_invoke(m, t, NULL, &exc);
     return exc ? NULL : r;
 }
-static int KillInRadius(float R) {
+static int KillInRadiusEx(float R, BOOL players) {
     void *p = MyPlayer(); if (!p) return 0;
     void *pt = GetTransform(p); if (!pt) return 0;
     ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return 0;
@@ -1107,8 +1117,25 @@ static int KillInRadius(float R) {
         [done addObject:k];
         ((void (*)(void *, float))df)(victim, 0.f); n++;
     }
+    if (players && IL2Ready()) {   // other players: every live PlayerBehavior that is not you
+        void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
+        for (long long i = 0; i < pn && parr; i++) {
+            void *o = ArrAt(parr, i);
+            if (!o || o == p || !ObjIs(o, "PlayerBehavior")) continue;
+            void *ot = GetTransform(o); if (!ot || ot == pt) continue;
+            V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
+            if (dx*dx + dy*dy + dz*dz > r2) continue;
+            void *root = TransformRoot(ot);
+            if (root && (root == pt || (proot && root == proot))) continue;   // never kill yourself
+            void *victim = root ? GOOf(root) : GOOf(o); if (!victim) continue;
+            NSValue *k = [NSValue valueWithPointer:victim]; if ([done containsObject:k]) continue;
+            [done addObject:k];
+            ((void (*)(void *, float))df)(victim, 0.f); n++;
+        }
+    }
     return n;
 }
+static int KillInRadius(float R) { return KillInRadiusEx(R, NO); }
 static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadius(gSilentR); }
 
 static void WriteKeyName(NSString *n) {
@@ -1175,10 +1202,12 @@ static void EnemyScaleTick(void) {
     gEN = n; gEApplied = (gEScale != 1.f);
 }
 
-// ---- Telekill (General tab). Every time you fire a weapon, all mission enemies within gTkDist metres of you are killed.
-//   A shot is detected as the current clip (L.ch) of any weapon dropping. Runs from FastTick BEFORE WeaponModsTick, so
-//   infinite ammo (which refills the clip) can't hide the drop. Offline missions only. ----
+// ---- Telekill (General tab) v18.2. Kills every mission enemy AND every other player within gTkDist metres of you whenever:
+//   (a) a weapon's current clip (L.ch) drops (a gun was fired), (b) you PRESS the shoot or melee button (a touch observer, OETkTouch, sees
+//   touches on the right side of the screen and sets gTkPulse), or (c) you HOLD that button (gTkHeld: keeps killing ~7x per second).
+//   Runs from FastTick BEFORE WeaponModsTick, so infinite ammo (which refills the clip) can't hide the drop. Offline missions only. ----
 static BOOL gTelekill; static float gTkDist = 50.f; static int gTkN;
+static BOOL gTkPulse, gTkHeld;   // set by the touch observer (OETkTouch, defined next to OEOpener)
 static BOOL ShotDetected(void) {
     static void *ws[16]; static int last[16], cnt;
     void *vals = NULL; int n = WeaponSlots(&vals); BOOL shot = NO;
@@ -1193,20 +1222,65 @@ static BOOL ShotDetected(void) {
     return shot;
 }
 static void ShotKillTick(void) {
-    if (!gTelekill) return;
+    static CFAbsoluteTime lastTk;
+    if (!gTelekill) { gTkPulse = NO; return; }
     if (!MyPlayer()) return;
-    if (ShotDetected()) gTkN += KillInRadius(gTkDist);
+    BOOL shot = ShotDetected();                 // gun fired (clip dropped)
+    BOOL pulse = gTkPulse; gTkPulse = NO;       // shoot OR melee button just pressed
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!shot && !pulse) {
+        if (!(gTkHeld && now - lastTk >= 0.15)) return;   // button held: keep killing ~7x/second
+    }
+    lastTk = now;
+    gTkN += KillInRadiusEx(gTkDist, YES);       // enemies AND players
 }
 
-// ---- Fly: freezes your height at the moment you switch it on (you can still walk around). gFlyY can be nudged with the stepper. ----
-static BOOL gFly; static float gFlyY;
-static void FlyCapture(void) { void *p = MyPlayer(); if (!p) return; gFlyY = GetPos(GetTransform(p)).y; }
+// ---- Fly v18.2: instead of teleporting you back to a fixed height every tick (which fought the character controller and made walking
+//   choppy), this zeroes the ThirdPersonController's gravity / vertical-speed float fields (found by NAME through il2cpp reflection)
+//   so you simply float and walk normally. Falls back to the old height-lock only if no such field is found (or on 4.4.1).
+//   gFlyY can be nudged with the Fly height +/- stepper (applied once per nudge). ----
+static BOOL gFly, gFlyWas; static float gFlyY, gFlyApplied;
+typedef struct { void *tc; int n, off[6], zero[6]; float orig[6]; BOOL grav; } FlyFld;
+static FlyFld gFF;
+static void FlyRestore(void) {
+    if (gFF.tc && gFF.n && ObjIs(gFF.tc, "ThirdPersonController"))
+        for (int i = 0; i < gFF.n; i++) if (!gFF.zero[i]) WrF(gFF.tc, gFF.off[i], gFF.orig[i]);   // put the gravity field(s) back
+    memset(&gFF, 0, sizeof gFF);
+}
+static void FlyScan(void *tc) {
+    memset(&gFF, 0, sizeof gFF); gFF.tc = tc;
+    if (!IL2Ready()) return;
+    void *k = gIL2.object_get_class(tc);
+    for (int d = 0; k && d < 8 && gFF.n < 6; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while (gFF.n < 6 && (fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 12) continue;   // 12 = float
+            const char *fn = gIL2.field_get_name(fi); if (!fn) continue;
+            BOOL g = strcasestr(fn, "gravity") != NULL;
+            BOOL v = strcasestr(fn, "verticalspeed") || strcasestr(fn, "vertspeed") || strcasestr(fn, "verticalvelocity") || strcasestr(fn, "yvelocity") || strcasestr(fn, "yspeed");
+            if (!g && !v) continue;
+            if (strcasestr(fn, "input") || strcasestr(fn, "axis") || strcasestr(fn, "jump") || strcasestr(fn, "max") || strcasestr(fn, "min")) continue;
+            size_t off = gIL2.field_get_offset(fi); if (!off || off > 4096) continue;
+            float o = 0; SafeRead((char *)tc + off, &o, 4);
+            gFF.off[gFF.n] = (int)off; gFF.zero[gFF.n] = v ? 1 : 0; gFF.orig[gFF.n] = o; gFF.n++;
+            if (g) gFF.grav = YES;
+        }
+    }
+}
+static void FlyCapture(void) { void *p = MyPlayer(); if (!p) return; gFlyY = gFlyApplied = GetPos(GetTransform(p)).y; }
 static void FlyTick(void) {
-    if (!gFly) return;
+    if (!gFly) { if (gFlyWas) { FlyRestore(); gFlyWas = NO; } return; }
     void *p = MyPlayer(); if (!p) return;
+    void *tc = ModObj(L.pTC);
+    if (tc && tc != gFF.tc) { FlyRestore(); FlyScan(tc); }
+    gFlyWas = YES;
+    for (int i = 0; i < gFF.n; i++) WrF(gFF.tc, gFF.off[i], 0.f);   // no gravity, no falling speed
     void *t = GetTransform(p); if (!t) return;
     V3 v = GetPos(t);
-    if (fabsf(v.y - gFlyY) > 0.001f) { v.y = gFlyY; SetPos(t, v); }
+    if (fabsf(gFlyY - gFlyApplied) > 0.0001f) { v.y = gFlyY; SetPos(t, v); gFlyApplied = gFlyY; return; }   // Fly height +/- stepper
+    if (gFF.grav) { if (fabsf(v.y - gFlyY) > 0.75f) { v.y = gFlyY; SetPos(t, v); } }   // only fix big drift, never fight normal movement
+    else if (fabsf(v.y - gFlyY) > 0.001f) { v.y = gFlyY; SetPos(t, v); }               // fallback: old height-lock behaviour
 }
 
 // ---- Auto shoot: finds the weapon manager's current weapon through il2cpp reflection and calls the weapon's own fire method
@@ -1678,14 +1752,14 @@ static void FloatBtn(int which, BOOL on) {
     [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
         gEScale = v; EnemyScaleTick();
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
-    [self check:@"Telekill (every shot you fire kills all enemies inside the radius below)" pg:0 on:NO act:^(BOOL on) {
+    [self check:@"Telekill (every shoot / melee press kills enemies AND players inside the radius below)" pg:0 on:NO act:^(BOOL on) {
         gTelekill = on; gTkN = 0;
-        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - radius %.3g m", gTkDist] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF"]; }];
+        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - radius %.3g m (shoot + melee, enemies + players)", gTkDist] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF"]; }];
     [self slider:@"Telekill radius (metres - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
         gTkDist = v; [me setInfo:[NSString stringWithFormat:@"Telekill radius = %.3g m (%d killed so far)", v, gTkN]]; }];
-    [self check:@"Fly (freezes you in the air where you are now - walk around freely)" pg:0 on:NO act:^(BOOL on) {
+    [self check:@"Fly (floats you in the air where you are now - walk around smoothly)" pg:0 on:NO act:^(BOOL on) {
         gFly = on; if (on) FlyCapture();
-        [me setInfo:on ? (MyPlayer() ? @"Fly ON - height locked here (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
+        [me setInfo:on ? (MyPlayer() ? @"Fly ON - gravity off, height kept (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
     [self stepper:@"Fly height - / +" pg:0 minus:^{ gFlyY -= 1.f; } plus:^{ gFlyY += 1.f; }];
     [self check:@"Auto shoot (fires your current weapon without pressing the button)" pg:0 on:NO act:^(BOOL on) {
         gAutoShoot = on; [me setInfo:on ? AutoShootProbe() : @"Auto shoot OFF"]; }];
@@ -2286,12 +2360,49 @@ static void FloatBtn(int which, BOOL on) {
 }
 @end
 
+// ---- Telekill touch observer (v18.2). Never recognises anything and never blocks the game's own touches; it only watches finger-downs on the
+//   right side of the screen (where the shoot and melee buttons are) and sets gTkPulse / gTkHeld so ShotKillTick fires on EVERY shoot or melee
+//   press, and keeps firing while the button is held. A finger that drags more than 40 pt (camera look) stops counting as a held button.
+//   Touches on the open menu are ignored. Narrow the zone by raising TK_ZONE_X if camera-look taps in that area trigger it too often. ----
+#define TK_ZONE_X 0.45f   // touches on the right 55% of the screen count as shoot/melee presses
+@interface OETkTouch : UIGestureRecognizer @end
+@implementation OETkTouch {
+    NSMutableDictionary *_start;
+}
+- (NSValue *)keyOf:(UITouch *)t { return [NSValue valueWithNonretainedObject:t]; }
+- (BOOL)inZone:(UITouch *)t {
+    if (!gWin) return NO;
+    CGPoint p = [t locationInView:gWin];
+    if (p.x < gWin.bounds.size.width * TK_ZONE_X) return NO;
+    OEPanel *pn = [OEPanel shared];
+    if (pn.superview && CGRectContainsPoint(pn.frame, p)) return NO;   // ignore taps on the menu
+    return YES;
+}
+- (void)touchesBegan:(NSSet *)ts withEvent:(UIEvent *)e {
+    if (!_start) _start = [NSMutableDictionary dictionary];
+    for (UITouch *t in ts) if ([self inZone:t]) { _start[[self keyOf:t]] = [NSValue valueWithCGPoint:[t locationInView:gWin]]; gTkPulse = YES; }
+    gTkHeld = _start.count > 0;
+}
+- (void)touchesMoved:(NSSet *)ts withEvent:(UIEvent *)e {
+    for (UITouch *t in ts) {
+        NSValue *sv = _start[[self keyOf:t]]; if (!sv) continue;
+        CGPoint a = sv.CGPointValue, b = [t locationInView:gWin];
+        if (hypot(b.x - a.x, b.y - a.y) > 40) [_start removeObjectForKey:[self keyOf:t]];   // it's a camera swipe, not a button hold
+    }
+    gTkHeld = _start.count > 0;
+}
+- (void)touchesEnded:(NSSet *)ts withEvent:(UIEvent *)e { for (UITouch *t in ts) [_start removeObjectForKey:[self keyOf:t]]; gTkHeld = _start.count > 0; }
+- (void)touchesCancelled:(NSSet *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
+- (void)reset { [_start removeAllObjects]; gTkHeld = NO; }
+@end
+
 @interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end
 @implementation OEOpener
 - (void)tap {
     OEPanel *p = [OEPanel shared];
     if (p.superview) [p removeFromSuperview]; else [self.w addSubview:p];
 }
+- (void)tkNoop {}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
 static OEOpener *gOpener;
@@ -2340,6 +2451,10 @@ static void StartMod(void) {
     UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc] initWithTarget:gOpener action:@selector(tap)];
     g.numberOfTouchesRequired = 3; g.cancelsTouchesInView = NO; g.delaysTouchesEnded = NO; g.delegate = gOpener;
     [gWin addGestureRecognizer:g];
+    // v18.2: Telekill touch observer (shoot / melee press + hold detection); never blocks the game's own touches
+    OETkTouch *tk = [[OETkTouch alloc] initWithTarget:gOpener action:@selector(tkNoop)];
+    tk.cancelsTouchesInView = NO; tk.delaysTouchesBegan = NO; tk.delaysTouchesEnded = NO; tk.delegate = gOpener;
+    [gWin addGestureRecognizer:tk];
     [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) { if (gAuto) { int c[2]; ApplyBoxes(c); } }];
     [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];

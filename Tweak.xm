@@ -1,5 +1,8 @@
-// ObjEditor v17.8 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v17.9 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v17.9: Player size slider fix - PlayerScaleTick() now runs from the 0.02s FastTick() instead of the 0.1s Enforce() tick, same as
+//   the car/vehicle mods already do. The mesh's scale was being reset by the animation/renderer system between our slower checks,
+//   so the write rarely stuck. No other logic changed.
 // v17.8: Enemy size slider fix - EnemyScaleTick now matches enemy objects the same way "Tp to enemy" does (name starts with
 //   "enemy" OR "collidepoint"), plus a looser "contains enemy" fallback, instead of only a strict "enemy" prefix. The old,
 //   narrower match likely found zero enemy colliders on this IPA, so the slider silently did nothing.
@@ -837,8 +840,8 @@ static void WeaponModsTick(void) {
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
-// runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift hooks so the game can't overwrite them between the slower 0.1 s ticks
-static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); }
+// runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale hooks so the game can't overwrite them between the slower 0.1 s ticks
+static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1056,7 +1059,6 @@ static void Enforce(void) {
     StealTick();
     SkyTick();
     tick++;
-    PlayerScaleTick();
     if (tick % 3 == 0) EnemyScaleTick();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();

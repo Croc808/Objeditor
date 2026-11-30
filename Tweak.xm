@@ -1,5 +1,8 @@
-// ObjEditor v18.0 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v18.1: Telekill rewritten: every time you fire a weapon (detected by the weapon's clip ammo dropping), every mission enemy inside the
+//   Telekill radius slider is killed. NEW Fly toggle (freezes your height where you switched it on, you can still walk; Fly height +/-
+//   stepper nudges it). NEW Auto shoot toggle (calls the current weapon's own fire method at its fire interval; method name is guessed).
 // v18.0: Infinite jetpack rewrite. The old version only looked for the JetpackBehavior inside ThirdPersonController and always wrote the
 //   fuel at a hard-coded +36, so if either guess was wrong it silently did nothing. Now: (1) the JetpackBehavior is searched on the
 //   ThirdPersonController, then the whole PlayerBehavior, then every live MonoBehaviour through il2cpp reflection; (2) the real fuel
@@ -841,8 +844,12 @@ static void WeaponModsTick(void) {
     }
 }
 // runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale/jetpack hooks so the game can't overwrite them between the slower 0.1 s ticks
+// ShotKillTick runs BEFORE WeaponModsTick so it sees the clip ammo drop before infinite ammo refills it.
 static void PlayerScaleTick(void);   // defined further down with the size sliders
-static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); if (gJet) JetTick(); }
+static void ShotKillTick(void);      // Telekill (defined further down)
+static void FlyTick(void);           // Fly (defined further down)
+static void AutoShootTick(void);     // Auto shoot (defined further down)
+static void FastTick(void) { ShotKillTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1059,10 +1066,10 @@ static void JetTick(void) {
     }
 }
 
-// ===================== SILENT AIM (v18.0) =====================
-// Every 0.1 s, every mission enemy (collider names starting with "enemy" or "collidepoint", the same objects Tp to enemy / Telekill use)
-// whose distance from YOUR position is inside the radius is killed: its whole object (Transform.get_root, through il2cpp reflection)
-// is destroyed. Your own root object is never touched. Offline missions only.
+// ===================== SILENT AIM + KILL-IN-RADIUS (v18.1) =====================
+// KillInRadius(R): every mission enemy (collider names starting with "enemy" or "collidepoint", the same objects Tp to enemy use)
+// whose distance from YOUR position is inside R metres is killed: its whole object (Transform.get_root, through il2cpp reflection)
+// is destroyed. Your own root object is never touched. Offline missions only. Shared by Silent aim (every 0.1 s) and Telekill (per shot).
 static BOOL gSilent; static float gSilentR = 50.f; static int gSilentKills;
 static void *TransformRoot(void *t) {
     static void *m; static BOOL tried;
@@ -1077,13 +1084,12 @@ static void *TransformRoot(void *t) {
     void *exc = NULL; void *r = gIL2.runtime_invoke(m, t, NULL, &exc);
     return exc ? NULL : r;
 }
-static void SilentAimTick(void) {
-    if (!gSilent) return;
-    void *p = MyPlayer(); if (!p) return;
-    void *pt = GetTransform(p); if (!pt) return;
-    ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return;
+static int KillInRadius(float R) {
+    void *p = MyPlayer(); if (!p) return 0;
+    void *pt = GetTransform(p); if (!pt) return 0;
+    ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return 0;
     V3 pp = GetPos(pt); void *proot = TransformRoot(pt);
-    float r2 = gSilentR * gSilentR;
+    float r2 = R * R;
     void *arr = NULL; long long len = Overlap(pp, &arr);
     NSMutableSet *done = [NSMutableSet set]; int n = 0;
     for (long long i = 0; i < len; i++) {
@@ -1101,8 +1107,9 @@ static void SilentAimTick(void) {
         [done addObject:k];
         ((void (*)(void *, float))df)(victim, 0.f); n++;
     }
-    if (n) gSilentKills += n;
+    return n;
 }
+static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadius(gSilentR); }
 
 static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -1168,36 +1175,97 @@ static void EnemyScaleTick(void) {
     gEN = n; gEApplied = (gEScale != 1.f);
 }
 
-// ---- Telekill (General tab). Every 0.1 s the mission enemies (collider names starting with "enemy", the same objects
-//   Enemy size / Tp to enemy use) are placed in a row in front of the camera, gTkDist metres away. Local view only. Offline missions. ----
-static BOOL gTelekill; static float gTkDist = 6.f; static int gTkN;
-static void TelekillTick(void) {
-    if (!gTelekill) return;
-    void *p = MyPlayer(); if (!p) return;
-    void *pt = GetTransform(p), *cam = MainCam(); if (!pt || !cam) return;
-    void *ct = GetTransform(cam); if (!ct) return;
-    V3 cp = GetPos(ct), pp = GetPos(pt); Q4 q = GetRot(ct);
-    V3 f = { 2 * (q.x * q.z + q.w * q.y), 0, 1 - 2 * (q.x * q.x + q.y * q.y) };
-    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) return;
-    f.x /= fl; f.z /= fl;
-    V3 r = { f.z, 0, -f.x };
-    void *arr = NULL; long long len = Overlap(cp, &arr);
-    NSMutableArray *ts = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
-    for (long long i = 0; i < len; i++) {
-        void *col = ArrAt(arr, i); if (!col) continue;
-        void *go = GOOf(col); if (!go) continue;
-        if (![NameOf(go).lowercaseString hasPrefix:@"enemy"]) continue;
-        void *t = GetTransform(col); if (!t) continue;
-        NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
-        [seen addObject:k]; [ts addObject:k];
-    }
-    int n = (int)ts.count;
+// ---- Telekill (General tab). Every time you fire a weapon, all mission enemies within gTkDist metres of you are killed.
+//   A shot is detected as the current clip (L.ch) of any weapon dropping. Runs from FastTick BEFORE WeaponModsTick, so
+//   infinite ammo (which refills the clip) can't hide the drop. Offline missions only. ----
+static BOOL gTelekill; static float gTkDist = 50.f; static int gTkN;
+static BOOL ShotDetected(void) {
+    static void *ws[16]; static int last[16], cnt;
+    void *vals = NULL; int n = WeaponSlots(&vals); BOOL shot = NO;
     for (int i = 0; i < n; i++) {
-        float lat = (i - (n - 1) * 0.5f) * 1.4f;
-        V3 pos = { cp.x + f.x * gTkDist + r.x * lat, pp.y, cp.z + f.z * gTkDist + r.z * lat };
-        SetPos([ts[i] pointerValue], pos);
+        void *slot = ArrAt(vals, i), *w = NULL; int c = 0;
+        if (!slot || !SafeRead((char *)slot + 40, &w, 8) || !w || !SafeRead((char *)w + L.ch, &c, 4)) continue;
+        int idx = -1; for (int k = 0; k < cnt; k++) if (ws[k] == w) { idx = k; break; }
+        if (idx < 0) { if (cnt < 16) { ws[cnt] = w; last[cnt] = c; cnt++; } continue; }
+        if (c < last[idx] && last[idx] - c <= 400) shot = YES;
+        last[idx] = c;
     }
-    gTkN = n;
+    return shot;
+}
+static void ShotKillTick(void) {
+    if (!gTelekill) return;
+    if (!MyPlayer()) return;
+    if (ShotDetected()) gTkN += KillInRadius(gTkDist);
+}
+
+// ---- Fly: freezes your height at the moment you switch it on (you can still walk around). gFlyY can be nudged with the stepper. ----
+static BOOL gFly; static float gFlyY;
+static void FlyCapture(void) { void *p = MyPlayer(); if (!p) return; gFlyY = GetPos(GetTransform(p)).y; }
+static void FlyTick(void) {
+    if (!gFly) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *t = GetTransform(p); if (!t) return;
+    V3 v = GetPos(t);
+    if (fabsf(v.y - gFlyY) > 0.001f) { v.y = gFlyY; SetPos(t, v); }
+}
+
+// ---- Auto shoot: finds the weapon manager's current weapon through il2cpp reflection and calls the weapon's own fire method
+//   (tries a list of likely names) at the weapon's own fire interval. 6.5.6 only. ----
+static BOOL gAutoShoot; static char gAutoName[48];
+static void *IL2FindDeep(void *k, const char *nm) {
+    for (int d = 0; k && d < 8; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, 0); if (m) return m; }
+    return NULL;
+}
+static void *CurWeapon(void **all, int *nAll) {
+    void *p = MyPlayer(), *wm = NULL; *nAll = 0;
+    if (!p || !SafeRead((char *)p + L.pWM, &wm, 8) || !wm) return NULL;
+    void *vals = NULL; int n = WeaponSlots(&vals); void *ws[16]; int c = 0;
+    for (int i = 0; i < n && c < 16; i++) { void *slot = ArrAt(vals, i), *w = NULL; if (slot && SafeRead((char *)slot + 40, &w, 8) && w) ws[c++] = w; }
+    for (int i = 0; i < c; i++) all[i] = ws[i];
+    *nAll = c;
+    if (!IL2Ready()) return NULL;
+    void *k = gIL2.object_get_class(wm);
+    for (int d = 0; k && d < 6; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            const char *fn = gIL2.field_get_name(fi); if (!fn) continue;
+            if (!strcasestr(fn, "cur") && !strcasestr(fn, "act") && !strcasestr(fn, "sel") && !strcasestr(fn, "hold") && !strcasestr(fn, "equip")) continue;
+            size_t off = gIL2.field_get_offset(fi); void *o = NULL;
+            if (!off || off > 2048 || !SafeRead((char *)wm + off, &o, 8) || !o) continue;
+            for (int i = 0; i < c; i++) if (ws[i] == o) return o;
+        }
+    }
+    return NULL;
+}
+static NSString *AutoShootProbe(void) {
+    if (gVer != 656 || !IL2Ready()) return @"Auto shoot needs the 6.5.6 build (il2cpp reflection)";
+    if (!MyPlayer()) return @"Auto shoot ON - starts once a mission is running";
+    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    if (!w) return @"Auto shoot ON - couldn't find your current weapon field (equip a gun)";
+    static const char *cand[] = { "Shoot", "Fire", "Attack", "OnShoot", "TryShoot", "DoShoot", "ShootBullet", "StartShoot", "MakeShoot", "Shot" };
+    for (size_t i = 0; i < sizeof cand / sizeof cand[0]; i++)
+        if (IL2FindDeep(gIL2.object_get_class(w), cand[i])) { strncpy(gAutoName, cand[i], 47); return [NSString stringWithFormat:@"Auto shoot ON (calling %s)", cand[i]]; }
+    return @"Auto shoot ON - no fire method with a known name found on your weapon";
+}
+static void AutoShootTick(void) {
+    static CFAbsoluteTime lastShot;
+    if (!gAutoShoot || gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    void *all[16]; int n; void *w = CurWeapon(all, &n); if (!w) return;
+    float tbs = 0.1f; SafeRead((char *)w + L.wTbs, &tbs, 4);
+    if (!(tbs > 0.02f && tbs < 5.f)) tbs = 0.1f;
+    if (now - lastShot < tbs) return;
+    static void *kCls, *kM;
+    void *cls = gIL2.object_get_class(w);
+    if (cls != kCls) {
+        kCls = cls; kM = NULL;
+        static const char *cand[] = { "Shoot", "Fire", "Attack", "OnShoot", "TryShoot", "DoShoot", "ShootBullet", "StartShoot", "MakeShoot", "Shot" };
+        for (size_t i = 0; i < sizeof cand / sizeof cand[0] && !kM; i++) kM = IL2FindDeep(cls, cand[i]);
+    }
+    if (!kM) return;
+    lastShot = now;
+    void *exc = NULL; gIL2.runtime_invoke(kM, w, NULL, &exc);
 }
 
 // ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back.
@@ -1247,7 +1315,6 @@ static void Enforce(void) {
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
     if (tick % 2 == 0) SilentAimTick();
-    TelekillTick();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     if (gName.length && tick % 5 == 0) {
@@ -1611,10 +1678,17 @@ static void FloatBtn(int which, BOOL on) {
     [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
         gEScale = v; EnemyScaleTick();
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
-    [self check:@"Telekill (pulls mission enemies in front of you - local view only)" pg:0 on:NO act:^(BOOL on) {
-        gTelekill = on; TelekillTick();
-        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON (%d enemy object(s) pulled in front of you)", gTkN] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (enemies go back to their own AI)"]; }];
-    [self slider:@"Telekill distance in front of you (metres)" pg:0 min:1.f max:40.f def:6.f tmax:100.f act:^(float v) { gTkDist = v; }];
+    [self check:@"Telekill (every shot you fire kills all enemies inside the radius below)" pg:0 on:NO act:^(BOOL on) {
+        gTelekill = on; gTkN = 0;
+        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - radius %.3g m", gTkDist] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF"]; }];
+    [self slider:@"Telekill radius (metres - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
+        gTkDist = v; [me setInfo:[NSString stringWithFormat:@"Telekill radius = %.3g m (%d killed so far)", v, gTkN]]; }];
+    [self check:@"Fly (freezes you in the air where you are now - walk around freely)" pg:0 on:NO act:^(BOOL on) {
+        gFly = on; if (on) FlyCapture();
+        [me setInfo:on ? (MyPlayer() ? @"Fly ON - height locked here (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
+    [self stepper:@"Fly height - / +" pg:0 minus:^{ gFlyY -= 1.f; } plus:^{ gFlyY += 1.f; }];
+    [self check:@"Auto shoot (fires your current weapon without pressing the button)" pg:0 on:NO act:^(BOOL on) {
+        gAutoShoot = on; [me setInfo:on ? AutoShootProbe() : @"Auto shoot OFF"]; }];
     [self check:@"Silent aim (kills every enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
         gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
         if (!on) { [me setInfo:@"Silent aim OFF"]; return; }

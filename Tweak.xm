@@ -1,5 +1,9 @@
-// ObjEditor v18.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v18.3: Free camera X/Y/Z buttons now keep a persistent offset on the real camera (CamTick, runs every 20 ms). Infinite ammo now writes
+//   clip AND reserve to 999/999 on EVERY weapon every 20 ms (no more skipping guns whose original max was 0). Invisibility now hides every
+//   Renderer under your player (GetComponentsInChildren via il2cpp), local only. Set name now also pushes the name through PlayerPrefs /
+//   Photon and rewrites UI Text labels (get_text/set_text) that show an old name.
 // v18.2: Telekill now fires on EVERY shoot press AND every melee press (a touch observer watches the right side of the screen, holding the
 //   button keeps killing ~7x/second) as well as on clip-ammo drops, and it now kills OTHER PLAYERS (every live PlayerBehavior that isn't you)
 //   as well as mission enemies inside the radius. Overlap() cap raised from 4000 to 20000 colliders so big maps work.
@@ -435,8 +439,10 @@ static void WaterTick(void) {
 }
 static void IceWaterTick(void) { WaterTick(); }
 
-// ---- Invisibility: PlayerBehavior.playerMesh (+496) -> Renderer::set_enabled. Checked at runtime that it really is a renderer. ----
+// ---- Invisibility (v18.3): PlayerBehavior.playerMesh (+496) -> Renderer::set_enabled, PLUS every Renderer under your player
+//   (SetAllRenderers, defined after the il2cpp helpers). Local only: it only changes what YOUR screen draws. ----
 static BOOL gInvisBad;
+static void SetAllRenderers(void *p, BOOL vis);   // defined further down, after the il2cpp reflection helpers
 static void InvisTick(void) {
     static BOOL applied;
     if (!gInvis && !applied) return;
@@ -444,9 +450,15 @@ static void InvisTick(void) {
     ICALL(f, "UnityEngine.Renderer::set_enabled"); if (!f) return;
     void *p = MyPlayer(); if (!p) return;
     void *rend = NULL; if (!SafeRead((char *)p + L.rendererField, &rend, 8) || !rend) return;
-    if (!ObjIs(rend, "SkinnedMeshRenderer") && !ObjIs(rend, "MeshRenderer")) { gInvisBad = YES; return; }
+    if (!ObjIs(rend, "SkinnedMeshRenderer") && !ObjIs(rend, "MeshRenderer")) {
+        gInvisBad = YES;
+        SetAllRenderers(p, !gInvis);
+        applied = gInvis;
+        return;
+    }
     gInvisBad = NO;
     ((void (*)(void *, BOOL))f)(rend, !gInvis);
+    SetAllRenderers(p, !gInvis);   // v18.3: also every other renderer on the model (weapons, hair, clothes, etc.)
     applied = gInvis;
 }
 
@@ -836,26 +848,44 @@ static void WeaponModsTick(void) {
         } else if (sv->applied & 4) { for (int k = 2; k < 6; k++) WPut(w, k, sv->o[k]); sv->applied &= ~4; }
         if (gRapid && L.wBul > 0 && sv->bo[0] > 0 && sv->bo[0] < 1000) { WPutI(w, L.wBul, RAPID_BULLETS); WPutI(w, L.wCBul, RAPID_BULLETS); sv->applied |= 8; }
         else if (sv->applied & 8) { WPutI(w, L.wBul, sv->bo[0]); WPutI(w, L.wCBul, sv->bo[1]); sv->applied &= ~8; }
-        if (gAmmo) {
-            if (sv->ao[0] > 0) { WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK); }
-            if (sv->ao[1] > 0) { WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK); }
+        if (gAmmo) {   // v18.3: EVERY weapon, clip AND reserve, always 999/999 (the number never changes when you shoot)
+            WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);   // clip 999/999
+            WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);   // reserve 999/999
             sv->applied |= 16;
         } else if (sv->applied & 16) {
             int c = 0;
-            if (sv->ao[0] > 0) { WPutI(w, L.mch, sv->ao[0]); if (SafeRead((char *)w + L.ch, &c, 4) && c > sv->ao[0]) WPutI(w, L.ch, sv->ao[0]); }
-            if (sv->ao[1] > 0) { WPutI(w, L.mam, sv->ao[1]); if (SafeRead((char *)w + L.am, &c, 4) && c > sv->ao[1]) WPutI(w, L.am, sv->ao[1]); }
+            WPutI(w, L.mch, sv->ao[0]); if (SafeRead((char *)w + L.ch, &c, 4) && c > sv->ao[0]) WPutI(w, L.ch, sv->ao[0]);
+            WPutI(w, L.mam, sv->ao[1]); if (SafeRead((char *)w + L.am, &c, 4) && c > sv->ao[1]) WPutI(w, L.am, sv->ao[1]);
             sv->applied &= ~16;
         }
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
+
+// ---- Free camera X/Y/Z (v18.3): the General-tab "Free camera X/Y/Z - / +" buttons add to gCamOff, and CamTick keeps the main camera at
+//   (the game's own camera position + that offset) every 20 ms. If the game moves the camera itself, the new position becomes the base.
+//   When all three offsets are back at 0 the camera is simply left on the game's position. ----
+static float gCamOff[3]; static BOOL gCamActive; static V3 gCamBase, gCamLast; static void *gCamT;
+static void CamTick(void) {
+    BOOL nz = gCamOff[0] != 0 || gCamOff[1] != 0 || gCamOff[2] != 0;
+    if (!nz && !gCamActive) return;
+    void *cam = MainCam(); void *t = cam ? GetTransform(cam) : NULL; if (!t) return;
+    V3 cur = GetPos(t);
+    float dx = cur.x - gCamLast.x, dy = cur.y - gCamLast.y, dz = cur.z - gCamLast.z;
+    if (t != gCamT || !gCamActive || dx*dx + dy*dy + dz*dz > 1e-6f) { gCamT = t; gCamBase = cur; }  // game moved it: new base
+    gCamActive = YES;
+    V3 n = { gCamBase.x + gCamOff[0], gCamBase.y + gCamOff[1], gCamBase.z + gCamOff[2] };
+    SetPos(t, n); gCamLast = n;
+    if (!nz) gCamActive = NO;   // offsets back to 0: camera was just put back on the game's position
+}
+
 // runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale/jetpack hooks so the game can't overwrite them between the slower 0.1 s ticks
 // ShotKillTick runs BEFORE WeaponModsTick so it sees the clip ammo drop before infinite ammo refills it.
 static void PlayerScaleTick(void);   // defined further down with the size sliders
 static void ShotKillTick(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
-static void FastTick(void) { ShotKillTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); if (gJet) JetTick(); }
+static void FastTick(void) { ShotKillTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -895,6 +925,26 @@ static void *IL2FindMethod(void *klass, const char *name, int paramCount) {
         if (n && !strcmp(n, name) && (paramCount < 0 || (int)gIL2.method_get_param_count(m) == paramCount)) return m;
     }
     return NULL;
+}
+// v18.3: Invisibility helper (declared near InvisTick). Calls Component.GetComponentsInChildren(Type, bool includeInactive) with
+// typeof(Renderer) on your player and sets every returned Renderer enabled/disabled. Local only - changes what YOUR screen draws.
+static void SetAllRenderers(void *p, BOOL vis) {
+    static void *m, *rt; static BOOL tried;
+    ICALL(sf, "UnityEngine.Renderer::set_enabled"); if (!sf || !p || !IL2Ready()) return;
+    if (!tried) {
+        tried = YES;
+        void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+        void *rk = img ? gIL2.class_from_name(img, "UnityEngine", "Renderer") : NULL;
+        if (rk) { void *ty = gIL2.class_get_type(rk); if (ty) rt = gIL2.type_get_object(ty); }
+        void *ck = img ? gIL2.class_from_name(img, "UnityEngine", "Component") : NULL;
+        if (ck) m = IL2FindMethod(ck, "GetComponentsInChildren", 2);
+    }
+    if (!m || !rt) return;
+    BOOL inc = YES; void *args[2] = { rt, &inc }, *exc = NULL;
+    void *arr = gIL2.runtime_invoke(m, p, args, &exc);
+    long long n = 0;
+    if (exc || !arr || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0 || n > 500) return;
+    for (long long i = 0; i < n; i++) { void *r = ArrAt(arr, i); if (r) ((void (*)(void *, BOOL))sf)(r, vis); }
 }
 // Every live MonoBehaviour-derived object in the game right now (lobby UI included), via the real UnityEngine.Object.FindObjectsOfType(Type)
 // (falling back to Resources.FindObjectsOfTypeAll, which also catches inactive objects). Returns the count; *arr is the managed array.
@@ -936,8 +986,38 @@ static void IL2EachStringField(void *obj, StrFieldCB cb) {
         }
     }
 }
+// v18.3 name helpers: call a static (1- or 2-string-arg) method by name, push the name into PlayerPrefs "keyName" and Photon, and
+// search a class and its parents for a method (used to find get_text/set_text on UI Text labels).
+static void IL2StaticStr(void *img, const char *ns, const char *cls, const char *meth, NSString *a, NSString *b) {
+    if (!img) return;
+    void *k = gIL2.class_from_name(img, ns, cls); if (!k) return;
+    void *m = IL2FindMethod(k, meth, b ? 2 : 1); if (!m) return;
+    void *sa = gIL2.string_new(a.UTF8String), *sb = b ? gIL2.string_new(b.UTF8String) : NULL;
+    void *args[2] = { sa, sb }, *exc = NULL; gIL2.runtime_invoke(m, NULL, args, &exc);
+}
+static void IL2PushName(NSString *n) {
+    static NSString *lastPushed;
+    if (!IL2Ready() || !n.length) return;
+    if ([lastPushed isEqualToString:n]) return;   // Enforce() calls SetNick every 0.5 s: only touch PlayerPrefs/Photon when the name changes
+    lastPushed = [n copy];
+    void *ue = IL2Image("UnityEngine"); if (!ue) ue = IL2Image("UnityEngine.CoreModule");
+    IL2StaticStr(ue, "UnityEngine", "PlayerPrefs", "SetString", @"keyName", n);
+    void *k = ue ? gIL2.class_from_name(ue, "UnityEngine", "PlayerPrefs") : NULL;
+    void *sv = k ? IL2FindMethod(k, "Save", 0) : NULL; if (sv) { void *e = NULL; gIL2.runtime_invoke(sv, NULL, NULL, &e); }
+    const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
+    for (int i = 0; i < 2; i++) {   // Photon nickname (best effort)
+        void *img = IL2Image(asms[i]);
+        IL2StaticStr(img, "", "PhotonNetwork", "set_playerName", n, nil);
+        IL2StaticStr(img, "", "PhotonNetwork", "set_NickName", n, nil);
+    }
+}
+static void *IL2MethodUp(void *k, const char *nm, int pc) {
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, pc); if (m) return m; }
+    return NULL;
+}
 // Replaces every string field on every live MonoBehaviour that currently equals one of `olds` with `newName`, then calls the
 // object's own set_text/set_value/SetName/text setter (if it has one taking a single string) so the UI actually redraws.
+// v18.3: also reads get_text on every object that has one (UI Text / TMP labels) and rewrites it through set_text if it shows an old name.
 static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
     *objs = 0; if (!IL2Ready() || !olds.count) return -1;
     void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return -1;
@@ -961,6 +1041,18 @@ static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
             }
         });
         if (any) (*objs)++;
+        {   // UI Text / TMP labels: read get_text, replace via set_text if it shows an old name
+            void *kc = gIL2.object_get_class(o);
+            void *gt = IL2MethodUp(kc, "get_text", 0), *st = gt ? IL2MethodUp(kc, "set_text", 1) : NULL;
+            if (gt && st) {
+                void *exc = NULL; void *cur = gIL2.runtime_invoke(gt, o, NULL, &exc);
+                NSString *cs = exc ? nil : ReadMStr(cur);
+                if (cs.length && [olds containsObject:cs]) {
+                    void *args[1] = { ns }; exc = NULL; gIL2.runtime_invoke(st, o, args, &exc);
+                    if (!exc) { hits++; (*objs)++; }
+                }
+            }
+        }
     }
     return hits;
 }
@@ -1145,6 +1237,7 @@ static void WriteKeyName(NSString *n) {
 // 4.4.1: direct field write (unchanged). 6.5.6: calls the game's own setName() for the in-mission label (when a player exists),
 // and separately runs IL2LobbyRename (real il2cpp reflection, see above) to overwrite every live script's matching string field -
 // this is what actually updates the lobby name display, with or without a mission running, and has no character limit at all.
+// v18.3: also pushes the name through PlayerPrefs "keyName" / Photon (IL2PushName) first.
 static NSMutableSet *gOldNames;   // every name we've ever force-set or read, so IL2LobbyRename knows what to look for
 static NSString *SetNick(NSString *n) {
     if (gVer == 441) {
@@ -1153,6 +1246,7 @@ static NSString *SetNick(NSString *n) {
         *(void **)((char *)p + L.pNick) = s; return nil;
     }
     // gVer == 656
+    IL2PushName(n);
     void *p = MyPlayer();
     if (p && gSetNameAddr) {
         void *s = FakeStr(n);
@@ -1772,7 +1866,7 @@ static void FloatBtn(int which, BOOL on) {
     [self slider:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
         gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
-    [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
+    [self check:@"Infinite ammo (every gun locked at 999/999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
@@ -1781,7 +1875,7 @@ static void FloatBtn(int which, BOOL on) {
     [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
     [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
     [self check:@"Anti-water (water effects can't slow you)" pg:0 on:NO act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
-    [self check:@"Invisibility (hide your own model)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
+    [self check:@"Invisibility (hide your own model - local only)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
     [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
     [self check:@"Lock respawn position (saves where you stand now)" pg:0 on:NO act:^(BOOL on) {
         gLockRespawn = on; if (on) LockRespawnCapture();
@@ -1799,6 +1893,7 @@ static void FloatBtn(int which, BOOL on) {
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
+    [self action:@"Reset free camera (X/Y/Z back to 0)" pg:0 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];
     // ==== Vehicles tab (pg:1) ====
     [self note:@"Car and Titan mods (6.5.6). NITRO/JUMP/DRIFT buttons, the speed push and the nitro slider need the NEWER 6.5.6 build. If something does nothing, tap CHECK ALL while driving and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
@@ -2146,7 +2241,7 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)setAmmo:(BOOL)on {
     gAmmo = on; WeaponModsTick();
-    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 999)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
+    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 999/999)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
 }
 - (void)setRapid:(BOOL)on {
     gRapid = on; WeaponModsTick();
@@ -2305,11 +2400,11 @@ static void FloatBtn(int which, BOOL on) {
     void *go = [gHidden.lastObject pointerValue]; [gHidden removeLastObject];
     ((void (*)(void *, BOOL))f)(go, YES);
 }
+// v18.3: Free camera X/Y/Z buttons add to a persistent offset (gCamOff) that CamTick keeps applied to the real camera.
+// The "Step x2" / "Step /2" buttons on the Edit tab change how far each press moves it.
 - (void)cam:(int)i d:(float)d {
-    void *t = GetTransform(MainCam()); if (!t) return;
-    V3 p = GetPos(t); float v = d * _step;
-    if (i == 0) p.x += v; else if (i == 1) p.y += v; else p.z += v;
-    SetPos(t, p);
+    gCamOff[i] += d * _step;
+    [self setInfo:[NSString stringWithFormat:@"Camera offset  X %.2f  Y %.2f  Z %.2f", gCamOff[0], gCamOff[1], gCamOff[2]]];
 }
 - (void)setHud:(BOOL)on {
     if (!on) { [_dl invalidate]; _dl = nil; [_hud removeFromSuperview]; _hud = nil; return; }

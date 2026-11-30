@@ -1,11 +1,15 @@
-// ObjEditor v17.9 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.0 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v17.9: Player size slider fix - PlayerScaleTick() now runs from the 0.02s FastTick() instead of the 0.1s Enforce() tick, same as
-//   the car/vehicle mods already do. The mesh's scale was being reset by the animation/renderer system between our slower checks,
-//   so the write rarely stuck. No other logic changed.
-// v17.8: Enemy size slider fix - EnemyScaleTick now matches enemy objects the same way "Tp to enemy" does (name starts with
-//   "enemy" OR "collidepoint"), plus a looser "contains enemy" fallback, instead of only a strict "enemy" prefix. The old,
-//   narrower match likely found zero enemy colliders on this IPA, so the slider silently did nothing.
+// v18.0: Infinite jetpack rewrite. The old version only looked for the JetpackBehavior inside ThirdPersonController and always wrote the
+//   fuel at a hard-coded +36, so if either guess was wrong it silently did nothing. Now: (1) the JetpackBehavior is searched on the
+//   ThirdPersonController, then the whole PlayerBehavior, then every live MonoBehaviour through il2cpp reflection; (2) the real fuel
+//   field(s) are found by NAME through il2cpp reflection ("fuel", skipping max/consumption/rate fields) with +36 only as a last
+//   fallback; (3) it runs from the 0.02s FastTick so the game can't drain the tank between checks. It also fills to the jetpack's own
+//   max-fuel field when it has one.
+// v18.0: NEW Silent aim toggle + radius slider (General tab): every mission enemy inside the radius (metres, measured from you) is
+//   killed (its whole enemy object is destroyed, found through Transform.get_root with il2cpp reflection). Offline missions only.
+// v17.9: Player size slider fix - PlayerScaleTick() now runs from the 0.02s FastTick().
+// v17.8: Enemy size slider fix - EnemyScaleTick now matches enemy objects the same way "Tp to enemy" does.
 // v17.7: REAL skybox pictures via oe_sky.h (6.5.6 builds): Day/Morning/Route 66/Night swap the actual sky dome picture.
 // v17.6: Light theme + custom hex-color theme; top bar always matches the theme accent with auto-contrast text.
 // v17.5: 6-theme system. v17.4: redesigned login/welcome screen (OEGate).
@@ -17,6 +21,7 @@
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <string.h>
+#import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
 #import "oe_btn.h"
@@ -335,36 +340,9 @@ static void GodTick(void) {
     if (mh > 0 && mh < 1000000) *(int *)((char *)p + L.hp) = mh;
     if (ma > 0 && ma < 1000000) *(int *)((char *)p + L.armor) = ma;
 }
-// 6.5.6: the player's ThirdPersonController holds a JetpackBehavior pointer (found by class name at runtime, so it also works if the
-// offset differs between the two builds). JetpackBehavior.fuel is a SaveFloat struct = one plain float at +36 (from the 6.5.6 metadata).
-#define OFF_JB_FUEL_656 36
+// Infinite jetpack: the real implementation (JetTick) lives further down, after the il2cpp reflection helpers it uses.
 static BOOL gJetOK;
-static void JetTick(void) {
-    void *p = MyPlayer(); if (!p) return;
-    void *tc = NULL, *jb = NULL, *fuel = NULL;
-    if (!SafeRead((char *)p + L.pTC, &tc, 8) || !tc) return;
-    if (gVer == 441) {
-        if (!SafeRead((char *)tc + L.jetpack, &jb, 8) || !jb || !ObjIs(jb, "JetpackBehavior")) return;
-        if (!SafeRead((char *)jb + OFF_JBFUEL, &fuel, 8) || !fuel || !ObjIs(fuel, "SaveFloat")) return;
-        SaveFloatSet(fuel, 1000.f);
-        return;
-    }
-    static int off = -1;
-    if (off >= 0 && (!SafeRead((char *)tc + off, &jb, 8) || !jb || !ObjIs(jb, "JetpackBehavior"))) { jb = NULL; off = -1; }
-    if (!jb) {
-        for (int o = 32; o <= 512; o += 8) {
-            void *c = NULL;
-            if (!SafeRead((char *)tc + o, &c, 8) || (uintptr_t)c < 0x100000000ULL || !ObjIs(c, "JetpackBehavior")) continue;
-            off = o; jb = c; break;
-        }
-    }
-    gJetOK = NO;
-    if (!jb) return;
-    float f = 0;
-    if (!SafeRead((char *)jb + OFF_JB_FUEL_656, &f, 4) || f != f || f < -1.f || f > 1e7f) return;
-    gJetOK = YES;
-    if (f < 500.f) *(float *)((char *)jb + OFF_JB_FUEL_656) = 1000.f;
-}
+static void JetTick(void);
 static void CashTick(void) {
     if (gVer != 441 || !KlassAt(1)) return;
     StorageSetInt("keyKolCoins", K_CASH_VALUE); StorageSetInt("keyKeychainKolCoins", K_CASH_VALUE); StorageSetInt("keyMonetBCount", K_CASH_VALUE);
@@ -862,9 +840,9 @@ static void WeaponModsTick(void) {
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
-// runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale hooks so the game can't overwrite them between the slower 0.1 s ticks
+// runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale/jetpack hooks so the game can't overwrite them between the slower 0.1 s ticks
 static void PlayerScaleTick(void);   // defined further down with the size sliders
-static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); }
+static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -970,6 +948,160 @@ static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
         if (any) (*objs)++;
     }
     return hits;
+}
+
+// ===================== INFINITE JETPACK (v18.0 rewrite) =====================
+// 1) Find the JetpackBehavior: on the ThirdPersonController, then anywhere in the PlayerBehavior, then (6.5.6) among every live
+//    MonoBehaviour through il2cpp reflection (rate-limited to once a second while nothing is found).
+// 2) Find the fuel field(s) by NAME through il2cpp reflection: any non-static field whose name contains "fuel", except max/capacity
+//    (used only as the fill target) and consumption/rate/regen/speed/time-style fields (never written). Float fields and one-float
+//    value types are written in place; a class-typed field (a SaveFloat object) has its first float field written. If reflection
+//    finds nothing, falls back to the old +36 float (SaveFloat struct from the 6.5.6 metadata).
+// 3) Runs from FastTick (every 20 ms), so the game can't drain the tank between checks.
+#define OFF_JB_FUEL_656 36
+typedef struct { int off, sub, kind, role; } JFld;   // kind 0 = float at off, 2 = object pointer at off with the float at sub; role 0 = fuel, 1 = max
+static void *gJB, *gJPlayer; static JFld gJF[8]; static int gJFn; static CFAbsoluteTime gJLive;
+static BOOL JetFieldSkipName(const char *fn) {
+    static const char *bad[] = { "consum", "rate", "regen", "speed", "time", "usage", "spend", "cost", "price", "burn", "drain", "per", "delay", "reduc", "recover" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) if (strcasestr(fn, bad[i])) return YES;
+    return NO;
+}
+static void JetScanFields(void *jb) {
+    gJFn = 0;
+    if (IL2Ready()) {
+        void *k = gIL2.object_get_class(jb);
+        for (int d = 0; k && d < 8 && gJFn < 8; d++, k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *fi;
+            while (gJFn < 8 && (fi = gIL2.class_get_fields(k, &it))) {
+                if (gIL2.field_get_flags(fi) & 0x10) continue;
+                const char *fn = gIL2.field_get_name(fi); if (!fn || !strcasestr(fn, "fuel")) continue;
+                void *ty = gIL2.field_get_type(fi); int tt = ty ? gIL2.type_get_type(ty) : 0;
+                size_t off = gIL2.field_get_offset(fi); if (off == 0 || off > 4096) continue;
+                int role = (strcasestr(fn, "max") || strcasestr(fn, "capac")) ? 1 : (JetFieldSkipName(fn) ? 2 : 0);
+                if (role == 2) continue;
+                if (tt == 12 || tt == 17) { gJF[gJFn].off = (int)off; gJF[gJFn].sub = 0; gJF[gJFn].kind = 0; gJF[gJFn].role = role; gJFn++; }
+                else if (tt == 18) {   // SaveFloat-style object: write its first non-static float field
+                    void *o = NULL; if (!SafeRead((char *)jb + off, &o, 8) || !o || (uintptr_t)o < 0x100000000ULL) continue;
+                    void *ok = gIL2.object_get_class(o); int sub = -1;
+                    for (int dd = 0; ok && dd < 4 && sub < 0; dd++, ok = gIL2.class_get_parent(ok)) {
+                        void *it2 = NULL, *f2;
+                        while ((f2 = gIL2.class_get_fields(ok, &it2))) {
+                            if (gIL2.field_get_flags(f2) & 0x10) continue;
+                            void *t2 = gIL2.field_get_type(f2);
+                            if (t2 && gIL2.type_get_type(t2) == 12) { sub = (int)gIL2.field_get_offset(f2); break; }
+                        }
+                    }
+                    if (sub > 0) { gJF[gJFn].off = (int)off; gJF[gJFn].sub = sub; gJF[gJFn].kind = 2; gJF[gJFn].role = role; gJFn++; }
+                }
+            }
+        }
+    }
+    BOOL haveFuel = NO; for (int i = 0; i < gJFn; i++) if (gJF[i].role == 0) haveFuel = YES;
+    if (!haveFuel) {   // reflection found no usable fuel field: old hard-coded guess
+        gJF[gJFn].off = OFF_JB_FUEL_656; gJF[gJFn].sub = 0; gJF[gJFn].kind = 0; gJF[gJFn].role = 0; gJFn++;
+    }
+}
+static void *JetFieldAddr(void *jb, JFld *f) {
+    if (f->kind == 0) return (char *)jb + f->off;
+    void *o = NULL; if (!SafeRead((char *)jb + f->off, &o, 8) || !o || (uintptr_t)o < 0x100000000ULL) return NULL;
+    return (char *)o + f->sub;
+}
+static void *JetFind(void *p, void *tc) {
+    void *c = NULL;
+    if (tc) for (int o = 32; o <= 512; o += 8) {
+        c = NULL; if (!SafeRead((char *)tc + o, &c, 8) || (uintptr_t)c < 0x100000000ULL || !ObjIs(c, "JetpackBehavior")) continue;
+        return c;
+    }
+    for (int o = 32; o <= 1400; o += 8) {
+        c = NULL; if (!SafeRead((char *)p + o, &c, 8) || (uintptr_t)c < 0x100000000ULL || !ObjIs(c, "JetpackBehavior")) continue;
+        return c;
+    }
+    if (IL2Ready()) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - gJLive < 1.0) return NULL;
+        gJLive = now;
+        void *arr = NULL; long long n = IL2LiveBehaviours(&arr);
+        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && ObjIs(o, "JetpackBehavior")) return o; }
+    }
+    return NULL;
+}
+static void JetTick(void) {
+    void *p = MyPlayer(); if (!p) return;
+    void *tc = NULL, *jb = NULL, *fuel = NULL;
+    SafeRead((char *)p + L.pTC, &tc, 8);
+    if (gVer == 441) {
+        if (!tc || !SafeRead((char *)tc + L.jetpack, &jb, 8) || !jb || !ObjIs(jb, "JetpackBehavior")) return;
+        if (!SafeRead((char *)jb + OFF_JBFUEL, &fuel, 8) || !fuel || !ObjIs(fuel, "SaveFloat")) return;
+        SaveFloatSet(fuel, 1000.f);
+        return;
+    }
+    if (p != gJPlayer) { gJPlayer = p; gJB = NULL; gJFn = 0; }   // new player object (new mission): search again
+    if (gJB && !ObjIs(gJB, "JetpackBehavior")) { gJB = NULL; gJFn = 0; }
+    if (!gJB) {
+        gJB = JetFind(p, tc);
+        if (gJB) JetScanFields(gJB);
+    }
+    gJetOK = NO;
+    if (!gJB || !gJFn) return;
+    float maxv = 0;
+    for (int i = 0; i < gJFn; i++) {
+        if (gJF[i].role != 1) continue;
+        float *a = (float *)JetFieldAddr(gJB, &gJF[i]), v = 0;
+        if (a && SafeRead(a, &v, 4) && v == v && v > maxv && v < 1e7f) maxv = v;
+    }
+    float target = maxv > 1.f ? maxv : 1000.f;
+    for (int i = 0; i < gJFn; i++) {
+        if (gJF[i].role != 0) continue;
+        float *a = (float *)JetFieldAddr(gJB, &gJF[i]), f = 0;
+        if (!a || !SafeRead(a, &f, 4) || f != f || f < -1.f || f > 1e7f) continue;
+        gJetOK = YES;
+        if (f < target - 0.01f) *a = target;
+    }
+}
+
+// ===================== SILENT AIM (v18.0) =====================
+// Every 0.1 s, every mission enemy (collider names starting with "enemy" or "collidepoint", the same objects Tp to enemy / Telekill use)
+// whose distance from YOUR position is inside the radius is killed: its whole object (Transform.get_root, through il2cpp reflection)
+// is destroyed. Your own root object is never touched. Offline missions only.
+static BOOL gSilent; static float gSilentR = 50.f; static int gSilentKills;
+static void *TransformRoot(void *t) {
+    static void *m; static BOOL tried;
+    if (!t || !IL2Ready()) return NULL;
+    if (!tried) {
+        tried = YES;
+        void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+        void *k = img ? gIL2.class_from_name(img, "UnityEngine", "Transform") : NULL;
+        if (k) m = IL2FindMethod(k, "get_root", 0);
+    }
+    if (!m) return NULL;
+    void *exc = NULL; void *r = gIL2.runtime_invoke(m, t, NULL, &exc);
+    return exc ? NULL : r;
+}
+static void SilentAimTick(void) {
+    if (!gSilent) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *pt = GetTransform(p); if (!pt) return;
+    ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return;
+    V3 pp = GetPos(pt); void *proot = TransformRoot(pt);
+    float r2 = gSilentR * gSilentR;
+    void *arr = NULL; long long len = Overlap(pp, &arr);
+    NSMutableSet *done = [NSMutableSet set]; int n = 0;
+    for (long long i = 0; i < len; i++) {
+        void *col = ArrAt(arr, i); if (!col) continue;
+        void *go = GOOf(col); if (!go) continue;
+        NSString *nm = NameOf(go).lowercaseString;
+        if (![nm hasPrefix:@"enemy"] && ![nm hasPrefix:@"collidepoint"]) continue;
+        void *ct = GetTransform(col); if (!ct) continue;
+        V3 ep = GetPos(ct); float dx = ep.x - pp.x, dy = ep.y - pp.y, dz = ep.z - pp.z;
+        if (dx*dx + dy*dy + dz*dz > r2) continue;
+        void *root = TransformRoot(ct);
+        if (root && (root == pt || (proot && root == proot))) continue;   // never kill yourself
+        void *victim = root ? GOOf(root) : go; if (!victim) continue;
+        NSValue *k = [NSValue valueWithPointer:victim]; if ([done containsObject:k]) continue;
+        [done addObject:k];
+        ((void (*)(void *, float))df)(victim, 0.f); n++;
+    }
+    if (n) gSilentKills += n;
 }
 
 static void WriteKeyName(NSString *n) {
@@ -1104,7 +1236,6 @@ static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
     if (gGod) GodTick();
-    if (gJet) JetTick();
     NoFallTick();
     ImmunTick();
     BulldozeTick();
@@ -1115,6 +1246,7 @@ static void Enforce(void) {
     SkyTick();
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
+    if (tick % 2 == 0) SilentAimTick();
     TelekillTick();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
@@ -1483,6 +1615,14 @@ static void FloatBtn(int which, BOOL on) {
         gTelekill = on; TelekillTick();
         [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON (%d enemy object(s) pulled in front of you)", gTkN] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (enemies go back to their own AI)"]; }];
     [self slider:@"Telekill distance in front of you (metres)" pg:0 min:1.f max:40.f def:6.f tmax:100.f act:^(float v) { gTkDist = v; }];
+    [self check:@"Silent aim (kills every enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
+        gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
+        if (!on) { [me setInfo:@"Silent aim OFF"]; return; }
+        [me setInfo:!MyPlayer() ? @"Silent aim ON - starts once a mission is running"
+                    : (gVer == 656 && !IL2Ready()) ? @"Silent aim ON - reflection isn't available, killing the hit object only"
+                    : [NSString stringWithFormat:@"Silent aim ON - radius %.3g m", gSilentR]]; }];
+    [self slider:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
+        gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (every gun locked at 999)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
@@ -1882,10 +2022,10 @@ static void FloatBtn(int which, BOOL on) {
     [self setInfo:NewMsg(@"Anti-bulldoze", on)];
 }
 - (void)setJet:(BOOL)on {
-    gJet = on; if (on) JetTick();
+    gJet = on; if (on) { gJB = NULL; gJFn = 0; JetTick(); }   // re-search from scratch every time it is switched on
     if (!on) { [self setInfo:@"Infinite jetpack OFF"]; return; }
     if (gVer == 441) { [self setInfo:@"Infinite jetpack ON (needs a jetpack equipped)"]; return; }
-    [self setInfo:MyPlayer() ? (gJetOK ? @"Infinite jetpack ON (fuel kept full)" : @"Infinite jetpack ON - waiting for your jetpack object")
+    [self setInfo:MyPlayer() ? (gJetOK ? @"Infinite jetpack ON (fuel kept full)" : @"Infinite jetpack ON - waiting for your jetpack object (equip/use it once)")
                              : @"Infinite jetpack ON - starts once a mission is running"];
 }
 - (void)setCash:(BOOL)on {

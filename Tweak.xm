@@ -841,6 +841,7 @@ static void WeaponModsTick(void) {
     }
 }
 // runs every 20 ms: weapons, plus the vehicle/Titan/respawn/nitro/drift/player-scale hooks so the game can't overwrite them between the slower 0.1 s ticks
+static void PlayerScaleTick(void);   // defined further down with the size sliders
 static void FastTick(void) { WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================

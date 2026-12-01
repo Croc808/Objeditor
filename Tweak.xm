@@ -1,40 +1,25 @@
-// ObjEditor v18.5 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.6 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v18.5: Three bug fixes.
-//   1) Telekill/Silent aim "other players" detection was checking the object's OWN class name is exactly "PlayerBehavior" (ObjIs). If a
-//      remote/networked player uses a subclass of PlayerBehavior, that check silently failed and nothing was ever found. It now walks the
-//      whole class hierarchy (KindOf), same as the ammo-scan code already did, so a subclass still counts as a player.
-//   2) IL2LiveBehavioursEx(activeOnly=YES) (used to find other players) only called FindObjectsOfType, which skips an object whose
-//      GameObject or component is temporarily inactive (e.g. culled while off-screen). It now falls back to FindObjectsOfTypeAll when the
-//      active-only scan finds nothing, so a briefly-inactive remote player is still found.
-//   3) Set Name: IL2LobbyRename had an extra condition that blocked forcing a known own-name field (LobbyName / curNickName / PlayerNick /
-//      FloatingPlayerName) whenever that field currently held an empty string - which is exactly the state those fields start in before
-//      any name has been shown. That extra check is removed: a forced field is now always overwritten regardless of its current value.
-// v18.4: (names below were taken from the IPA's global-metadata.dat: isShooting / _isShooting / isShootHold, PhotonNetwork.playerName,
-//   LobbyName, curNickName, PlayerNick, FloatingPlayerName, keyName.)
-//   SILENT AIM now kills enemies AND other players inside the radius slider, automatically, every 0.2 s (no shooting needed). Players are
-//   killed by zeroing their health and destroying their object (local view).
-//   TELEKILL is back to what it was meant to be: every enemy AND every other player inside the Telekill radius is teleported (whole model +
-//   meshes: the object's root transform) into a row in front of you, kept there every 20 ms. Local only. New slider: distance in front.
-//   SET NAME fixed. The real bug: the old name was overwritten in PlayerPrefs BEFORE the scan looked for it, so the lobby text was never
-//   found. Now the old name(s) are remembered first (keyName pref + PhotonNetwork.playerName), the lobby/in-game labels are replaced, and
-//   fields named LobbyName / curNickName / PlayerNick / FloatingPlayerName are forced. Re-applied every 3 s (also in the lobby).
-//   AUTO SHOOT rewritten: it now holds the game's own "shoot pressed" flags (isShooting / _isShooting / isShootHold ... found by name on
-//   your weapon, weapon manager, player and controller) AND calls the weapon's Shoot/Fire method at its fire interval.
-//   INFINITE AMMO now also finds every live BaseWeapon in the scene (not only the ones in your weapon slots) and writes 999 clip + 999
-//   reserve (current AND max) to all of them every 20 ms, so shooting never changes the 999/999.
-// v18.3: Free camera X/Y/Z buttons now keep a persistent offset on the real camera (CamTick, runs every 20 ms). Invisibility now hides every
-//   Renderer under your player (GetComponentsInChildren via il2cpp), local only. Set name now also pushes the name through PlayerPrefs /
-//   Photon and rewrites UI Text labels (get_text/set_text) that show an old name.
+// v18.6: SET NAME rewrite (only the Set name feature changed; everything else is v18.5). Found in the IPA's global-metadata.dat:
+//   * MaxPlayerNameLength (a game config field next to tierCount / verConnectPhoton) - the game's own name-length cap. LiftNameLimits() now
+//     writes it to 100000 wherever it lives: as a static field (found by scanning every class of Assembly-CSharp) AND as an instance field on
+//     every live MonoBehaviour. If the game declares it as a compile-time constant (literal) it is inlined and cannot be changed at runtime.
+//   * NGUI UIInput.characterLimit - the keyboard/name box's character cap. LiftNameLimits() sets it to 0 (= unlimited) on every live UIInput.
+//   * The name-creation window class (CheckNickName / ClickRdy / curNickName / labelNickName / RemoveLastNicknameCharacter) and the
+//     PlayerBehavior.playerNickLableScript head label (field PlayerNick + textRender). The rename now forces only YOUR OWN head label
+//     (read from your PlayerBehavior.playerNickLableScript); other players' head labels are collected first and skipped, so nobody else's
+//     name changes. Lobby fields LobbyName / curNickName / nicknameLabel / myNickName / labelNickName are forced as before.
+//   * The name is also kept in PlayerPrefs "keyName" and PhotonNetwork.playerName / NickName (the 3-second re-apply loop stays).
+// v18.5: Telekill/Silent aim use KindOf (class hierarchy); live-object scan falls back to FindObjectsOfTypeAll; Set Name forced fields
+//   are overwritten regardless of their current value.
+// v18.4: Silent aim kills enemies AND players; Telekill pulls them in front of you; Auto shoot holds the game's shoot flags; Infinite ammo on
+//   every live BaseWeapon; Set name remembers the old names first.
+// v18.3: Free camera X/Y/Z offsets (CamTick). Invisibility hides every Renderer under your player (local only).
 // v18.2: Overlap() cap raised from 4000 to 20000 colliders. Fly rewritten (zeroes the controller's gravity / vertical-speed floats).
 // v18.1: NEW Fly toggle, NEW Auto shoot toggle.
-// v18.0: Infinite jetpack rewrite (finds the JetpackBehavior + fuel field by name through il2cpp reflection, runs every 20 ms).
-//   NEW Silent aim toggle + radius slider.
-// v17.9: Player size slider fix - PlayerScaleTick() now runs from the 0.02s FastTick().
-// v17.8: Enemy size slider fix - EnemyScaleTick now matches enemy objects the same way "Tp to enemy" does.
-// v17.7: REAL skybox pictures via oe_sky.h (6.5.6 builds): Day/Morning/Route 66/Night swap the actual sky dome picture.
-// v17.6: Light theme + custom hex-color theme; top bar always matches the theme accent with auto-contrast text.
-// v17.5: 6-theme system. v17.4: redesigned login/welcome screen (OEGate).
+// v18.0: Infinite jetpack rewrite. NEW Silent aim toggle + radius slider.
+// v17.9: Player size slider fix. v17.8: Enemy size slider fix. v17.7: REAL skybox pictures via oe_sky.h.
+// v17.6: Light theme + custom hex theme. v17.5: 6-theme system. v17.4: redesigned login/welcome screen (OEGate).
 // v17.3: on-screen NITRO / JUMP / DRIFT buttons use real artwork from oe_btn.h. v17.2: vehicle speed rewrite, nitro + jump buttons.
 // v17.1: get_myPlayer, setName and GetInCar addresses for the new "standard" build (gSub==1). v17.0: second 6.5.6 build support (gSub).
 // v16.0: vehicle/Titan offsets from the 6.5.6 metadata. v15.x: login, Anti-water, FOV, Invisibility, Car jump, Steal cars, etc.
@@ -219,7 +204,7 @@ static __attribute__((unused)) BOOL gAntiInvis;
 static float gFOV = -1.f;
 static V3 gLockedRespawn; static BOOL gHaveLockedRespawn;
 static NSString *gName;
-static NSMutableSet *gOldNames;   // v18.4: every name we've ever read or force-set, so the scan knows what text to replace
+static NSMutableSet *gOldNames;   // every name we've ever read or force-set, so the scan knows what text to replace
 static void InitLayout(void) {
     if (gVer == 441) {
         L.pTC = 320; L.pWM = 336; L.pNick = 416; L.walk = 168; L.trot = 172; L.run = 176; L.jump = 192; L.jetAcc = 96; L.jetpack = 112;
@@ -896,9 +881,7 @@ static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
-static BOOL KindOf(void *o, const char *nm);   // v18.5: walks the whole il2cpp class hierarchy by name (defined in the ammo-scan section
-                                                // further down); forward-declared so Silent Aim / Telekill / Set Name can use it to
-                                                // recognize a subclassed PlayerBehavior, not just an exact class-name match.
+static BOOL KindOf(void *o, const char *nm);   // walks the whole il2cpp class hierarchy by name (defined in the ammo-scan section further down)
 static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
@@ -963,7 +946,7 @@ static void SetAllRenderers(void *p, BOOL vis) {
 // Every live MonoBehaviour-derived object in the game right now (lobby UI included), via the real UnityEngine.Object.FindObjectsOfType(Type)
 // (falling back to Resources.FindObjectsOfTypeAll, which also catches inactive objects). Returns the count; *arr is the managed array.
 // activeOnly = YES prefers FindObjectsOfType (active scene objects, never prefabs/assets) - used to find players / live weapons - but
-// v18.5: if that active-only scan finds nothing, it falls back to FindObjectsOfTypeAll anyway, so a remote player whose component or
+// if that active-only scan finds nothing, it falls back to FindObjectsOfTypeAll anyway, so a remote player whose component or
 // GameObject is briefly disabled (e.g. culled off-screen) is still found rather than silently missed.
 static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     *arr = NULL; if (!IL2Ready()) return 0;
@@ -982,7 +965,7 @@ static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     void *exc = NULL; void *ret = NULL; void *args[1] = { mbType };
     if (!activeOnly && findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }
     if (!ret && findM) { exc = NULL; ret = gIL2.runtime_invoke(findM, NULL, args, &exc); if (exc) ret = NULL; }
-    if (!ret && activeOnly && findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }   // v18.5 fallback
+    if (!ret && activeOnly && findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }
     if (!ret) return 0;
     long long len = 0;
     if (!SafeRead((char *)ret + 0x18, &len, 8) || len <= 0 || len > 20000) return 0;
@@ -1047,32 +1030,109 @@ static void *IL2MethodUp(void *k, const char *nm, int pc) {
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, pc); if (m) return m; }
     return NULL;
 }
+
+// ---- v18.6 name helpers ----
+// Pointer value of the first non-static field called `name` (case-insensitive) on o or any parent class; NULL if none / null.
+static void *IL2FieldPtr(void *o, const char *name) {
+    void *k = gIL2.object_get_class(o);
+    for (int d = 0; k && d < 12; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            const char *fn = gIL2.field_get_name(fi); if (!fn || strcasecmp(fn, name)) continue;
+            size_t off = gIL2.field_get_offset(fi); if (!off || off > 8192) continue;
+            void *p = NULL; if (SafeRead((char *)o + off, &p, 8) && (uintptr_t)p > 0x100000000ULL) return p;
+        }
+    }
+    return NULL;
+}
+// Writes `v` into the first non-static int field called `name` on o (class chain). Returns YES if written.
+static BOOL IL2WriteIntField(void *o, const char *name, int v) {
+    void *k = gIL2.object_get_class(o);
+    for (int d = 0; k && d < 12; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            const char *fn = gIL2.field_get_name(fi); if (!fn || strcasecmp(fn, name)) continue;
+            void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 8) continue;   // 8 = int32
+            size_t off = gIL2.field_get_offset(fi); if (!off || off > 8192) continue;
+            int t; if (!SafeRead((char *)o + off, &t, 4)) continue;
+            *(int *)((char *)o + off) = v; return YES;
+        }
+    }
+    return NO;
+}
+// Name-length limits (found in the IPA metadata: MaxPlayerNameLength + NGUI UIInput.characterLimit):
+//  1) MaxPlayerNameLength as a STATIC field: every class of Assembly-CSharp is scanned once (needs il2cpp_image_get_class_count/get_class and
+//     il2cpp_field_static_set_value; skipped quietly if this build doesn't export them). Compile-time constants (literal) can't be changed.
+//  2) MaxPlayerNameLength as an INSTANCE field on every live MonoBehaviour -> 100000.
+//  3) UIInput.characterLimit on every live UIInput -> 0 (NGUI: 0 = unlimited).
+static int gLimitHits;
+static void LiftNameLimits(void) {
+    if (!IL2Ready()) return;
+    static BOOL staticDone; static int tries;
+    if (!staticDone && tries++ < 5) {
+        typedef size_t (*CntF)(void *); typedef void *(*ClsF)(void *, size_t); typedef void (*SetF)(void *, void *);
+        CntF cnt = (CntF)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count"); ClsF cls = (ClsF)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+        SetF sset = (SetF)dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
+        void *img = IL2Image("Assembly-CSharp");
+        if (cnt && cls && sset && img) {
+            size_t n = cnt(img);
+            for (size_t i = 0; i < n && !staticDone; i++) {
+                void *k = cls(img, i); if (!k) continue;
+                void *it = NULL, *fi;
+                while ((fi = gIL2.class_get_fields(k, &it))) {
+                    const char *fn = gIL2.field_get_name(fi); if (!fn || strcasecmp(fn, "MaxPlayerNameLength")) continue;
+                    int fl = gIL2.field_get_flags(fi);
+                    if ((fl & 0x10) && !(fl & 0x40)) { int v = 100000; sset(fi, &v); gLimitHits++; staticDone = YES; }   // static, not literal
+                    else if (fl & 0x40) staticDone = YES;   // literal constant: inlined, nothing to change
+                    break;
+                }
+            }
+        }
+    }
+    void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return;
+    for (long long i = 0; i < n; i++) {
+        void *o = ArrAt(arr, i); if (!o) continue;
+        if (IL2WriteIntField(o, "MaxPlayerNameLength", 100000)) gLimitHits++;
+        if (KindOf(o, "UIInput") && IL2WriteIntField(o, "characterLimit", 0)) gLimitHits++;
+    }
+}
 // Name fields the game uses for the player's own name (names from the metadata). These are overwritten whatever they currently hold.
 static BOOL IsForcedNameField(const char *fn) {
-    static const char *ok[] = { "lobbyname", "curnickname", "playernick", "floatingplayername", "mynickname", "myname", "playername", "nickname", "nick" };
+    static const char *ok[] = { "lobbyname", "curnickname", "playernick", "floatingplayername", "mynickname", "myname", "playername", "nickname", "nick", "nicknamelabel", "labelnickname" };
     for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) if (!strcasecmp(fn, ok[i])) return YES;
     return NO;
 }
 // Replaces every string field on every live MonoBehaviour that currently equals one of `olds` with `newName` (and forces the known
-// own-name fields above, v18.5: regardless of what they currently hold - even an empty string, which is how they start before any name
-// has ever been shown), then calls the object's own set_text/set_value/SetName setter so the UI actually redraws. Also reads get_text
-// on every object that has one (UI Text / NGUI UILabel) and rewrites it through set_text if it shows an old name. Other players' own
-// PlayerBehavior objects are skipped by the forced pass so their names are not touched.
+// own-name fields above regardless of what they currently hold - even an empty string), then calls the object's own set_text/set_value/
+// SetName setter so the UI actually redraws. Also reads get_text on every object that has one (UI Text / NGUI UILabel) and rewrites it
+// through set_text if it shows an old name.
+// v18.6: every OTHER player's PlayerBehavior AND their playerNickLableScript head-label object are collected first and skipped, so only
+// YOUR name changes; your own playerNickLableScript object is forced explicitly.
 static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
     *objs = 0; if (!IL2Ready()) return -1;
     void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return -1;
     void *ns = gIL2.string_new(newName.UTF8String); if (!ns) return -1;
     void *myp = MyPlayer();
+    NSMutableSet *skip = [NSMutableSet set];   // other players' objects (never renamed)
+    void *myLabel = myp ? IL2FieldPtr(myp, "playerNickLableScript") : NULL;
+    for (long long i = 0; i < n; i++) {
+        void *o = ArrAt(arr, i); if (!o || o == myp || !KindOf(o, "PlayerBehavior")) continue;
+        [skip addObject:[NSValue valueWithPointer:o]];
+        void *lab = IL2FieldPtr(o, "playerNickLableScript"); if (lab && lab != myLabel) [skip addObject:[NSValue valueWithPointer:lab]];
+    }
     __block int hits = 0;
     for (long long i = 0; i < n; i++) {
         void *o = ArrAt(arr, i); if (!o) continue;
+        BOOL others = [skip containsObject:[NSValue valueWithPointer:o]];
+        if (others) continue;
         __block BOOL any = NO;
-        BOOL remotePlayer = (o != myp) && KindOf(o, "PlayerBehavior");   // v18.5: hierarchy-aware, catches a subclassed remote player too
         IL2EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
             NSString *cur = ReadMStr(sp);
-            BOOL forced = fn && !remotePlayer && IsForcedNameField(fn);
+            BOOL forced = fn && IsForcedNameField(fn);
             BOOL matched = cur.length && [olds containsObject:cur];
-            if (!forced && !matched) return;                         // v18.5: not a known old name and not a forced own-name field - leave it
+            if (!forced && !matched) return;                         // not a known old name and not a forced own-name field - leave it
             if (cur.length && [cur isEqualToString:newName]) return;  // already set to the new name
             *(void **)((char *)obj + off) = ns; hits++; any = YES;
             NSString *f = fn ? [NSString stringWithUTF8String:fn] : @"";
@@ -1215,7 +1275,7 @@ static void JetTick(void) {
 // Both work on the same two sets of targets:
 //   * mission enemies: colliders whose name starts with "enemy" or "collidepoint" (the same objects Tp to enemy uses), and
 //   * other players: every live PlayerBehavior-derived object that is not you (active scene objects, found through il2cpp reflection;
-//     v18.5: KindOf walks the class hierarchy, so a subclass of PlayerBehavior still counts, and the live-object scan now falls back to
+//     KindOf walks the class hierarchy, so a subclass of PlayerBehavior still counts, and the live-object scan falls back to
 //     every object - inactive included - if the active-only scan finds nothing).
 // A target's "object" is its root Transform (Transform.get_root). Your own root is never touched. Local view only.
 static BOOL gSilent; static float gSilentR = 50.f; static int gSilentKills;
@@ -1260,7 +1320,7 @@ static int KillInRadiusEx(float R, BOOL players) {
         void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
-            if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;   // v18.5: KindOf, not a strict exact-class match
+            if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;
             void *ot = GetTransform(o); if (!ot || ot == pt) continue;
             V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
             if (dx*dx + dy*dy + dz*dz > r2) continue;
@@ -1319,7 +1379,7 @@ static void TelekillScan(void) {
         void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
-            if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;   // v18.5: KindOf, not a strict exact-class match
+            if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;
             void *ot = GetTransform(o); if (!ot || ot == pt) continue;
             V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
             if (dx*dx + dy*dy + dz*dz > r2) continue;
@@ -1354,10 +1414,10 @@ static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
-// 4.4.1: direct field write (unchanged). 6.5.6: pushes the name through PlayerPrefs / Photon (IL2PushName), calls the game's own setName()
-// for the in-mission label (when a player exists), and runs IL2LobbyRename (real il2cpp reflection, see above) to overwrite every live
-// script's matching string field, the known own-name fields and the UI labels - this is what updates the lobby, with or without a
-// mission running, and has no character limit at all. gOldNames (declared near the top) holds every old name it must look for.
+// 4.4.1: direct field write (unchanged). 6.5.6: lifts the name-length limits (LiftNameLimits), pushes the name through PlayerPrefs / Photon
+// (IL2PushName), calls the game's own setName() for the in-mission label (when a player exists), and runs IL2LobbyRename (real il2cpp
+// reflection, see above) to overwrite every live script's matching string field, the known own-name fields, your own head label and
+// the UI labels - this is what updates the lobby, with or without a mission running. gOldNames holds every old name it must look for.
 static NSString *SetNick(NSString *n) {
     if (gVer == 441) {
         void *p = MyPlayer(); if (!p) return @"no player yet";
@@ -1366,6 +1426,7 @@ static NSString *SetNick(NSString *n) {
     }
     // gVer == 656
     if (!gOldNames) gOldNames = [NSMutableSet set];
+    LiftNameLimits();
     IL2PushName(n);
     void *p = MyPlayer();
     if (p && gSetNameAddr) {
@@ -1648,7 +1709,8 @@ static void Enforce(void) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if (![[d stringForKey:@"keyName"] isEqualToString:gName]) { [d setObject:gName forKey:@"keyName"]; }
     }
-    if (gName.length && tick % 30 == 0) SetNick(gName);   // v18.4: every 3 s, in the lobby too (SetNick works without a player on 6.5.6)
+    if (gName.length && tick % 30 == 0) SetNick(gName);   // every 3 s, in the lobby too (SetNick works without a player on 6.5.6)
+    else if (gVer == 656 && tick % 20 == 7) LiftNameLimits();   // v18.6: keep name-length limits lifted (new name boxes get created when menus open)
 }
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
@@ -2543,15 +2605,17 @@ static void FloatBtn(int which, BOOL on) {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];
     if (!n.length) { [self setInfo:@"Type a name first"]; return; }
     if (!gOldNames) gOldNames = [NSMutableSet set];
-    // v18.4: remember the CURRENT name(s) BEFORE overwriting them, otherwise the scan can never find the old lobby text
+    // remember the CURRENT name(s) BEFORE overwriting them, otherwise the scan can never find the old lobby text
     NSString *oldPref = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
     if (oldPref.length) [gOldNames addObject:oldPref];
     if (gName.length) [gOldNames addObject:gName];
     WriteKeyName(n);
     gName = n;
+    gLimitHits = 0;
     NSString *err = SetNick(n);
-    if (!err) [self setInfo:[NSString stringWithFormat:@"Name set to '%@' - lobby and in-game text updated", n]];
-    else [self setInfo:[NSString stringWithFormat:@"Name '%@' saved (%@)", n, err]];
+    NSString *lim = gVer == 656 ? [NSString stringWithFormat:@" (length limits lifted: %d)", gLimitHits] : @"";
+    if (!err) [self setInfo:[NSString stringWithFormat:@"Name set to '%@' - lobby and in-game text updated%@", n, lim]];
+    else [self setInfo:[NSString stringWithFormat:@"Name '%@' saved (%@)%@", n, err, lim]];
     [self addLog:[NSString stringWithFormat:@"Name forced to '%@'", n] on:YES];
 }
 - (void)setMod:(int)m value:(float)v {
@@ -2970,7 +3034,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
     [_card addSubview:_main];
     _foot = [self label:11 weight:UIFontWeightSemibold color:RGB(0x4A505C)];
-    _foot.text = @"MOD MADE BY CROC    \u2022   v18.5"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot.text = @"MOD MADE BY CROC    \u2022   v18.6"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];
@@ -3136,7 +3200,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
         if (savedHex) gCustomHex = savedHex;
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_name"];
         if (saved.length) gName = saved;
-        // v18.4: remember the game's own name (keyName) at startup, before this mod ever overwrites it, so the lobby text can be found later
+        // remember the game's own name (keyName) at startup, before this mod ever overwrites it, so the lobby text can be found later
         if (!gOldNames) gOldNames = [NSMutableSet set];
         NSString *origKey = [NSUserDefaults.standardUserDefaults stringForKey:@"keyName"];
         if (origKey.length) [gOldNames addObject:origKey];

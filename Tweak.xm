@@ -1,15 +1,17 @@
-// ObjEditor v18.6 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.7 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
-// v18.6: SET NAME rewrite (only the Set name feature changed; everything else is v18.5). Found in the IPA's global-metadata.dat:
-//   * MaxPlayerNameLength (a game config field next to tierCount / verConnectPhoton) - the game's own name-length cap. LiftNameLimits() now
-//     writes it to 100000 wherever it lives: as a static field (found by scanning every class of Assembly-CSharp) AND as an instance field on
-//     every live MonoBehaviour. If the game declares it as a compile-time constant (literal) it is inlined and cannot be changed at runtime.
-//   * NGUI UIInput.characterLimit - the keyboard/name box's character cap. LiftNameLimits() sets it to 0 (= unlimited) on every live UIInput.
-//   * The name-creation window class (CheckNickName / ClickRdy / curNickName / labelNickName / RemoveLastNicknameCharacter) and the
-//     PlayerBehavior.playerNickLableScript head label (field PlayerNick + textRender). The rename now forces only YOUR OWN head label
-//     (read from your PlayerBehavior.playerNickLableScript); other players' head labels are collected first and skipped, so nobody else's
-//     name changes. Lobby fields LobbyName / curNickName / nicknameLabel / myNickName / labelNickName are forced as before.
-//   * The name is also kept in PlayerPrefs "keyName" and PhotonNetwork.playerName / NickName (the 3-second re-apply loop stays).
+// v18.7: Three fixes.
+//   1) Telekill / Silent aim / player-kill on "other players" were reading and moving the PlayerBehavior object's OWN transform. On this
+//      game that transform is apparently not what's actually rendered - the visible character model is the Renderer stored in the same
+//      playerMesh field Invisibility already uses (PlayerBehavior.playerMesh, offset L.rendererField), which can sit on a different part of
+//      the hierarchy. NEW PlayerAvatarTransform() reads that field directly (same fixed offset as your own player, since it's the same
+//      compiled class) and returns the renderer's transform (or its root), falling back to the object's own transform if that field is
+//      empty. Telekill, Silent aim and the player-kill path in KillInRadiusEx now all use this for distance checks, for where to teleport
+//      to, and for which GameObject(s) to destroy (now destroys the avatar's GameObject AND the logic object's GameObject if different).
+//   2) Set Name: SetNick(gName) and LiftNameLimits() now run every single Enforce tick (every 0.1 s) instead of every 3 s / 2 s, so the
+//      name is forced back the instant anything changes it and a name box created after the limit was lifted still gets uncapped quickly.
+// v18.6: SET NAME rewrite: MaxPlayerNameLength (static + instance) and NGUI UIInput.characterLimit lifted; only your own head label
+//   (playerNickLableScript) is forced, other players' labels are explicitly skipped.
 // v18.5: Telekill/Silent aim use KindOf (class hierarchy); live-object scan falls back to FindObjectsOfTypeAll; Set Name forced fields
 //   are overwritten regardless of their current value.
 // v18.4: Silent aim kills enemies AND players; Telekill pulls them in front of you; Auto shoot holds the game's shoot flags; Infinite ammo on
@@ -1031,7 +1033,7 @@ static void *IL2MethodUp(void *k, const char *nm, int pc) {
     return NULL;
 }
 
-// ---- v18.6 name helpers ----
+// ---- name helpers ----
 // Pointer value of the first non-static field called `name` (case-insensitive) on o or any parent class; NULL if none / null.
 static void *IL2FieldPtr(void *o, const char *name) {
     void *k = gIL2.object_get_class(o);
@@ -1071,7 +1073,7 @@ static int gLimitHits;
 static void LiftNameLimits(void) {
     if (!IL2Ready()) return;
     static BOOL staticDone; static int tries;
-    if (!staticDone && tries++ < 5) {
+    if (!staticDone && tries++ < 20) {   // v18.7: called every tick now, so a modest retry budget is plenty
         typedef size_t (*CntF)(void *); typedef void *(*ClsF)(void *, size_t); typedef void (*SetF)(void *, void *);
         CntF cnt = (CntF)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count"); ClsF cls = (ClsF)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
         SetF sset = (SetF)dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
@@ -1108,7 +1110,7 @@ static BOOL IsForcedNameField(const char *fn) {
 // own-name fields above regardless of what they currently hold - even an empty string), then calls the object's own set_text/set_value/
 // SetName setter so the UI actually redraws. Also reads get_text on every object that has one (UI Text / NGUI UILabel) and rewrites it
 // through set_text if it shows an old name.
-// v18.6: every OTHER player's PlayerBehavior AND their playerNickLableScript head-label object are collected first and skipped, so only
+// Every OTHER player's PlayerBehavior AND their playerNickLableScript head-label object are collected first and skipped, so only
 // YOUR name changes; your own playerNickLableScript object is forced explicitly.
 static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
     *objs = 0; if (!IL2Ready()) return -1;
@@ -1292,6 +1294,18 @@ static void *TransformRoot(void *t) {
     void *exc = NULL; void *r = gIL2.runtime_invoke(m, t, NULL, &exc);
     return exc ? NULL : r;
 }
+// v18.7: for OTHER PLAYERS, PlayerBehavior's own transform is apparently not what's actually rendered - the visible character model
+// hangs off the SAME field Invisibility already reads (PlayerBehavior.playerMesh, fixed offset L.rendererField - safe to reuse on a
+// remote player because it's the exact same compiled class as your own). This returns the transform that is really worth moving,
+// measuring distance from, and destroying: the renderer's root transform if the field is populated, else the object's own transform.
+static void *PlayerAvatarTransform(void *playerBehavior) {
+    void *rend = NULL;
+    if (L.rendererField >= 0 && SafeRead((char *)playerBehavior + L.rendererField, &rend, 8) && rend) {
+        void *rt = GetTransform(rend);
+        if (rt) { void *root = TransformRoot(rt); return root ? root : rt; }
+    }
+    return GetTransform(playerBehavior);
+}
 // Kills every enemy and every other player closer than R metres to you: health is zeroed (players) and the object is destroyed.
 static int KillInRadiusEx(float R, BOOL players) {
     void *p = MyPlayer(); if (!p) return 0;
@@ -1321,16 +1335,21 @@ static int KillInRadiusEx(float R, BOOL players) {
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
             if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;
-            void *ot = GetTransform(o); if (!ot || ot == pt) continue;
-            V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
+            void *avatar = PlayerAvatarTransform(o); if (!avatar) continue;
+            if (avatar == pt || (proot && avatar == proot)) continue;   // never kill yourself
+            V3 op = GetPos(avatar); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
             if (dx*dx + dy*dy + dz*dz > r2) continue;
-            void *root = TransformRoot(ot);
-            if (root && (root == pt || (proot && root == proot))) continue;   // never kill yourself
-            void *victim = root ? GOOf(root) : GOOf(o); if (!victim) continue;
+            void *victim = GOOf(avatar); if (!victim) continue;
             NSValue *k = [NSValue valueWithPointer:victim]; if ([done containsObject:k]) continue;
             [done addObject:k];
             int z = 0; if (L.hp > 0 && SafeRead((char *)o + L.hp, &z, 4)) *(int *)((char *)o + L.hp) = 0;   // zero their health first
-            ((void (*)(void *, float))df)(victim, 0.f); n++;
+            ((void (*)(void *, float))df)(victim, 0.f);
+            void *logicGo = GOOf(o);   // the logic object can be a different GameObject from the avatar - destroy that too
+            if (logicGo && logicGo != victim) {
+                NSValue *k2 = [NSValue valueWithPointer:logicGo];
+                if (![done containsObject:k2]) { [done addObject:k2]; ((void (*)(void *, float))df)(logicGo, 0.f); }
+            }
+            n++;
         }
     }
     return n;
@@ -1375,18 +1394,17 @@ static void TelekillScan(void) {
         NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
         [seen addObject:k]; [list addObject:k];
     }
+    // v18.7: use the same avatar transform Silent aim and KillInRadiusEx use, so the thing we move is the thing you can actually see.
     if (IL2Ready()) {
         void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
             if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;
-            void *ot = GetTransform(o); if (!ot || ot == pt) continue;
-            V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
+            void *avatar = PlayerAvatarTransform(o); if (!avatar || avatar == pt) continue;
+            if (proot && avatar == proot) continue;
+            V3 op = GetPos(avatar); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
             if (dx*dx + dy*dy + dz*dz > r2) continue;
-            void *root = TransformRoot(ot);
-            if (root && (root == pt || (proot && root == proot))) continue;
-            void *t = root ? root : ot;
-            NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
+            NSValue *k = [NSValue valueWithPointer:avatar]; if ([seen containsObject:k]) continue;
             [seen addObject:k]; [list addObject:k];
         }
     }
@@ -1705,12 +1723,12 @@ static void Enforce(void) {
     TelekillScan();
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
-    if (gName.length && tick % 5 == 0) {
+    if (gName.length) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if (![[d stringForKey:@"keyName"] isEqualToString:gName]) { [d setObject:gName forKey:@"keyName"]; }
+        if (gVer == 656) LiftNameLimits();   // v18.7: every 0.1 s, so a name box created after this tick still gets its limit lifted
+        SetNick(gName);                      // v18.7: every 0.1 s (was every 3 s) - forces the name back the instant anything changes it
     }
-    if (gName.length && tick % 30 == 0) SetNick(gName);   // every 3 s, in the lobby too (SetNick works without a player on 6.5.6)
-    else if (gVer == 656 && tick % 20 == 7) LiftNameLimits();   // v18.6: keep name-length limits lifted (new name boxes get created when menus open)
 }
 static NSString *NewMsg(NSString *n, BOOL on) {
     if (!on) return [n stringByAppendingString:@" OFF"];
@@ -3034,7 +3052,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
     [_card addSubview:_main];
     _foot = [self label:11 weight:UIFontWeightSemibold color:RGB(0x4A505C)];
-    _foot.text = @"MOD MADE BY CROC    \u2022   v18.6"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot.text = @"MOD MADE BY CROC    \u2022   v18.7"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

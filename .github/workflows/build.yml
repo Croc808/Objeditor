@@ -12,6 +12,13 @@ jobs:
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
       - name: Show SDK
         run: xcrun --sdk iphoneos --show-sdk-path
+      - name: Fix and patch Tweak.xm
+        run: python3 patch_tweak.py Tweak.xm
+      - name: Save clean source
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tweak-clean
+          path: Tweak.xm
       - name: Build
         run: gmake FINALPACKAGE=1
       - name: Collect dylib

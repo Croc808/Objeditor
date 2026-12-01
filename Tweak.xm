@@ -1,5 +1,15 @@
-// ObjEditor v18.4 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.5 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v18.5: Three bug fixes.
+//   1) Telekill/Silent aim "other players" detection was checking the object's OWN class name is exactly "PlayerBehavior" (ObjIs). If a
+//      remote/networked player uses a subclass of PlayerBehavior, that check silently failed and nothing was ever found. It now walks the
+//      whole class hierarchy (KindOf), same as the ammo-scan code already did, so a subclass still counts as a player.
+//   2) IL2LiveBehavioursEx(activeOnly=YES) (used to find other players) only called FindObjectsOfType, which skips an object whose
+//      GameObject or component is temporarily inactive (e.g. culled while off-screen). It now falls back to FindObjectsOfTypeAll when the
+//      active-only scan finds nothing, so a briefly-inactive remote player is still found.
+//   3) Set Name: IL2LobbyRename had an extra condition that blocked forcing a known own-name field (LobbyName / curNickName / PlayerNick /
+//      FloatingPlayerName) whenever that field currently held an empty string - which is exactly the state those fields start in before
+//      any name has been shown. That extra check is removed: a forced field is now always overwritten regardless of its current value.
 // v18.4: (names below were taken from the IPA's global-metadata.dat: isShooting / _isShooting / isShootHold, PhotonNetwork.playerName,
 //   LobbyName, curNickName, PlayerNick, FloatingPlayerName, keyName.)
 //   SILENT AIM now kills enemies AND other players inside the radius slider, automatically, every 0.2 s (no shooting needed). Players are
@@ -886,6 +896,9 @@ static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
+static BOOL KindOf(void *o, const char *nm);   // v18.5: walks the whole il2cpp class hierarchy by name (defined in the ammo-scan section
+                                                // further down); forward-declared so Silent Aim / Telekill / Set Name can use it to
+                                                // recognize a subclassed PlayerBehavior, not just an exact class-name match.
 static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
@@ -949,7 +962,9 @@ static void SetAllRenderers(void *p, BOOL vis) {
 }
 // Every live MonoBehaviour-derived object in the game right now (lobby UI included), via the real UnityEngine.Object.FindObjectsOfType(Type)
 // (falling back to Resources.FindObjectsOfTypeAll, which also catches inactive objects). Returns the count; *arr is the managed array.
-// activeOnly = YES uses ONLY FindObjectsOfType (active scene objects, never prefabs/assets) - used to find players / live weapons.
+// activeOnly = YES prefers FindObjectsOfType (active scene objects, never prefabs/assets) - used to find players / live weapons - but
+// v18.5: if that active-only scan finds nothing, it falls back to FindObjectsOfTypeAll anyway, so a remote player whose component or
+// GameObject is briefly disabled (e.g. culled off-screen) is still found rather than silently missed.
 static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     *arr = NULL; if (!IL2Ready()) return 0;
     static void *mbType, *objKlass, *resKlass, *findM, *findAllM; static BOOL tried;
@@ -967,6 +982,7 @@ static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     void *exc = NULL; void *ret = NULL; void *args[1] = { mbType };
     if (!activeOnly && findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }
     if (!ret && findM) { exc = NULL; ret = gIL2.runtime_invoke(findM, NULL, args, &exc); if (exc) ret = NULL; }
+    if (!ret && activeOnly && findAllM) { exc = NULL; ret = gIL2.runtime_invoke(findAllM, NULL, args, &exc); if (exc) ret = NULL; }   // v18.5 fallback
     if (!ret) return 0;
     long long len = 0;
     if (!SafeRead((char *)ret + 0x18, &len, 8) || len <= 0 || len > 20000) return 0;
@@ -1038,7 +1054,8 @@ static BOOL IsForcedNameField(const char *fn) {
     return NO;
 }
 // Replaces every string field on every live MonoBehaviour that currently equals one of `olds` with `newName` (and forces the known
-// own-name fields above), then calls the object's own set_text/set_value/SetName setter so the UI actually redraws. Also reads get_text
+// own-name fields above, v18.5: regardless of what they currently hold - even an empty string, which is how they start before any name
+// has ever been shown), then calls the object's own set_text/set_value/SetName setter so the UI actually redraws. Also reads get_text
 // on every object that has one (UI Text / NGUI UILabel) and rewrites it through set_text if it shows an old name. Other players' own
 // PlayerBehavior objects are skipped by the forced pass so their names are not touched.
 static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
@@ -1050,14 +1067,13 @@ static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
     for (long long i = 0; i < n; i++) {
         void *o = ArrAt(arr, i); if (!o) continue;
         __block BOOL any = NO;
-        BOOL remotePlayer = (o != myp) && ObjIs(o, "PlayerBehavior");
+        BOOL remotePlayer = (o != myp) && KindOf(o, "PlayerBehavior");   // v18.5: hierarchy-aware, catches a subclassed remote player too
         IL2EachStringField(o, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
             NSString *cur = ReadMStr(sp);
             BOOL forced = fn && !remotePlayer && IsForcedNameField(fn);
             BOOL matched = cur.length && [olds containsObject:cur];
-            if (!matched && !forced) return;
-            if (!cur.length && !matched) return;
-            if ([cur isEqualToString:newName]) return;
+            if (!forced && !matched) return;                         // v18.5: not a known old name and not a forced own-name field - leave it
+            if (cur.length && [cur isEqualToString:newName]) return;  // already set to the new name
             *(void **)((char *)obj + off) = ns; hits++; any = YES;
             NSString *f = fn ? [NSString stringWithUTF8String:fn] : @"";
             const char *setter = NULL;
@@ -1198,7 +1214,9 @@ static void JetTick(void) {
 // ===================== SILENT AIM (kills enemies AND players) + TELEKILL (pulls them in front of you) =====================
 // Both work on the same two sets of targets:
 //   * mission enemies: colliders whose name starts with "enemy" or "collidepoint" (the same objects Tp to enemy uses), and
-//   * other players: every live PlayerBehavior that is not you (active scene objects, found through il2cpp reflection).
+//   * other players: every live PlayerBehavior-derived object that is not you (active scene objects, found through il2cpp reflection;
+//     v18.5: KindOf walks the class hierarchy, so a subclass of PlayerBehavior still counts, and the live-object scan now falls back to
+//     every object - inactive included - if the active-only scan finds nothing).
 // A target's "object" is its root Transform (Transform.get_root). Your own root is never touched. Local view only.
 static BOOL gSilent; static float gSilentR = 50.f; static int gSilentKills;
 static void *TransformRoot(void *t) {
@@ -1242,7 +1260,7 @@ static int KillInRadiusEx(float R, BOOL players) {
         void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
-            if (!o || o == p || !ObjIs(o, "PlayerBehavior")) continue;
+            if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;   // v18.5: KindOf, not a strict exact-class match
             void *ot = GetTransform(o); if (!ot || ot == pt) continue;
             V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
             if (dx*dx + dy*dy + dz*dz > r2) continue;
@@ -1301,7 +1319,7 @@ static void TelekillScan(void) {
         void *parr = NULL; long long pn = IL2LiveBehavioursEx(&parr, YES);
         for (long long i = 0; i < pn && parr; i++) {
             void *o = ArrAt(parr, i);
-            if (!o || o == p || !ObjIs(o, "PlayerBehavior")) continue;
+            if (!o || o == p || !KindOf(o, "PlayerBehavior")) continue;   // v18.5: KindOf, not a strict exact-class match
             void *ot = GetTransform(o); if (!ot || ot == pt) continue;
             V3 op = GetPos(ot); float dx = op.x - pp.x, dy = op.y - pp.y, dz = op.z - pp.z;
             if (dx*dx + dy*dy + dz*dz > r2) continue;

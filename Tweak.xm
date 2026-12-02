@@ -1,5 +1,8 @@
-// ObjEditor v18.6 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.7 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v18.7: NAME. The Set name box now acts like the game's own name box: it finds the live NGUI UIInput showing your old name, sets the new text and
+//   calls its own Submit(). It also sets PhotonNetwork.player.name so other players in the room get it. Colour codes use NGUI markup
+//   [RRGGBB]text[-]; new buttons add rainbow / fire / ice colours per letter, or remove them. ReadMStr now reads up to 2047 characters.
 // v18.6: Three changes.
 //   1) STEAL CARS / ENTER NEAREST CAR: no longer depends on the game having already filled PlayerBehavior.nearestCar. FindNearestCar() scans
 //      every live CarBehavior (subclasses included, via KindOf) within 12 m, writes it into nearestCar AND carIWantGet, then (for the button)
@@ -152,9 +155,10 @@ static NSString *NameOf(void *go) {
     if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len <= 0 || len > 40 || !SafeRead((char *)s + 0x14, b, len * 2)) return @"?";
     return [NSString stringWithCharacters:b length:len];
 }
+// v18.7: buffer raised from 256 to 2048 so long colour-coded names can be read back.
 static NSString *ReadMStr(void *s) {
-    int len = 0; unichar b[256];
-    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 255) return nil;
+    int len = 0; unichar b[2048];
+    if (!s || !SafeRead((char *)s + 0x10, &len, 4) || len < 0 || len > 2047) return nil;
     if (len == 0) return @"";
     if (!SafeRead((char *)s + 0x14, b, len * 2)) return nil;
     return [NSString stringWithCharacters:b length:len];
@@ -1106,6 +1110,86 @@ static int IL2LobbyRename(NSSet *olds, NSString *newName, int *objs) {
     return hits;
 }
 
+// ===================== v18.7 NAME: colours, real name box, Photon player =====================
+// The game uses NGUI labels, so colour codes are [RRGGBB]text[-] (e.g. [FF0000]Red[-][00FF00]Green[-]).
+static NSString *NameStripTags(NSString *s) {
+    static NSRegularExpression *re;
+    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"\\[([0-9A-Fa-f]{6}|-|/?[bBiIuUsS])\\]" options:0 error:nil];
+    return [re stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+}
+static unsigned NameLerp(const unsigned *p, int n, float t) {
+    t = MIN(MAX(t, 0.f), 1.f); float x = t * (n - 1); int i = (int)x; if (i >= n - 1) return p[n - 1];
+    float f = x - i; unsigned a = p[i], b = p[i + 1]; unsigned r = 0;
+    for (int sh = 16; sh >= 0; sh -= 8) r |= (unsigned)(((a >> sh) & 255) * (1 - f) + ((b >> sh) & 255) * f) << sh;
+    return r;
+}
+// style 0 = rainbow, 1 = fire, 2 = ice. One [RRGGBB] tag per visible character, closed with [-].
+static NSString *NameColorize(NSString *text, int style) {
+    NSString *plain = NameStripTags(text);
+    static const unsigned fire[] = { 0xFF1E00, 0xFF6A00, 0xFFC400 }, ice[] = { 0x00E5FF, 0x2979FF, 0xB052FF };
+    NSMutableArray *chars = [NSMutableArray array];
+    [plain enumerateSubstringsInRange:NSMakeRange(0, plain.length) options:NSStringEnumerationByComposedCharacterSequences
+                           usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) { [chars addObject:sub]; }];
+    NSMutableString *out = [NSMutableString string]; int n = (int)chars.count;
+    for (int k = 0; k < n; k++) {
+        NSString *ch = chars[k];
+        if ([ch isEqualToString:@" "]) { [out appendString:ch]; continue; }
+        float t = n > 1 ? (float)k / (n - 1) : 0.f; unsigned c;
+        if (style == 0) {
+            CGFloat r = 0, g = 0, b = 0, a = 0; [[UIColor colorWithHue:t * 0.85 saturation:1 brightness:1 alpha:1] getRed:&r green:&g blue:&b alpha:&a];
+            c = ((unsigned)(r * 255) << 16) | ((unsigned)(g * 255) << 8) | (unsigned)(b * 255);
+        } else c = style == 1 ? NameLerp(fire, 3, t) : NameLerp(ice, 3, t);
+        [out appendFormat:@"[%06X]%@", c & 0xFFFFFF, ch];
+    }
+    [out appendString:@"[-]"];
+    return out;
+}
+// Sets the LOCAL PhotonPlayer's name (PhotonNetwork.player.name). Photon sends this to everyone in the room.
+static BOOL IL2SetPhotonPlayerName(NSString *n) {
+    if (!IL2Ready() || !n.length) return NO;
+    const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
+    static const char *setters[3] = { "set_name", "set_NickName", "set_nickName" };
+    for (int i = 0; i < 2; i++) {
+        void *img = IL2Image(asms[i]); if (!img) continue;
+        void *k = gIL2.class_from_name(img, "", "PhotonNetwork"); if (!k) continue;
+        void *gp = IL2FindMethod(k, "get_player", 0); if (!gp) continue;
+        void *exc = NULL; void *pl = gIL2.runtime_invoke(gp, NULL, NULL, &exc);
+        if (exc || !pl) continue;
+        void *pk = gIL2.object_get_class(pl); void *ns = gIL2.string_new(n.UTF8String); if (!pk || !ns) continue;
+        for (int s = 0; s < 3; s++) {
+            void *m = IL2MethodUp(pk, setters[s], 1); if (!m) continue;
+            void *args[1] = { ns }; exc = NULL; gIL2.runtime_invoke(m, pl, args, &exc);
+            if (!exc) return YES;
+        }
+    }
+    return NO;
+}
+// Does what typing in the game's own name box and pressing Enter does: finds the live NGUI UIInput whose text is one of your old names,
+// sets its value to the new name and calls its own Submit(), so the game's own handler (save + send to server/Photon) runs.
+// MUST run BEFORE IL2LobbyRename (that function would already change the box text, and then nothing would match).
+static int IL2SubmitNameInputs(NSSet *olds, NSString *newName) {
+    if (!IL2Ready() || !olds.count) return 0;
+    void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return 0;
+    void *ns = gIL2.string_new(newName.UTF8String); if (!ns) return 0;
+    int done = 0;
+    for (long long i = 0; i < n; i++) {
+        void *o = ArrAt(arr, i); if (!o || !KindOf(o, "UIInput")) continue;
+        void *kc = gIL2.object_get_class(o);
+        void *gv = IL2MethodUp(kc, "get_value", 0); if (!gv) gv = IL2MethodUp(kc, "get_text", 0);
+        void *sv = IL2MethodUp(kc, "set_value", 1); if (!sv) sv = IL2MethodUp(kc, "set_text", 1);
+        if (!gv || !sv) continue;
+        void *exc = NULL; void *cur = gIL2.runtime_invoke(gv, o, NULL, &exc);
+        NSString *cs = exc ? nil : ReadMStr(cur);
+        if (!cs.length || ![olds containsObject:cs]) continue;      // only the name box, never other text boxes
+        void *args[1] = { ns }; exc = NULL; gIL2.runtime_invoke(sv, o, args, &exc);
+        if (exc) continue;
+        void *sub = IL2MethodUp(kc, "Submit", 0);
+        if (sub) { exc = NULL; gIL2.runtime_invoke(sub, o, NULL, &exc); }
+        done++;
+    }
+    return done;
+}
+
 // ===================== INFINITE JETPACK (v18.0 rewrite) =====================
 // 1) Find the JetpackBehavior: on the ThirdPersonController, then anywhere in the PlayerBehavior, then (6.5.6) among every live
 //    MonoBehaviour through il2cpp reflection (rate-limited to once a second while nothing is found).
@@ -1323,11 +1407,11 @@ static void WriteKeyName(NSString *n) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setObject:n forKey:@"keyName"]; [d setObject:n forKey:@"oe_name"]; [d synchronize];
 }
-// 4.4.1: direct field write (unchanged). 6.5.6: pushes the name through PlayerPrefs / Photon (IL2PushName), calls the game's own setName()
-// for the in-mission label (when a player exists), and runs IL2LobbyRename (real il2cpp reflection, see above) to overwrite every live
-// script's matching string field, the known own-name fields and the UI labels - this is what updates the lobby, with or without a
-// mission running, and has no character limit at all. gOldNames (declared near the top) holds every old name it must look for.
-// v18.6: this is NOT called on a timer any more. It runs when you tap Set name, once when a new player object appears, and once after login.
+// 4.4.1: direct field write (unchanged). 6.5.6 (v18.7): pushes the name through PlayerPrefs (IL2PushName), sets PhotonNetwork.player.name so other
+// players get it, calls the game's own setName() for the in-mission label (when a player exists), acts like typing in the game's NGUI name box
+// (IL2SubmitNameInputs, BEFORE the rename scan), then runs IL2LobbyRename (real il2cpp reflection) to overwrite every live script's matching
+// string field, the known own-name fields and the UI labels. gOldNames (declared near the top) holds every old name it must look for.
+// This is NOT called on a timer. It runs when you tap Set name, once when a new player object appears, and once after login.
 static NSString *SetNick(NSString *n) {
     if (gVer == 441) {
         void *p = MyPlayer(); if (!p) return @"no player yet";
@@ -1336,17 +1420,20 @@ static NSString *SetNick(NSString *n) {
     }
     // gVer == 656
     if (!gOldNames) gOldNames = [NSMutableSet set];
-    IL2PushName(n);
+    IL2PushName(n);                                   // PlayerPrefs keyName (+ Photon if the property setters exist)
+    BOOL net = IL2SetPhotonPlayerName(n);              // v18.7: PhotonNetwork.player.name -> other players see it
     void *p = MyPlayer();
     if (p && gSetNameAddr) {
         void *s = FakeStr(n);
-        if (s) ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL);
+        if (s) ((void (*)(void *, void *, void *))G(gSetNameAddr))(p, s, NULL);   // the game's own PlayerBehavior.setName
     }
     NSMutableSet *olds = [gOldNames mutableCopy]; [olds removeObject:n];
+    int boxes = IL2SubmitNameInputs(olds, n);          // v18.7: acts like typing in the game's name box + Enter (BEFORE the rename scan)
     int objs = 0; int hits = IL2LobbyRename(olds, n, &objs);
     [gOldNames addObject:n];
-    if (hits > 0) return nil;   // lobby (and anything else showing the name) was found and overwritten
-    if (hits == 0) return @"name saved, but no on-screen text currently shows an old name to replace - open the lobby/profile screen and tap Set name again";
+    if (boxes > 0 || hits > 0) return nil;
+    if (hits == 0) return net ? @"sent to Photon, but no name box/label showing an old name was found - open the profile/name screen and tap Set name again"
+                              : @"name saved, but no name box/label showing an old name was found - open the profile/name screen and tap Set name again";
     return p ? @"applied to your live player; the lobby text scan isn't available on this build" : @"no player yet, and the lobby text scan isn't available on this build";
 }
 
@@ -2095,6 +2182,11 @@ static void FloatBtn(int which, BOOL on) {
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
+    // v18.7: colour helpers for the name box (fill the box, then tap Set name)
+    [self action:@"Name colours: rainbow (fills the box, then tap Set name)" pg:0 act:^{ [me nameColor:0]; }];
+    [self action:@"Name colours: fire" pg:0 act:^{ [me nameColor:1]; }];
+    [self action:@"Name colours: ice" pg:0 act:^{ [me nameColor:2]; }];
+    [self action:@"Name colours: remove" pg:0 act:^{ [me nameColor:3]; }];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
@@ -2383,8 +2475,8 @@ static void FloatBtn(int which, BOOL on) {
 }
 - (void)nameRowPg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Set name (no character limit) - your own screen only, set once";
-    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv addSubview:l]; [_texts addObject:l];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Set name - colours like [FF0000]Red[-] work, same as the in-game box";
+    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; [sv addSubview:l]; [_texts addObject:l];
     UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(0, y + 18, _cw - 96, 30)];
     tf.layer.cornerRadius = 8; tf.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]; tf.placeholder = @"type a name";
     tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)]; tf.leftViewMode = UITextFieldViewModeAlways;
@@ -2488,6 +2580,13 @@ static void FloatBtn(int which, BOOL on) {
     CGPoint p = [g translationInView:self.superview];
     self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
     [g setTranslation:CGPointZero inView:self.superview];
+}
+// v18.7: fills the name box with per-letter NGUI colour tags (style 0 rainbow, 1 fire, 2 ice) or removes them (3). Then tap Set name.
+- (void)nameColor:(int)style {
+    NSString *t = _nameTf.text ?: @"";
+    if (!NameStripTags(t).length) { [self setInfo:@"Type a name first"]; return; }
+    _nameTf.text = style == 3 ? NameStripTags(t) : NameColorize(t, style);
+    [self setInfo:style == 3 ? @"Colours removed" : @"Colours added - tap Set name to apply"];
 }
 - (void)nameApply {
     NSString *n = [_nameTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; [self endEditing:YES];

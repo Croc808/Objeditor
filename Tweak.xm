@@ -1793,7 +1793,6 @@ static NSString *SetNick(NSString *n) {
     NSMutableSet *olds = [gOldNames mutableCopy]; [olds removeObject:n];
     NSMutableString *rep = [NSMutableString string];
     int ui = IL2NameUIPass(olds, n, rep, YES);         // v18.8: learns what the lobby labels show, rewrites them, submits name inputs
-    int st = IL2StaticNameScan(olds, n, rep, NO);      // v18.8: static name fields
     BOOL rpc = IL2SendNameRPC(n);                      // v18.8: other players run setName on their copy of you
     int deep = 0;
     if (p) { void *nsd = gIL2.string_new(n.UTF8String); deep = IL2DeepWalk(p, olds, nsd, rep, NO, 3); }   // v19.0: every copy reachable from your player

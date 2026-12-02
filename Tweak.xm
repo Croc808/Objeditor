@@ -1,5 +1,8 @@
-// ObjEditor v18.8 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v18.9 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v18.9: NAME. (1) IL2Image tries "Name" and "Name.dll" and derives images from your player's class chain; (2) live-object search no longer gives up forever after one failed try;
+//   (3) the PhotonView/owner is found from a field on your PlayerBehavior (no PhotonNetwork lookup needed) and its name is set; (4) the setName RPC no longer depends on the
+//   static-field API (not exported in this binary); (5) diagnostics print the class chain, assembly names and the game's own Nick value.
 // v18.8: NAME, deeper methods: UI label/input pass that learns what the lobby shows, static-field pass, PhotonView RPC setName, Name diagnostics button.
 // v18.7: NAME. The Set name box now acts like the game's own name box: it finds the live NGUI UIInput showing your old name, sets the new text and
 //   calls its own Submit(). It also sets PhotonNetwork.player.name so other players in the room get it. Colour codes use NGUI markup
@@ -933,9 +936,21 @@ static BOOL IL2Ready(void) {
     gIL2.ok = ok; return ok;
 }
 static void *IL2Image(const char *asmName) {
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithUTF8String:asmName];
+    NSValue *cv = cache[key]; if (cv) return cv.pointerValue;
     void *dom = gIL2.domain_get(); if (!dom) return NULL;
-    void *asm_ = gIL2.domain_assembly_open(dom, asmName); if (!asm_) return NULL;
-    return gIL2.assembly_get_image(asm_);
+    void *img = NULL; char dll[160]; snprintf(dll, sizeof dll, "%s.dll", asmName);
+    const char *tries[2] = { asmName, dll };
+    for (int i = 0; i < 2 && !img; i++) { void *a = gIL2.domain_assembly_open(dom, tries[i]); if (a) img = gIL2.assembly_get_image(a); }
+    if (!img) {   // fall back to the image of a class in your player's inheritance chain whose assembly name matches
+        static const char *(*cgan)(void *); static void *(*cgi)(void *); static BOOL ld;
+        if (!ld) { ld = YES; *(void **)&cgan = dlsym(RTLD_DEFAULT, "il2cpp_class_get_assemblyname"); *(void **)&cgi = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image"); }
+        void *pl = MyPlayer();
+        if (pl && cgan && cgi) for (void *k = gIL2.object_get_class(pl); k && !img; k = gIL2.class_get_parent(k)) { const char *an = cgan(k); if (an && strstr(an, asmName)) img = cgi(k); }
+    }
+    if (img) cache[key] = [NSValue valueWithPointer:img];
+    return img;
 }
 static void *IL2FindMethod(void *klass, const char *name, int paramCount) {
     void *it = NULL, *m;
@@ -971,9 +986,9 @@ static void SetAllRenderers(void *p, BOOL vis) {
 // v18.5: if that active-only scan finds nothing, it falls back to FindObjectsOfTypeAll anyway.
 static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     *arr = NULL; if (!IL2Ready()) return 0;
-    static void *mbType, *objKlass, *resKlass, *findM, *findAllM; static BOOL tried;
-    if (!tried) {
-        tried = YES;
+    static void *mbType, *objKlass, *resKlass, *findM, *findAllM; static CFAbsoluteTime lastTry;
+    if (!mbType && CFAbsoluteTimeGetCurrent() - lastTry > 2.0) {   // v18.9: retry every 2 s until it works (used to give up forever after one failure)
+        lastTry = CFAbsoluteTimeGetCurrent();
         void *imgUE = IL2Image("UnityEngine"); if (!imgUE) imgUE = IL2Image("UnityEngine.CoreModule");
         void *mbKlass = imgUE ? gIL2.class_from_name(imgUE, "UnityEngine", "MonoBehaviour") : NULL;
         if (mbKlass) { void *ty = gIL2.class_get_type(mbKlass); if (ty) mbType = gIL2.type_get_object(ty); }
@@ -1145,25 +1160,61 @@ static NSString *NameColorize(NSString *text, int style) {
     [out appendString:@"[-]"];
     return out;
 }
-// Sets the LOCAL PhotonPlayer's name (PhotonNetwork.player.name). Photon sends this to everyone in the room.
-static BOOL IL2SetPhotonPlayerName(NSString *n) {
-    if (!IL2Ready() || !n.length) return NO;
-    const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
-    static const char *setters[3] = { "set_name", "set_NickName", "set_nickName" };
-    for (int i = 0; i < 2; i++) {
-        void *img = IL2Image(asms[i]); if (!img) continue;
-        void *k = gIL2.class_from_name(img, "", "PhotonNetwork"); if (!k) continue;
-        void *gp = IL2FindMethod(k, "get_player", 0); if (!gp) continue;
-        void *exc = NULL; void *pl = gIL2.runtime_invoke(gp, NULL, NULL, &exc);
-        if (exc || !pl) continue;
-        void *pk = gIL2.object_get_class(pl); void *ns = gIL2.string_new(n.UTF8String); if (!pk || !ns) continue;
-        for (int s = 0; s < 3; s++) {
-            void *m = IL2MethodUp(pk, setters[s], 1); if (!m) continue;
-            void *args[1] = { ns }; exc = NULL; gIL2.runtime_invoke(m, pl, args, &exc);
-            if (!exc) return YES;
+// v18.9: finds an object stored in a field of o whose class (or a parent) is named cls, e.g. the PhotonView cached on your PlayerBehavior.
+static void *IL2FieldObjOfKind(void *o, const char *cls) {
+    void *k = gIL2.object_get_class(o);
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 18) continue;   // 18 = class
+            size_t off = gIL2.field_get_offset(fi); void *v = NULL;
+            if (!off || off > 4096 || !SafeRead((char *)o + off, &v, 8) || !v || (uintptr_t)v < 0x100000000ULL) continue;
+            if (KindOf(v, cls)) return v;
         }
     }
+    return NULL;
+}
+static void *IL2PhotonViewOfPlayer(void *p) { return (p && IL2Ready()) ? IL2FieldObjOfKind(p, "PhotonView") : NULL; }
+static BOOL IL2SetNameOnPlayerObj(void *pl, NSString *n) {
+    static const char *setters[3] = { "set_name", "set_NickName", "set_nickName" };
+    void *pk = gIL2.object_get_class(pl); void *ns = gIL2.string_new(n.UTF8String); if (!pk || !ns) return NO;
+    for (int s = 0; s < 3; s++) {
+        void *m = IL2MethodUp(pk, setters[s], 1); if (!m) continue;
+        void *args[1] = { ns }, *exc = NULL; gIL2.runtime_invoke(m, pl, args, &exc);
+        if (!exc) return YES;
+    }
     return NO;
+}
+// Sets the LOCAL PhotonPlayer's name. Photon sends it to everyone in the room. Two routes:
+//  A) your PlayerBehavior's PhotonView (found from a field) -> get_owner -> PhotonPlayer.set_name (needs a running match)
+//  B) the PhotonNetwork class (assembly looked up by name, and through the PhotonView's own image) -> get_player -> set_name, plus set_playerName
+static BOOL IL2SetPhotonPlayerName(NSString *n) {
+    if (!IL2Ready() || !n.length) return NO;
+    static const char *(*cgns)(void *); static void *(*cgi)(void *); static BOOL ld;
+    if (!ld) { ld = YES; *(void **)&cgns = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace"); *(void **)&cgi = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image"); }
+    BOOL ok = NO; void *pv = NULL; void *p = MyPlayer();
+    if (p) pv = IL2PhotonViewOfPlayer(p);
+    if (pv) {
+        void *go = IL2MethodUp(gIL2.object_get_class(pv), "get_owner", 0);
+        if (go) { void *exc = NULL; void *pl = gIL2.runtime_invoke(go, pv, NULL, &exc); if (!exc && pl && IL2SetNameOnPlayerObj(pl, n)) ok = YES; }
+    }
+    void *imgs[3] = { NULL, NULL, NULL }; const char *nss[2] = { "", NULL };
+    if (pv && cgi) { void *pk = gIL2.object_get_class(pv); imgs[0] = cgi(pk); if (cgns) nss[1] = cgns(pk); }
+    imgs[1] = IL2Image("Assembly-CSharp-firstpass"); imgs[2] = IL2Image("Assembly-CSharp");
+    for (int i = 0; i < 3 && !ok; i++) {
+        if (!imgs[i]) continue;
+        for (int j = 0; j < 2; j++) {
+            if (!nss[j]) continue;
+            void *k = gIL2.class_from_name(imgs[i], nss[j], "PhotonNetwork"); if (!k) continue;
+            void *gp = IL2FindMethod(k, "get_player", 0);
+            if (gp) { void *exc = NULL; void *pl = gIL2.runtime_invoke(gp, NULL, NULL, &exc); if (!exc && pl && IL2SetNameOnPlayerObj(pl, n)) ok = YES; }
+            void *sp = IL2FindMethod(k, "set_playerName", 1);
+            if (sp) { void *args[1] = { gIL2.string_new(n.UTF8String) }, *exc = NULL; gIL2.runtime_invoke(sp, NULL, args, &exc); if (!exc) ok = YES; }
+            if (ok) break;
+        }
+    }
+    return ok;
 }
 // Does what typing in the game's own name box and pressing Enter does: finds the live NGUI UIInput whose text is one of your old names,
 // sets its value to the new name and calls its own Submit(), so the game's own handler (save + send to server/Photon) runs.
@@ -1203,6 +1254,7 @@ static NSString *gNameStatus;
 typedef struct { unsigned long (*image_get_class_count)(void *); void *(*image_get_class)(void *, unsigned long);
     void (*field_static_get_value)(void *, void *); void (*field_static_set_value)(void *, void *);
     void *(*array_new)(void *, unsigned long); void *(*get_corlib)(void); void *(*method_get_param)(void *, unsigned);
+    const char *(*class_get_namespace)(void *); void *(*class_get_image)(void *);
     BOOL tried, ok; } IL2X;
 static IL2X gX;
 static BOOL IL2XReady(void) {
@@ -1216,7 +1268,9 @@ static BOOL IL2XReady(void) {
     *(void **)&gX.array_new = dlsym(RTLD_DEFAULT, "il2cpp_array_new");
     *(void **)&gX.get_corlib = dlsym(RTLD_DEFAULT, "il2cpp_get_corlib");
     *(void **)&gX.method_get_param = dlsym(RTLD_DEFAULT, "il2cpp_method_get_param");
-    gX.ok = gX.image_get_class_count && gX.image_get_class && gX.field_static_get_value && gX.field_static_set_value;
+    *(void **)&gX.class_get_namespace = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
+    *(void **)&gX.class_get_image = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image");
+    gX.ok = gX.array_new && gX.get_corlib && gX.method_get_param;   // v18.9: the static-field functions are NOT exported by this binary, so they are optional
     return gX.ok;
 }
 static BOOL NickishName(const char *s) {
@@ -1279,7 +1333,7 @@ static int IL2NameUIPass(NSMutableSet *olds, NSString *newName, NSMutableString 
 }
 // Static pass. dry = YES only lists what it would change.
 static int IL2StaticNameScan(NSSet *olds, NSString *newName, NSMutableString *rep, BOOL dry) {
-    if (!IL2XReady()) return -1;
+    if (!IL2XReady() || !gX.image_get_class_count || !gX.image_get_class || !gX.field_static_get_value || !gX.field_static_set_value) return -1;   // not exported in this binary
     void *ns = gIL2.string_new(newName.UTF8String); if (!ns) return -1;
     const char *asms[2] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
     int hits = 0;
@@ -1314,8 +1368,8 @@ static int IL2StaticNameScan(NSSet *olds, NSString *newName, NSMutableString *re
 static BOOL IL2SendNameRPC(NSString *n) {
     if (!IL2XReady() || !gX.array_new || !gX.get_corlib || !gX.method_get_param) return NO;
     void *p = MyPlayer(); if (!p) return NO;
-    void *gpv = IL2MethodUp(gIL2.object_get_class(p), "get_photonView", 0); if (!gpv) return NO;
-    void *exc = NULL; void *pv = gIL2.runtime_invoke(gpv, p, NULL, &exc); if (exc || !pv) return NO;
+    void *pv = IL2PhotonViewOfPlayer(p); if (!pv) return NO;
+    void *exc = NULL;
     void *rpc = NULL;
     for (void *k = gIL2.object_get_class(pv); k && !rpc; k = gIL2.class_get_parent(k)) {
         void *it = NULL, *m;
@@ -1348,7 +1402,7 @@ static void DiagMethods(void *k, NSMutableString *s, int depth) {
 static NSString *NameDiagnose(void) {
     NSMutableString *s = [NSMutableString string];
     if (gVer != 656) return @"Name diagnostics: 6.5.6 only";
-    [s appendFormat:@"il2cpp=%d ext=%d photonView-rpc-api=%d | ", IL2Ready(), IL2XReady(), gX.method_get_param != NULL && gX.array_new != NULL && gX.get_corlib != NULL];
+    [s appendFormat:@"il2cpp=%d rpcApi=%d UEimg=%d CSimg=%d FPimg=%d | ", IL2Ready(), IL2XReady(), IL2Image("UnityEngine") != NULL, IL2Image("Assembly-CSharp") != NULL, IL2Image("Assembly-CSharp-firstpass") != NULL];
     if (!IL2Ready()) return [s stringByAppendingString:@"il2cpp API not found: nothing else can work"];
     const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
     for (int i = 0; i < 2; i++) {
@@ -1368,6 +1422,15 @@ static NSString *NameDiagnose(void) {
     }
     void *p = MyPlayer();
     if (p) {
+        {
+            static const char *(*cgan)(void *); if (!cgan) *(void **)&cgan = dlsym(RTLD_DEFAULT, "il2cpp_class_get_assemblyname");
+            [s appendString:@"chain: "];
+            void *ck = gIL2.object_get_class(p);
+            for (int d = 0; ck && d < 6; d++, ck = gIL2.class_get_parent(ck)) [s appendFormat:@"%s@%s ", gIL2.class_get_name(ck), cgan ? cgan(ck) : "?"];
+            void *gn = IL2MethodUp(gIL2.object_get_class(p), "get_Nick", 0); if (!gn) gn = IL2MethodUp(gIL2.object_get_class(p), "get_nick", 0);
+            if (gn) { void *exc = NULL; void *r = gIL2.runtime_invoke(gn, p, NULL, &exc); NSString *nk = exc ? nil : ReadMStr(r); [s appendFormat:@"| game Nick='%@' ", nk ?: @"(not a string)"]; }
+            void *pv = IL2PhotonViewOfPlayer(p); [s appendFormat:@"| PhotonView %@ | ", pv ? @"found" : @"NOT found"];
+        }
         [s appendString:@"PlayerBehavior: "]; DiagMethods(gIL2.object_get_class(p), s, 3);
         IL2EachStringField(p, ^(void *obj, void *k, const char *fn, size_t off, void *sp) {
             if (!fn || !(strcasestr(fn, "nick") || strcasestr(fn, "name"))) return;

@@ -1,5 +1,8 @@
-// ObjEditor v19.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v19.3: (1) props.nickname is HELD on your player every 20 ms (the game rewrote it ~2 s after a one-time overwrite); (2) NSUserDefaults/PlayerPrefs entries holding an old name are rewritten and listed;
+//   (3) BCWServer.playerNameToSync is set and updatePlayerDataRequested raised so the game's own server sync sends the name; (4) Photon / RPC failures now say WHY; diagnostics list old-name copies without
+//   UI labels and the prefs keys that hold names.
 // v19.2: Set name now also deep-walks EVERY live object (lobby included) to overwrite the profile/data copies of your old name (the game copies props.nickname from somewhere at spawn); the Log shows what changed; diagnostics list where old-name copies live.
 // v19.1: CRASH FIX. The deep name walk followed raw pointers (value-type fields, generic structs, array slots) and ran automatically when a match started. Every object it follows is now
 //   validated through a safe class-name read, depth is 2, and the deep walk / Nick read run ONLY when you tap Set name (never automatically at spawn). New button: "Learn the name the lobby shows".
@@ -911,7 +914,8 @@ static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
-static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
+static void NameHoldTick(void);      // v19.3: keeps props.nickname on your name (defined further down)
+static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); NameHoldTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1164,6 +1168,7 @@ static NSString *NameColorize(NSString *text, int style) {
     [out appendString:@"[-]"];
     return out;
 }
+static NSString *gPhWhy, *gRpcWhy;   // v19.3: why the Photon owner / RPC step failed
 // v18.9: finds an object stored in a field of o whose class (or a parent) is named cls, e.g. the PhotonView cached on your PlayerBehavior.
 static void *IL2FieldObjOfKind(void *o, const char *cls) {
     void *k = gIL2.object_get_class(o);
@@ -1200,9 +1205,18 @@ static BOOL IL2SetPhotonPlayerName(NSString *n) {
     if (!ld) { ld = YES; *(void **)&cgns = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace"); *(void **)&cgi = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image"); }
     BOOL ok = NO; void *pv = NULL; void *p = MyPlayer();
     if (p) pv = IL2PhotonViewOfPlayer(p);
-    if (pv) {
+    gPhWhy = nil;
+    if (!pv) gPhWhy = p ? @"no PhotonView field on player" : @"no player yet";
+    else {
         void *go = IL2MethodUp(gIL2.object_get_class(pv), "get_owner", 0);
-        if (go) { void *exc = NULL; void *pl = gIL2.runtime_invoke(go, pv, NULL, &exc); if (!exc && pl && IL2SetNameOnPlayerObj(pl, n)) ok = YES; }
+        if (!go) gPhWhy = @"PhotonView has no get_owner";
+        else {
+            void *exc = NULL; void *pl = gIL2.runtime_invoke(go, pv, NULL, &exc);
+            if (exc) gPhWhy = @"get_owner threw";
+            else if (!pl) gPhWhy = @"owner is null";
+            else if (IL2SetNameOnPlayerObj(pl, n)) ok = YES;
+            else gPhWhy = [NSString stringWithFormat:@"owner class %s has no set_name/NickName", gIL2.class_get_name(gIL2.object_get_class(pl))];
+        }
     }
     void *imgs[3] = { NULL, NULL, NULL }; const char *nss[2] = { "", NULL };
     if (pv && cgi) { void *pk = gIL2.object_get_class(pv); imgs[0] = cgi(pk); if (cgns) nss[1] = cgns(pk); }
@@ -1469,7 +1483,7 @@ static int IL2DeepWalkAll(NSSet *targets, void *ns, NSMutableString *rep, BOOL d
     BOOL (^hit)(void *, NSString *) = ^BOOL(void *slot, NSString *path) {
         void *sp = NULL; if (!SafeRead(slot, &sp, 8) || !DWStr(sp)) return NO;
         NSString *cur = ReadMStr(sp); if (!cur.length || ![targets containsObject:cur]) return NO;
-        if (reported++ < 10) [rep appendFormat:@"%@='%@' | ", path.length > 40 ? [path substringFromIndex:path.length - 40] : path, cur.length > 14 ? [cur substringToIndex:14] : cur];
+        if (![path hasPrefix:@"UILabel"] && ![path hasPrefix:@"UIInput"] && reported++ < 14) [rep appendFormat:@"%@='%@' | ", path.length > 40 ? [path substringFromIndex:path.length - 40] : path, cur.length > 14 ? [cur substringToIndex:14] : cur];
         if (!dry && ns) { *(void **)slot = ns; }
         return YES;
     };
@@ -1523,29 +1537,33 @@ static int IL2DeepWalkAll(NSSet *targets, void *ns, NSMutableString *rep, BOOL d
 
 // Sends PhotonView.RPC("setName", PhotonTargets.Others, name) from your player, so other players run the game's own setName on their copy of you.
 static BOOL IL2SendNameRPC(NSString *n) {
-    if (!IL2XReady() || !gX.array_new || !gX.get_corlib || !gX.method_get_param) return NO;
-    void *p = MyPlayer(); if (!p) return NO;
-    void *pv = IL2PhotonViewOfPlayer(p); if (!pv) return NO;
+    gRpcWhy = nil;
+    if (!IL2XReady() || !gX.array_new || !gX.get_corlib || !gX.method_get_param) { gRpcWhy = @"il2cpp array API missing"; return NO; }
+    void *p = MyPlayer(); if (!p) { gRpcWhy = @"no player"; return NO; }
+    void *pv = IL2PhotonViewOfPlayer(p); if (!pv) { gRpcWhy = @"no PhotonView"; return NO; }
     void *exc = NULL;
-    void *rpc = NULL;
+    void *rpc = NULL; int seen = 0;
     for (void *k = gIL2.object_get_class(pv); k && !rpc; k = gIL2.class_get_parent(k)) {
         void *it = NULL, *m;
         while ((m = gIL2.class_get_methods(k, &it))) {
             const char *mn = gIL2.method_get_name(m);
-            if (!mn || strcmp(mn, "RPC") || gIL2.method_get_param_count(m) != 3) continue;
+            if (!mn || strcmp(mn, "RPC")) continue;
+            seen++;
+            if (gIL2.method_get_param_count(m) != 3) continue;
             void *t1 = gX.method_get_param(m, 1);
             if (t1 && gIL2.type_get_type(t1) == 17) { rpc = m; break; }   // 17 = value type (the PhotonTargets enum), not the PhotonPlayer overload
         }
     }
-    if (!rpc) return NO;
-    void *corlib = gX.get_corlib(); void *ok = corlib ? gIL2.class_from_name(corlib, "System", "Object") : NULL; if (!ok) return NO;
-    void *arr = gX.array_new(ok, 1); if (!arr) return NO;
-    void *sn = gIL2.string_new(n.UTF8String); if (!sn) return NO;
+    if (!rpc) { gRpcWhy = [NSString stringWithFormat:@"no RPC(string,enum,object[]) on PhotonView (%d RPC methods seen)", seen]; return NO; }
+    void *corlib = gX.get_corlib(); void *ok = corlib ? gIL2.class_from_name(corlib, "System", "Object") : NULL; if (!ok) { gRpcWhy = @"System.Object not found"; return NO; }
+    void *arr = gX.array_new(ok, 1); if (!arr) { gRpcWhy = @"array_new failed"; return NO; }
+    void *sn = gIL2.string_new(n.UTF8String); if (!sn) { gRpcWhy = @"string_new failed"; return NO; }
     *(void **)((char *)arr + 0x20) = sn;
     int target = 1;   // PhotonTargets.Others
     void *args[3] = { gIL2.string_new("setName"), &target, arr };
     exc = NULL; gIL2.runtime_invoke(rpc, pv, args, &exc);
-    return exc == NULL;
+    if (exc) { gRpcWhy = @"RPC call threw"; return NO; }
+    return YES;
 }
 static void DiagMethods(void *k, NSMutableString *s, int depth) {
     for (int d = 0; k && d < depth; d++, k = gIL2.class_get_parent(k)) {
@@ -1555,6 +1573,76 @@ static void DiagMethods(void *k, NSMutableString *s, int depth) {
             if (strcasestr(nm, "nick") || strcasestr(nm, "name")) [s appendFormat:@"%s/%u ", nm, gIL2.method_get_param_count(m)];
         }
     }
+}
+// ===================== v19.3 NAME: prefs, server sync, hold =====================
+static int IL2FieldOff(void *o, const char *name, int *ttOut) {
+    void *k = gIL2.object_get_class(o);
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            const char *fn = gIL2.field_get_name(fi); if (!fn || strcmp(fn, name)) continue;
+            void *ty = gIL2.field_get_type(fi); if (ttOut) *ttOut = ty ? gIL2.type_get_type(ty) : 0;
+            return (int)gIL2.field_get_offset(fi);
+        }
+    }
+    return -1;
+}
+// Rewrites every NSUserDefaults/PlayerPrefs STRING whose value is a known old name (whatever its key) and tells Unity's PlayerPrefs too.
+static int PrefsRewrite(NSSet *olds, NSString *n, NSMutableString *rep, BOOL dry) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults; int hits = 0;
+    NSDictionary *all = d.dictionaryRepresentation;
+    void *ue = (!dry && IL2Ready()) ? IL2Image("UnityEngine") : NULL;
+    for (NSString *k in all) {
+        id v = all[k]; if (![v isKindOfClass:NSString.class]) continue;
+        NSString *sv = v; if (![olds containsObject:sv] || [sv isEqualToString:n]) continue;
+        [rep appendFormat:@"pref %@ | ", k.length > 24 ? [k substringToIndex:24] : k];
+        if (dry) continue;
+        [d setObject:n forKey:k]; hits++;
+        if (ue) IL2StaticStr(ue, "UnityEngine", "PlayerPrefs", "SetString", k, n);
+    }
+    if (!dry) [d synchronize];
+    return hits;
+}
+static NSString *PrefsNickKeys(void) {
+    NSMutableString *r = [NSMutableString string]; int c = 0;
+    NSDictionary *all = NSUserDefaults.standardUserDefaults.dictionaryRepresentation;
+    for (NSString *k in all) {
+        id v = all[k]; if (![v isKindOfClass:NSString.class]) continue; NSString *sv = v;
+        BOOL kk = [k rangeOfString:@"nick" options:NSCaseInsensitiveSearch].location != NSNotFound || [k rangeOfString:@"name" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (!kk && ![gOldNames containsObject:sv]) continue;
+        if (c++ >= 8) break;
+        [r appendFormat:@"%@='%@' ", k.length > 22 ? [k substringToIndex:22] : k, sv.length > 14 ? [sv substringToIndex:14] : sv];
+    }
+    return r.length ? r : @"none ";
+}
+// The game's own server sync: BCWServer.playerNameToSync + updatePlayerDataRequested (fields from the IPA metadata).
+static int IL2SyncServerName(NSString *n) {
+    if (!IL2Ready()) return 0;
+    void *arr = NULL; long long cnt = IL2LiveBehaviours(&arr); if (!arr) return 0;
+    void *ns = gIL2.string_new(n.UTF8String); if (!ns) return 0;
+    int done = 0;
+    for (long long i = 0; i < cnt; i++) {
+        void *o = ArrAt(arr, i); if (!DWObj(o) || !KindOf(o, "BCWServer")) continue;
+        int tt = 0, off = IL2FieldOff(o, "playerNameToSync", &tt);
+        if (off > 0 && tt == 14) { *(void **)((char *)o + off) = ns; done++; }
+        int to = 0, ro = IL2FieldOff(o, "updatePlayerDataRequested", &to);
+        if (ro > 0 && to == 2) *(unsigned char *)((char *)o + ro) = 1;
+    }
+    return done;
+}
+// Holds player.props.nickname on your name every 20 ms (offsets cached per object; the string is a never-freed fake string).
+static void NameHoldTick(void) {
+    if (!gName.length || gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) return;
+    static void *cp, *cprops; static int offProps = -1, offNick = -1;
+    if (p != cp) { cp = p; cprops = NULL; offProps = IL2FieldOff(p, "props", NULL); offNick = -1; }
+    if (offProps <= 0) return;
+    void *props = NULL; if (!SafeRead((char *)p + offProps, &props, 8) || !DWObj(props)) return;
+    if (props != cprops) { cprops = props; int tt = 0; offNick = IL2FieldOff(props, "nickname", &tt); if (tt != 14) offNick = -1; }
+    if (offNick <= 0) return;
+    void *cur = NULL; if (!SafeRead((char *)props + offNick, &cur, 8)) return;
+    void *want = FakeStr(gName); if (want && cur != want) *(void **)((char *)props + offNick) = want;
 }
 static NSString *LobbyFindText(NSString *t) {
     if (!IL2Ready()) return @"il2cpp not ready";
@@ -1641,7 +1729,8 @@ static NSString *NameDiagnose(void) {
         if (t.length && [gOldNames containsObject:t] && mt.length < 120) [mt appendFormat:@"%@:'%@' ", NameOf(GOOf(o)), t.length > 14 ? [t substringToIndex:14] : t];
       }
       [s appendFormat:@"live labels %d inputs %d, showing an old name: %@| ", nl, ni, mt.length ? mt : @"none "]; }
-    { NSMutableString *r3 = [NSMutableString string]; IL2DeepWalkAll(gOldNames ?: [NSSet set], NULL, r3, YES, 2, 5000); [s appendFormat:@"old-name copies: %@| ", r3.length ? r3 : @"none found "]; }
+    { NSMutableSet *tg = [gOldNames mutableCopy] ?: [NSMutableSet set]; if (gName.length) [tg removeObject:gName]; NSMutableString *r3 = [NSMutableString string]; IL2DeepWalkAll(tg, NULL, r3, YES, 2, 5000);
+      [s appendFormat:@"old-name copies (non-UI first): %@| prefs: %@| photon why: %@ | rpc why: %@ | ", r3.length ? r3 : @"none found ", PrefsNickKeys(), gPhWhy ?: @"-", gRpcWhy ?: @"-"]; }
     NSMutableString *st = [NSMutableString string];
     IL2StaticNameScan(gOldNames ?: [NSSet set], @"x", st, YES);
     [s appendFormat:@"static nick fields: %@| known old names: %lu", st.length ? st : @"none ", (unsigned long)gOldNames.count];
@@ -1889,6 +1978,8 @@ static NSString *SetNick(NSString *n) {
     NSMutableSet *olds = [gOldNames mutableCopy]; [olds removeObject:n];
     NSMutableString *rep = [NSMutableString string];
     int ui = IL2NameUIPass(olds, n, rep, YES);         // v18.8: learns what the lobby labels show, rewrites them, submits name inputs
+    int pr = 0, sv = 0;
+    if (gNameManual) { pr = PrefsRewrite(olds, n, rep, NO); sv = IL2SyncServerName(n); }   // v19.3: saved copies + the game's own server sync
     BOOL rpc = IL2SendNameRPC(n);                      // v18.8: other players run setName on their copy of you
     int deep = 0;
     if (p && gNameManual) { void *nsd = gIL2.string_new(n.UTF8String); deep = IL2DeepWalk(p, olds, nsd, rep, NO, 2); }
@@ -1896,10 +1987,10 @@ static NSString *SetNick(NSString *n) {
     int objs = 0; int hits = IL2LobbyRename(olds, n, &objs);
     [gOldNames addObject:n]; OldNamesSave();
     NSString *nick1 = (p && gNameManual) ? IL2GameNick(p) : nil;
-    gNameStatus = [NSString stringWithFormat:@"UI %d | deep %d | fields %d | Photon %@ | RPC %@%@", MAX(ui, 0), deep, MAX(hits, 0), net ? @"ok" : @"no", rpc ? @"sent" : @"no",
+    gNameStatus = [NSString stringWithFormat:@"UI %d | deep %d | prefs %d | server %d | fields %d | Photon %@ | RPC %@%@", MAX(ui, 0), deep, pr, sv, MAX(hits, 0), net ? @"ok" : [NSString stringWithFormat:@"no(%@)", gPhWhy ?: @"?"], rpc ? @"sent" : [NSString stringWithFormat:@"no(%@)", gRpcWhy ?: @"?"],
                    (p && gNameManual) ? [NSString stringWithFormat:@" | game Nick now '%@'", nick1.length > 18 ? [nick1 substringToIndex:18] : nick1] : @""];
     gNameRep = [rep copy];
-    if (ui > 0 || deep > 0 || hits > 0) return nil;
+    if (ui > 0 || deep > 0 || hits > 0 || pr > 0 || sv > 0) return nil;
     return @"nothing showing an old name was found - open the lobby/profile screen, tap Set name again, then run Name diagnostics";
 }
 

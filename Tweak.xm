@@ -515,7 +515,7 @@ static void LockRespawnTick(void) {
 #define SPEED_CAP 1000.f  // never push beyond this many m/s
 #define JUMP_BASE 7.0f    // m/s of upward speed per 1.0 of the car jump multiplier (JUMP button)
 static BOOL gCarJumpOn, gCarSpeedOn, gSteal; static float gCarJumpMult = 1.f, gCarSpeedMult = 1.f;
-static BOOL gNitroOn, gNitroHeld; static float gNitroAccel = 40.f;
+static BOOL gNitroOn, gNitroHeld; static float gNitroAccel __attribute__((unused)) = 40.f;
 static BOOL gInfNitro; static float gNitroMult = 1.f;
 static BOOL SaneF(float v) { return v == v && fabsf(v) > 0.001f && fabsf(v) < 1e6f; }
 static BOOL RdF(void *b, int off, float *o) { return b && SafeRead((char *)b + off, o, 4) && SaneF(*o); }
@@ -2029,7 +2029,7 @@ static UIButton *MakeFloat(const char *b64, CGFloat fx, CGFloat fy, CGFloat fr, 
     [gWin addSubview:bt]; return bt;
 }
 // which: 0 = NITRO, 1 = JUMP, 2 = DRIFT
-static void FloatBtn(int which, BOOL on) {
+static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     if (!on) {
         if (which == 0) { [gNitroBtn removeFromSuperview]; gNitroBtn = nil; gNitroHeld = NO; }
         else if (which == 1) { [gJumpBtn removeFromSuperview]; gJumpBtn = nil; }

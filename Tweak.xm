@@ -516,6 +516,7 @@ static void LockRespawnTick(void) {
 #define JUMP_BASE 7.0f    // m/s of upward speed per 1.0 of the car jump multiplier (JUMP button)
 static BOOL gCarJumpOn, gCarSpeedOn, gSteal; static float gCarJumpMult = 1.f, gCarSpeedMult = 1.f;
 static BOOL gNitroOn, gNitroHeld; static float gNitroAccel = 40.f;
+static BOOL gInfNitro; static float gNitroMult = 1.f;
 static BOOL SaneF(float v) { return v == v && fabsf(v) > 0.001f && fabsf(v) < 1e6f; }
 static BOOL RdF(void *b, int off, float *o) { return b && SafeRead((char *)b + off, o, 4) && SaneF(*o); }
 static void WrF(void *b, int off, float v) { float t; if (b && SafeRead((char *)b + off, &t, 4)) *(float *)((char *)b + off) = v; }
@@ -624,12 +625,23 @@ static void CarModsTick(void) {
 }
 // Nitro: while the on-screen NITRO button is held, push the car forward with the nitro power (m/s^2).
 static void NitroTick(void) {
-    if (!gNitroOn || !gNitroHeld || !PhysOK()) return;
-    void *c = CurCar(); if (!c) return;
-    void *r = RccOf(c); void *rb = RigOf(r); V3 vel = {0}, fw;
-    if (!rb || !RigVel(rb, &vel) || !CarFwd(c, &fw)) return;
-    if (sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z) >= SPEED_CAP) return;
-    RigAccel(rb, fw, gNitroAccel);
+    static void *car; static float maxNos, last; static CFAbsoluteTime boostUntil;
+    if (!gNitroOn && !gInfNitro) { car = NULL; return; }
+    void *c = CurCar(); void *r = c ? RccOf(c) : NULL;
+    if (!r) { car = NULL; return; }
+    float nos = 0;
+    if (!SafeRead((char *)r + OFF_RCC_NOS, &nos, 4) || nos != nos || nos < -1.f || nos > 1e6f) return;
+    if (r != car) { car = r; maxNos = nos; last = nos; boostUntil = 0; }
+    if (nos > maxNos) maxNos = nos;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (nos < last - 0.0005f) boostUntil = now + 0.15;   // the game is boosting right now
+    if (gNitroOn && now < boostUntil && PhysOK()) {
+        void *rb = RigOf(r); V3 vel = {0}, fw;
+        if (rb && RigVel(rb, &vel) && CarFwd(c, &fw) && sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z) < SPEED_CAP)
+            RigAccel(rb, fw, (gNitroMult - 1.f) * SPEED_PUSH);
+    }
+    if (gInfNitro && nos < maxNos) { *(float *)((char *)r + OFF_RCC_NOS) = maxNos; nos = maxNos; }
+    last = nos;
 }
 // Drift: while the on-screen DRIFT button is held, the car's handbrake input is forced to 1 (works on every car).
 #define OFF_RCC_HAND 504   // RCC_CarControllerV3.handbrakeInput
@@ -2176,18 +2188,12 @@ static void FloatBtn(int which, BOOL on) {
     [self action:@"CHECK ALL car-tab mods (sit in a car first)" pg:1 act:^{ dumpLog(CarVerify()); [me setInfo:@"Check done - see Log tab"]; }];
     [self action:@"Dump RCC float fields" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
     [self action:@"Dump car float fields" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
-    [self check:@"Car jump button (on-screen JUMP, uses the multiplier below)" pg:1 on:NO act:^(BOOL on) {
-        FloatBtn(1, on);
-        [me setInfo:on ? (PhysOK() ? @"JUMP button shown - tap it while driving" : @"JUMP button needs the newer 6.5.6 build") : @"JUMP button hidden"]; }];
-    [self check:@"Car jump height boost (also raises the game's own jumpForce)" pg:1 on:NO act:^(BOOL on) { gCarJumpOn = on; [me setInfo:NewMsg(@"Car jump", on)]; }];
-    [self slider:@"Car jump height (x multiplier - slide or type up to 1000)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) { gCarJumpMult = v; [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
-    [self check:@"Nitro boost button (on-screen NITRO - hold to boost)" pg:1 on:NO act:^(BOOL on) {
-        gNitroOn = on; FloatBtn(0, on);
-        [me setInfo:on ? (PhysOK() ? @"NITRO button shown - hold it while driving" : @"NITRO needs the newer 6.5.6 build") : @"NITRO button hidden"]; }];
-    [self slider:@"Nitro boost power (m/s^2 forward push - slide or type up to 1000)" pg:1 min:1.f max:1000.f def:40.f tmax:1000.f log:YES act:^(float v) { gNitroAccel = v; [me setInfo:[NSString stringWithFormat:@"Nitro power = %.3g", v]]; }];
-    [self check:@"Drift button (on-screen DRIFT - hold to drift, every vehicle)" pg:1 on:NO act:^(BOOL on) {
-        gDriftOn = on; FloatBtn(2, on);
-        [me setInfo:on ? @"DRIFT button shown - hold it while driving" : @"DRIFT button hidden"]; }];
+    [self slider:@"Car jump height (x multiplier - game's own jump button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
+        gCarJumpMult = v; gCarJumpOn = (v != 1.f); [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
+    [self slider:@"Nitro boost power (x multiplier - game's own boost button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
+        gNitroMult = v; gNitroOn = (v > 1.001f); [me setInfo:[NSString stringWithFormat:@"Nitro boost power x%.3g (applies while the game's boost is held)", v]]; }];
+    [self check:@"Infinite nitro (never run out while boosting)" pg:1 on:NO act:^(BOOL on) {
+        gInfNitro = on; [me setInfo:on ? (CurCar() ? @"Infinite nitro ON" : @"Infinite nitro ON - applies while you are driving a car") : @"Infinite nitro OFF"]; }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
     [self slider:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
     [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
@@ -2777,7 +2783,8 @@ static OEOpener *gOpener;
 
 // ===================== CROC LOGIN SYSTEM =====================
 #define API @"https://croc-mod2.bcwcroc.workers.dev"   // your Worker URL, no slash at the end
-#define HB_FAILS_MAX 2   // heartbeat every 30s; 2 failed checks in a row (e.g. wifi off) = crash
+#define HB_FAILS_MAX 3
+#define HB_INTERVAL 10
 static NSString *gUser, *gToken; static int gHbFails;
 
 static void CrashNow(void) {
@@ -2795,7 +2802,7 @@ static void Api(NSString *path, NSDictionary *body, void (^cb)(int, NSDictionary
     NSURL *url = [NSURL URLWithString:[API stringByAppendingString:path]];
     if (!url) { cb(-1, @{@"_err": @"bad API url"}); return; }
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
-    r.HTTPMethod = @"POST"; r.timeoutInterval = 15; [r setValue:@"application/json" forHTTPHeaderField:@"content-type"];
+    r.HTTPMethod = @"POST"; r.cachePolicy = NSURLRequestReloadIgnoringLocalAndRemoteCacheData; r.timeoutInterval = 15; [r setValue:@"application/json" forHTTPHeaderField:@"content-type"];
     r.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     [[NSURLSession.sharedSession dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
         int code = e ? -1 : (int)((NSHTTPURLResponse *)resp).statusCode;
@@ -2805,14 +2812,23 @@ static void Api(NSString *path, NSDictionary *body, void (^cb)(int, NSDictionary
         dispatch_async(dispatch_get_main_queue(), ^{ cb(code, j); });
     }] resume];
 }
+static BOOL HbKicked(int c, NSDictionary *j) {
+    if (c != 200) return YES;
+    if ([j[@"banned"] boolValue]) return YES;
+    id ok = j[@"ok"]; if (ok && ![ok boolValue]) return YES;
+    return NO;
+}
+static void HbOnce(void) {
+    Api(@"/hb", @{@"user": gUser ?: @"", @"token": gToken ?: @"", @"device": DevID()}, ^(int c, NSDictionary *j) {
+        if (c == -1) { if (++gHbFails >= HB_FAILS_MAX) CrashNow(); return; }
+        if (HbKicked(c, j)) { CrashNow(); return; }
+        gHbFails = 0;
+    });
+}
 static void StartHeartbeat(void) {
-    [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) {
-        Api(@"/hb", @{@"user": gUser ?: @"", @"token": gToken ?: @"", @"device": DevID()}, ^(int c, NSDictionary *j) {
-            if (c == 200) { gHbFails = 0; return; }
-            if (c == -1) { if (++gHbFails >= HB_FAILS_MAX) CrashNow(); return; }
-            CrashNow(); // kicked, banned, or token invalid
-        });
-    }];
+    [NSTimer scheduledTimerWithTimeInterval:HB_INTERVAL repeats:YES block:^(NSTimer *t) { HbOnce(); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { HbOnce(); }];
 }
 static void StartMod(void) {
     gOpener = [OEOpener new]; gOpener.w = gWin;
@@ -3022,7 +3038,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
             if (c == -1) { [s setBusy:NO]; [s fail:[NSString stringWithFormat:@"Can't reach server: %@", j[@"_err"] ?: @"?"]]; return; }
             if (c == 200) {
                 [s setStatus:1 text:@"Request sent! Waiting for approval..."]; [s->_poll invalidate];
-                s->_poll = [NSTimer scheduledTimerWithTimeInterval:4 target:s selector:@selector(pollTick) userInfo:nil repeats:YES];
+                s->_poll = [NSTimer scheduledTimerWithTimeInterval:2 target:s selector:@selector(pollTick) userInfo:nil repeats:YES];
             } else if (c == 409) { [s setBusy:NO]; [s fail:@"That username is taken."]; }
             else if (c == 400) { [s setBusy:NO]; [s fail:@"Username: 3-20 letters, numbers or _ only"]; }
             else { [s setBusy:NO]; [s fail:[NSString stringWithFormat:@"Server error (code %d)", c]]; }

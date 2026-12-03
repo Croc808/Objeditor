@@ -1017,6 +1017,28 @@ static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     *arr = ret; return len;
 }
 static long long IL2LiveBehaviours(void **arr) { return IL2LiveBehavioursEx(arr, NO); }
+typedef struct { unsigned long (*image_get_class_count)(void *); void *(*image_get_class)(void *, unsigned long);
+    void (*field_static_get_value)(void *, void *); void (*field_static_set_value)(void *, void *);
+    void *(*array_new)(void *, unsigned long); void *(*get_corlib)(void); void *(*method_get_param)(void *, unsigned);
+    const char *(*class_get_namespace)(void *); void *(*class_get_image)(void *);
+    BOOL tried, ok; } IL2X;
+static IL2X gX;
+static BOOL IL2XReady(void) {
+    if (!IL2Ready()) return NO;
+    if (gX.tried) return gX.ok;
+    gX.tried = YES;
+    *(void **)&gX.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+    *(void **)&gX.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+    *(void **)&gX.field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+    *(void **)&gX.field_static_set_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
+    *(void **)&gX.array_new = dlsym(RTLD_DEFAULT, "il2cpp_array_new");
+    *(void **)&gX.get_corlib = dlsym(RTLD_DEFAULT, "il2cpp_get_corlib");
+    *(void **)&gX.method_get_param = dlsym(RTLD_DEFAULT, "il2cpp_method_get_param");
+    *(void **)&gX.class_get_namespace = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
+    *(void **)&gX.class_get_image = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image");
+    gX.ok = gX.array_new && gX.get_corlib && gX.method_get_param;   // v18.9: the static-field functions are NOT exported by this binary, so they are optional
+    return gX.ok;
+}
 static void *IL2MethodUp(void *k, const char *nm, int pc) {
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, pc); if (m) return m; }
     return NULL;

@@ -1,5 +1,7 @@
-// ObjEditor v19.4 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.5 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v19.5: The game's own SendMyInfo()/0 (and AddPlayerInfo/5 on receivers) is the name sender. It is now called automatically 3 s and 8 s after your player object appears (after props.nickname
+//   is held on your name), exceptions are caught and their message is shown, and diagnostics show the last broadcast result. Photon's own method names are scrambled in this build (that is why RPC/get_owner never matched).
 // v19.4: "Broadcast name" button: after props.nickname is held, calls the game's own 0-argument sync/send methods on your player (names containing sync/send + info/nick/name/player)
 //   so the game's own network code can push the name to other players; diagnostics list the player's sync/send/rpc methods, the PhotonView class's methods and the _photonPlayer fields.
 // v19.3: (1) props.nickname is HELD on your player every 20 ms (the game rewrote it ~2 s after a one-time overwrite); (2) NSUserDefaults/PlayerPrefs entries holding an old name are rewritten and listed;
@@ -1646,6 +1648,7 @@ static void NameHoldTick(void) {
     void *cur = NULL; if (!SafeRead((char *)props + offNick, &cur, 8)) return;
     void *want = FakeStr(gName); if (want && cur != want) *(void **)((char *)props + offNick) = want;
 }
+static NSString *gBroadcastLast;   // v19.5
 static BOOL SyncCandidate(const char *nm) {
     if (!nm) return NO;
     static const char *no[] = { "pos", "rot", "anim", "car", "health", "weapon", "shoot", "damage", "ammo", "team", "score", "skin", "money", "cash", "kill" };
@@ -1666,10 +1669,17 @@ static NSString *IL2BroadcastName(void) {
             const char *nm = gIL2.method_get_name(m);
             if (!SyncCandidate(nm) || gIL2.method_get_param_count(m) != 0) continue;
             void *exc = NULL; gIL2.runtime_invoke(m, p, NULL, &exc);
-            [r appendFormat:@"%s%@ ", nm, exc ? @"(threw)" : @""]; called++;
+            NSString *why = @"";
+            if (exc) {
+                void *gm = IL2MethodUp(gIL2.object_get_class(exc), "get_Message", 0);
+                if (gm) { void *e2 = NULL; NSString *ms = ReadMStr(gIL2.runtime_invoke(gm, exc, NULL, &e2)); why = [NSString stringWithFormat:@"(threw: %@)", ms.length > 70 ? [ms substringToIndex:70] : ms]; }
+                else why = @"(threw)";
+            }
+            [r appendFormat:@"%s%@ ", nm, why]; called++;
         }
     }
-    return called ? [NSString stringWithFormat:@"called: %@", r] : @"no 0-argument sync/send method on your player - run Name diagnostics and send me the 'net methods' line";
+    NSString *res = called ? [NSString stringWithFormat:@"called: %@", r] : @"no 0-argument sync/send method on your player - run Name diagnostics and send me the 'net methods' line";
+    gBroadcastLast = res; return res;
 }
 static NSString *DiagPlayerNet(void *p) {
     NSMutableString *s = [NSMutableString string];
@@ -1752,6 +1762,7 @@ static NSString *NameDiagnose(void) {
                         if (gn2) { exc = NULL; void *r = gIL2.runtime_invoke(gn2, pl, NULL, &exc); on = exc ? nil : ReadMStr(r); }
                         [s appendFormat:@"owner %s.name='%@' | ", gIL2.class_get_name(gIL2.object_get_class(pl)), on.length > 18 ? [on substringToIndex:18] : on]; } }
             }
+            [s appendFormat:@"last broadcast: %@ | ", gBroadcastLast ?: @"(none yet)"];
             [s appendString:DiagPlayerNet(p)];
             NSString *gnk = IL2GameNick(p);
             if (gnk.length) { NSMutableString *r2 = [NSMutableString string]; IL2DeepWalk(p, [NSSet setWithObject:gnk], NULL, r2, YES, 2);
@@ -2315,9 +2326,11 @@ static void Enforce(void) {
     }
     // v18.6: the name is no longer re-applied every 3 seconds. It is applied once whenever a NEW player object appears (new mission / respawn).
     if (gName.length && gVer == 656) {
-        static void *lastP; static CFAbsoluteTime tNew; static BOOL pend; void *cp = MyPlayer();
+        static void *lastP; static CFAbsoluteTime tNew; static BOOL pend; static int bstage; void *cp = MyPlayer();
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (cp && cp != lastP) { lastP = cp; SetNick(gName); tNew = now; pend = YES; }
+        if (cp && cp != lastP) { lastP = cp; SetNick(gName); tNew = now; pend = YES; bstage = 0; }
+        if (cp && bstage == 0 && now - tNew > 3.0) { bstage = 1; IL2BroadcastName(); }   // v19.5: the game's own SendMyInfo, after props.nickname is held
+        if (cp && bstage == 1 && now - tNew > 8.0) { bstage = 2; IL2BroadcastName(); }
         if (pend && now - tNew > 4.0) { pend = NO; IL2SendNameRPC(gName); }   // v18.8: re-send once the player's PhotonView is surely ready
         if (tick % 25 == 0 && gOldNames.count) {   // v18.8: keeps lobby labels on your name when the game rebuilds them (only text equal to a known old name)
             NSMutableSet *o = [gOldNames mutableCopy]; [o removeObject:gName];

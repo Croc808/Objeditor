@@ -626,7 +626,7 @@ static void CarModsTick(void) {
 // Nitro: while the on-screen NITRO button is held, push the car forward with the nitro power (m/s^2).
 static void NitroTick(void) {
     static void *car; static float maxNos, last; static CFAbsoluteTime boostUntil;
-    if (!gNitroOn && !gInfNitro) { car = NULL; return; }
+    if (!gNitroOn && !gInfNitro && !gNitroHeld) { car = NULL; return; }
     void *c = CurCar(); void *r = c ? RccOf(c) : NULL;
     if (!r) { car = NULL; return; }
     float nos = 0;
@@ -635,10 +635,11 @@ static void NitroTick(void) {
     if (nos > maxNos) maxNos = nos;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (nos < last - 0.0005f) boostUntil = now + 0.15;   // the game is boosting right now
-    if (gNitroOn && now < boostUntil && PhysOK()) {
+    if (((gNitroOn && now < boostUntil) || gNitroHeld) && PhysOK()) {
         void *rb = RigOf(r); V3 vel = {0}, fw;
+        float m = MAX(gNitroMult, 2.f);   // button always gives at least a x2 push
         if (rb && RigVel(rb, &vel) && CarFwd(c, &fw) && sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z) < SPEED_CAP)
-            RigAccel(rb, fw, (gNitroMult - 1.f) * SPEED_PUSH);
+            RigAccel(rb, fw, (m - 1.f) * SPEED_PUSH);
     }
     if (gInfNitro && nos < maxNos) { *(float *)((char *)r + OFF_RCC_NOS) = maxNos; nos = maxNos; }
     last = nos;
@@ -2194,6 +2195,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         gNitroMult = v; gNitroOn = (v > 1.001f); [me setInfo:[NSString stringWithFormat:@"Nitro boost power x%.3g (applies while the game's boost is held)", v]]; }];
     [self check:@"Infinite nitro (never run out while boosting)" pg:1 on:NO act:^(BOOL on) {
         gInfNitro = on; [me setInfo:on ? (CurCar() ? @"Infinite nitro ON" : @"Infinite nitro ON - applies while you are driving a car") : @"Infinite nitro OFF"]; }];
+    [self check:@"On-screen NITRO button (hold to boost)" pg:1 on:NO act:^(BOOL on) { FloatBtn(0, on); }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
     [self slider:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
     [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];

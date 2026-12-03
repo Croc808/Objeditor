@@ -1055,9 +1055,20 @@ static NSString *NameStripTags(NSString *s) {
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\[([0-9A-Fa-f]{6}|-|/?[bBiIuUsS])\\]" options:0 error:nil];
     return [re stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
 }
+static BOOL gRainbow;
+static unsigned RainbowAt(NSUInteger i, NSUInteger n) {   // red -> violet across the name
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    [[UIColor colorWithHue:(n > 1 ? 0.83 * i / (n - 1) : 0) saturation:1 brightness:1 alpha:1] getRed:&r green:&g blue:&b alpha:&a];
+    return ((unsigned)(r * 255 + 0.5) << 16) | ((unsigned)(g * 255 + 0.5) << 8) | (unsigned)(b * 255 + 0.5);
+}
 static BOOL HexParse(NSString *s, unsigned *out) {
     s = [[(s ?: @"") stringByReplacingOccurrencesOfString:@"#" withString:@""] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet;
+    if (s.length == 3) {   // short form: f00 -> ff0000
+        NSMutableString *l = [NSMutableString string];
+        for (NSUInteger i = 0; i < 3; i++) { unichar c = [s characterAtIndex:i]; [l appendFormat:@"%C%C", c, c]; }
+        s = l;
+    }
     if (s.length != 6 || [s rangeOfCharacterFromSet:bad].location != NSNotFound) return NO;
     return [[NSScanner scannerWithString:s] scanHexInt:out];
 }
@@ -1076,14 +1087,14 @@ static void NameAdd(NSMutableAttributedString *p, NSString *s, unsigned c) {
 static NSString *NameBuild(NSString *text, BOOL grad, unsigned c1, unsigned c2, BOOL soft, NSMutableAttributedString *preview) {
     NSMutableString *out = [NSMutableString string];
     NSString *plain = NameStripTags(text);
-    if (grad) {
+    if (grad || gRainbow) {
         NSMutableArray *chars = [NSMutableArray array];
         [plain enumerateSubstringsInRange:NSMakeRange(0, plain.length) options:NSStringEnumerationByComposedCharacterSequences
                                usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) { [chars addObject:sub]; }];
         NSUInteger n = chars.count;
         for (NSUInteger i = 0; i < n; i++) {
             NSString *ch = chars[i];
-            unsigned c = NameMix(c1, c2, n > 1 ? (float)i / (n - 1) : 0.f);
+            unsigned c = gRainbow ? RainbowAt(i, n) : NameMix(c1, c2, n > 1 ? (float)i / (n - 1) : 0.f);
             if ([ch isEqualToString:@" "]) [out appendString:ch];
             else [out appendFormat:@"[%06X]%@", c, ch];
             NameAdd(preview, ch, c);
@@ -1094,6 +1105,7 @@ static NSString *NameBuild(NSString *text, BOOL grad, unsigned c1, unsigned c2, 
         NameAdd(preview, plain, 0xFFFFFF);
     }
     if (soft) {
+        if (out.length && ![plain hasSuffix:@" "]) { [out appendString:@" "]; NameAdd(preview, @" ", 0xFFFFFF); }
         [out appendString:@"[ffffff]Software[ff0000]X"];
         NameAdd(preview, @"Software", 0xFFFFFF);
         NameAdd(preview, @"X", 0xFF0000);
@@ -2087,6 +2099,7 @@ static void FloatBtn(int which, BOOL on) {
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
     [self nameRowPg:0];
+    [self check:@"Rainbow name (overrides the two colour codes)" pg:0 on:NO act:^(BOOL on) { gRainbow = on; [me updatePreview]; }];
     [self check:@"Add SoftwareX to the end of the name" pg:0 on:NO act:^(BOOL on) { me->_soft = on; [me updatePreview]; }];
     [self check:@"Broadcast name to others (repeats every 5 s in a match)" pg:0 on:NO act:^(BOOL on) {
         gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
@@ -2508,8 +2521,8 @@ static void FloatBtn(int which, BOOL on) {
     [self endEditing:YES];
     if (!_nameTf.text.length) { [self setInfo:@"Type a name first"]; return; }
     unsigned c = 0;
-    if ((_startTf.text.length || _endTf.text.length) && !(HexParse(_startTf.text, &c) && HexParse(_endTf.text, &c))) {
-        [self setInfo:@"Both colours need 6 hex digits, like ff0000"]; return; }
+    if (!gRainbow && (_startTf.text.length || _endTf.text.length) && !(HexParse(_startTf.text, &c) && HexParse(_endTf.text, &c))) {
+        [self setInfo:@"Both colours need a hex code, like ff0000"]; return; }
     NSString *s = [self builtName:[NSMutableAttributedString new]];
     UIPasteboard.generalPasteboard.string = s;
     [self setInfo:[NSString stringWithFormat:@"Copied (%lu characters)", (unsigned long)s.length]];

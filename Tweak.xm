@@ -1,5 +1,7 @@
-// ObjEditor v19.3 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.4 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v19.4: "Broadcast name" button: after props.nickname is held, calls the game's own 0-argument sync/send methods on your player (names containing sync/send + info/nick/name/player)
+//   so the game's own network code can push the name to other players; diagnostics list the player's sync/send/rpc methods, the PhotonView class's methods and the _photonPlayer fields.
 // v19.3: (1) props.nickname is HELD on your player every 20 ms (the game rewrote it ~2 s after a one-time overwrite); (2) NSUserDefaults/PlayerPrefs entries holding an old name are rewritten and listed;
 //   (3) BCWServer.playerNameToSync is set and updatePlayerDataRequested raised so the game's own server sync sends the name; (4) Photon / RPC failures now say WHY; diagnostics list old-name copies without
 //   UI labels and the prefs keys that hold names.
@@ -1644,6 +1646,59 @@ static void NameHoldTick(void) {
     void *cur = NULL; if (!SafeRead((char *)props + offNick, &cur, 8)) return;
     void *want = FakeStr(gName); if (want && cur != want) *(void **)((char *)props + offNick) = want;
 }
+static BOOL SyncCandidate(const char *nm) {
+    if (!nm) return NO;
+    static const char *no[] = { "pos", "rot", "anim", "car", "health", "weapon", "shoot", "damage", "ammo", "team", "score", "skin", "money", "cash", "kill" };
+    for (size_t i = 0; i < sizeof no / sizeof no[0]; i++) if (strcasestr(nm, no[i])) return NO;
+    BOOL what = strcasestr(nm, "info") || strcasestr(nm, "nick") || strcasestr(nm, "name") || strcasestr(nm, "player");
+    return (strcasestr(nm, "sync") && what) || (strcasestr(nm, "send") && (strcasestr(nm, "info") || strcasestr(nm, "nick") || strcasestr(nm, "name")));
+}
+// Calls the game's own 0-argument sync/send methods on your player (after props.nickname has been set), so ITS network code sends the name.
+static NSString *IL2BroadcastName(void) {
+    if (gVer != 656 || !IL2Ready()) return @"6.5.6 only";
+    void *p = MyPlayer(); if (!p) return @"Join a match first";
+    NameHoldTick();
+    NSMutableString *r = [NSMutableString string]; int called = 0;
+    void *k = gIL2.object_get_class(p);
+    for (int d = 0; k && d < 7; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *m;
+        while ((m = gIL2.class_get_methods(k, &it))) {
+            const char *nm = gIL2.method_get_name(m);
+            if (!SyncCandidate(nm) || gIL2.method_get_param_count(m) != 0) continue;
+            void *exc = NULL; gIL2.runtime_invoke(m, p, NULL, &exc);
+            [r appendFormat:@"%s%@ ", nm, exc ? @"(threw)" : @""]; called++;
+        }
+    }
+    return called ? [NSString stringWithFormat:@"called: %@", r] : @"no 0-argument sync/send method on your player - run Name diagnostics and send me the 'net methods' line";
+}
+static NSString *DiagPlayerNet(void *p) {
+    NSMutableString *s = [NSMutableString string];
+    [s appendString:@"net methods on player: "];
+    int c = 0; void *k = gIL2.object_get_class(p);
+    for (int d = 0; k && d < 7 && c < 40; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *m;
+        while (c < 40 && (m = gIL2.class_get_methods(k, &it))) {
+            const char *nm = gIL2.method_get_name(m); if (!nm) continue;
+            if (strcasestr(nm, "sync") || strcasestr(nm, "send") || strcasestr(nm, "rpc") || strcasestr(nm, "photon") || strcasestr(nm, "info")) { [s appendFormat:@"%s/%u ", nm, gIL2.method_get_param_count(m)]; c++; }
+        }
+    }
+    void *pv = IL2PhotonViewOfPlayer(p);
+    if (pv) {
+        void *pk = gIL2.object_get_class(pv); [s appendFormat:@"| PhotonView class %s methods: ", gIL2.class_get_name(pk)];
+        int n2 = 0; void *it = NULL, *m;
+        while (n2 < 30 && (m = gIL2.class_get_methods(pk, &it))) { const char *nm = gIL2.method_get_name(m); if (nm) { [s appendFormat:@"%s ", nm]; n2++; } }
+    }
+    int off = IL2FieldOff(p, "_photonPlayer", NULL); void *pp = NULL;
+    if (off > 0) SafeRead((char *)p + off, &pp, 8);
+    if (DWObj(pp)) {
+        [s appendFormat:@"| _photonPlayer %s: ", gIL2.class_get_name(gIL2.object_get_class(pp))];
+        IL2EachStringField(pp, ^(void *obj, void *kk, const char *fn, size_t o2, void *sp) {
+            NSString *c2 = ReadMStr(sp); [s appendFormat:@"%s='%@' ", fn, c2.length > 14 ? [c2 substringToIndex:14] : c2];
+        });
+    }
+    [s appendString:@"| "];
+    return s;
+}
 static NSString *LobbyFindText(NSString *t) {
     if (!IL2Ready()) return @"il2cpp not ready";
     void *arr = NULL; long long n = IL2LiveBehaviours(&arr); if (!arr) return @"no live objects found";
@@ -1697,6 +1752,7 @@ static NSString *NameDiagnose(void) {
                         if (gn2) { exc = NULL; void *r = gIL2.runtime_invoke(gn2, pl, NULL, &exc); on = exc ? nil : ReadMStr(r); }
                         [s appendFormat:@"owner %s.name='%@' | ", gIL2.class_get_name(gIL2.object_get_class(pl)), on.length > 18 ? [on substringToIndex:18] : on]; } }
             }
+            [s appendString:DiagPlayerNet(p)];
             NSString *gnk = IL2GameNick(p);
             if (gnk.length) { NSMutableString *r2 = [NSMutableString string]; IL2DeepWalk(p, [NSSet setWithObject:gnk], NULL, r2, YES, 2);
                 [s appendFormat:@"Nick lives in: %@| ", r2.length ? r2 : @"nothing reachable (computed/elsewhere) "]; }
@@ -2754,6 +2810,10 @@ static void FloatBtn(int which, BOOL on) {
     [self action:@"Name colours: ice" pg:0 act:^{ [me nameColor:2]; }];
     [self action:@"Name colours: remove" pg:0 act:^{ [me nameColor:3]; }];
     [self action:@"Learn the name the lobby shows (type it in the box above first)" pg:0 act:^{ [me learnLobbyName]; }];
+    [self action:@"Broadcast name to others (calls the game's own sync/send methods - in a match)" pg:0 act:^{
+        NSString *r = IL2BroadcastName();
+        for (NSUInteger i = 0; i < r.length; i += 60) [me addLog:[r substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, r.length - i))] on:YES];
+        [me setInfo:r]; }];
     [self action:@"Name diagnostics (writes what it sees to the Log tab)" pg:0 act:^{
         NSString *d = NameDiagnose();
         for (NSUInteger i = 0; i < d.length; i += 60) [me addLog:[d substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, d.length - i))] on:YES];

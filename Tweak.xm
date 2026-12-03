@@ -1,5 +1,6 @@
-// ObjEditor v19.1 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.2 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v19.2: Set name now also deep-walks EVERY live object (lobby included) to overwrite the profile/data copies of your old name (the game copies props.nickname from somewhere at spawn); the Log shows what changed; diagnostics list where old-name copies live.
 // v19.1: CRASH FIX. The deep name walk followed raw pointers (value-type fields, generic structs, array slots) and ran automatically when a match started. Every object it follows is now
 //   validated through a safe class-name read, depth is 2, and the deep walk / Nick read run ONLY when you tap Set name (never automatically at spawn). New button: "Learn the name the lobby shows".
 // v19.0: NAME. Reads the game's own Nick before/after, remembers old names across launches, deep-walks everything reachable from your player (fields, arrays, Dictionary/Hashtable) and overwrites every copy of the old name; UI pass also covers uGUI Text/InputField; diagnostics show where Nick lives.
@@ -1254,7 +1255,7 @@ static __attribute__((unused)) int IL2SubmitNameInputs(NSSet *olds, NSString *ne
 //  2) Static pass: static string fields of name/profile/player-data classes that hold an old name (or are called *nick*) are overwritten.
 //  3) RPC: PhotonView.RPC("setName", Others, name) on your player, so other players' copies of you run the game's own setName.
 //  4) Name diagnostics button: writes what it can see to the Log tab so the next fix can be exact.
-static NSString *gNameStatus;
+static NSString *gNameStatus, *gNameRep;
 typedef struct { unsigned long (*image_get_class_count)(void *); void *(*image_get_class)(void *, unsigned long);
     void (*field_static_get_value)(void *, void *); void (*field_static_set_value)(void *, void *);
     void *(*array_new)(void *, unsigned long); void *(*get_corlib)(void); void *(*method_get_param)(void *, unsigned);
@@ -1452,6 +1453,74 @@ static int IL2DeepWalk(void *root, NSSet *targets, void *ns, NSMutableString *re
     return hits;
 }
 
+// v19.2: same walk, but started from EVERY live MonoBehaviour (lobby included) so it can find the profile/data object the game copies your name from.
+static int IL2DeepWalkAll(NSSet *targets, void *ns, NSMutableString *rep, BOOL dry, int maxDepth, int cap) {
+    if (!IL2Ready() || !targets.count) return 0;
+    void *root = MyPlayer();
+    NSMutableArray *queue = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+    { void *ra = NULL; long long nr = IL2LiveBehaviours(&ra);
+      for (long long i = 0; i < nr && ra && i < 3000; i++) {
+          void *ro = ArrAt(ra, i); if (!DWObj(ro)) continue;
+          const char *rn = gIL2.class_get_name(gIL2.object_get_class(ro));
+          [queue addObject:@[[NSValue valueWithPointer:ro], @0, [NSString stringWithUTF8String:rn ?: "?"]]];
+      } }
+    int hits = 0, visited = 0; __block int reported = 0;
+    // hit(): compares the string at *slot (a pointer slot inside obj) with the targets and overwrites it
+    BOOL (^hit)(void *, NSString *) = ^BOOL(void *slot, NSString *path) {
+        void *sp = NULL; if (!SafeRead(slot, &sp, 8) || !DWStr(sp)) return NO;
+        NSString *cur = ReadMStr(sp); if (!cur.length || ![targets containsObject:cur]) return NO;
+        if (reported++ < 10) [rep appendFormat:@"%@='%@' | ", path.length > 40 ? [path substringFromIndex:path.length - 40] : path, cur.length > 14 ? [cur substringToIndex:14] : cur];
+        if (!dry && ns) { *(void **)slot = ns; }
+        return YES;
+    };
+    for (NSUInteger qi = 0; qi < queue.count && visited < cap; qi++) {
+        NSArray *e = queue[qi]; void *o = [e[0] pointerValue]; int depth = [e[1] intValue]; NSString *path = e[2];
+        if (!DWObj(o)) continue;
+        if ([seen containsObject:e[0]]) continue; [seen addObject:e[0]]; visited++;
+        void *k0 = gIL2.object_get_class(o); if (!k0) continue;
+        const char *cn = gIL2.class_get_name(k0); if (!cn) continue;
+        if (o != root && KindOf(o, "PlayerBehavior")) continue;   // never touch other players' objects
+        BOOL dict = strcasestr(cn, "Dictionary") || strcasestr(cn, "Hashtable");
+        for (void *k = k0; k && !dict; k = gIL2.class_get_parent(k)) { const char *pn = gIL2.class_get_name(k); if (pn && (strcasestr(pn, "Dictionary") || strcasestr(pn, "Hashtable"))) dict = YES; }
+        for (void *k = k0; k; k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *fi;
+            while ((fi = gIL2.class_get_fields(k, &it))) {
+                if (gIL2.field_get_flags(fi) & 0x10) continue;
+                void *ty = gIL2.field_get_type(fi); if (!ty) continue;
+                int tt = gIL2.type_get_type(ty); size_t off = gIL2.field_get_offset(fi);
+                if (!off || off > 8192) continue;
+                const char *fn = gIL2.field_get_name(fi) ?: "?";
+                NSString *np = [NSString stringWithFormat:@"%@.%s", path, fn];
+                void *v = NULL; if (!SafeRead((char *)o + off, &v, 8) || !v || (uintptr_t)v < 0x100000000ULL) continue;
+                if (tt == 14) { if (hit((char *)o + off, np)) hits++; continue; }
+                if (tt == 29) {   // array: strings are compared, objects are queued
+                    if (!DWObj(v)) continue;
+                    long long len = 0; if (!SafeRead((char *)v + 0x18, &len, 8) || len <= 0 || len > 4096) continue;
+                    if (dict && !strcmp(fn, "entries")) {   // Dictionary<K,V>.entries: Entry { int hash; int next; K key; V value } = 24 bytes
+                        for (long long i = 0; i < len && i < 512; i++) {
+                            char *ent = (char *)v + 0x20 + i * 24; void *key = NULL;
+                            if (!SafeRead(ent + 8, &key, 8)) break;
+                            NSString *ks = DWStr(key) ? ReadMStr(key) : nil;
+                            if (hit(ent + 16, [NSString stringWithFormat:@"%@[%@]", np, ks ?: @"?"])) hits++;
+                            else { void *val = NULL; if (SafeRead(ent + 16, &val, 8) && val && (uintptr_t)val > 0x100000000ULL && !DWStr(val) && depth < maxDepth && DWObj(val))
+                                [queue addObject:@[[NSValue valueWithPointer:val], @(depth + 1), [NSString stringWithFormat:@"%@[%@]", np, ks ?: @"?"]]]; }
+                        }
+                        continue;
+                    }
+                    for (long long i = 0; i < len && i < 64; i++) {
+                        void *ev = NULL; if (!SafeRead((char *)v + 0x20 + i * 8, &ev, 8) || !ev || (uintptr_t)ev < 0x100000000ULL) continue;
+                        if (DWStr(ev)) { if (hit((char *)v + 0x20 + i * 8, [NSString stringWithFormat:@"%@[%lld]", np, i])) hits++; }
+                        else if (depth < maxDepth && DWObj(ev)) [queue addObject:@[[NSValue valueWithPointer:ev], @(depth + 1), [NSString stringWithFormat:@"%@[%lld]", np, i]]];
+                    }
+                    continue;
+                }
+                if ((tt == 18 || tt == 21 || tt == 28) && depth < maxDepth && !DWStr(v) && DWObj(v)) [queue addObject:@[[NSValue valueWithPointer:v], @(depth + 1), np]];
+            }
+        }
+    }
+    return hits;
+}
+
 // Sends PhotonView.RPC("setName", PhotonTargets.Others, name) from your player, so other players run the game's own setName on their copy of you.
 static BOOL IL2SendNameRPC(NSString *n) {
     if (!IL2XReady() || !gX.array_new || !gX.get_corlib || !gX.method_get_param) return NO;
@@ -1572,6 +1641,7 @@ static NSString *NameDiagnose(void) {
         if (t.length && [gOldNames containsObject:t] && mt.length < 120) [mt appendFormat:@"%@:'%@' ", NameOf(GOOf(o)), t.length > 14 ? [t substringToIndex:14] : t];
       }
       [s appendFormat:@"live labels %d inputs %d, showing an old name: %@| ", nl, ni, mt.length ? mt : @"none "]; }
+    { NSMutableString *r3 = [NSMutableString string]; IL2DeepWalkAll(gOldNames ?: [NSSet set], NULL, r3, YES, 2, 5000); [s appendFormat:@"old-name copies: %@| ", r3.length ? r3 : @"none found "]; }
     NSMutableString *st = [NSMutableString string];
     IL2StaticNameScan(gOldNames ?: [NSSet set], @"x", st, YES);
     [s appendFormat:@"static nick fields: %@| known old names: %lu", st.length ? st : @"none ", (unsigned long)gOldNames.count];
@@ -1821,12 +1891,14 @@ static NSString *SetNick(NSString *n) {
     int ui = IL2NameUIPass(olds, n, rep, YES);         // v18.8: learns what the lobby labels show, rewrites them, submits name inputs
     BOOL rpc = IL2SendNameRPC(n);                      // v18.8: other players run setName on their copy of you
     int deep = 0;
-    if (p && gNameManual) { void *nsd = gIL2.string_new(n.UTF8String); deep = IL2DeepWalk(p, olds, nsd, rep, NO, 2); }   // v19.0: every copy reachable from your player
+    if (p && gNameManual) { void *nsd = gIL2.string_new(n.UTF8String); deep = IL2DeepWalk(p, olds, nsd, rep, NO, 2); }
+    if (gNameManual) { void *nsd2 = gIL2.string_new(n.UTF8String); deep += IL2DeepWalkAll(olds, nsd2, rep, NO, 2, 5000); }   // v19.2: also the profile/data objects behind the UI   // v19.0: every copy reachable from your player
     int objs = 0; int hits = IL2LobbyRename(olds, n, &objs);
     [gOldNames addObject:n]; OldNamesSave();
     NSString *nick1 = (p && gNameManual) ? IL2GameNick(p) : nil;
     gNameStatus = [NSString stringWithFormat:@"UI %d | deep %d | fields %d | Photon %@ | RPC %@%@", MAX(ui, 0), deep, MAX(hits, 0), net ? @"ok" : @"no", rpc ? @"sent" : @"no",
                    (p && gNameManual) ? [NSString stringWithFormat:@" | game Nick now '%@'", nick1.length > 18 ? [nick1 substringToIndex:18] : nick1] : @""];
+    gNameRep = [rep copy];
     if (ui > 0 || deep > 0 || hits > 0) return nil;
     return @"nothing showing an old name was found - open the lobby/profile screen, tap Set name again, then run Name diagnostics";
 }
@@ -3020,6 +3092,8 @@ static void FloatBtn(int which, BOOL on) {
     NSString *err = SetNick(n); gNameManual = NO;
     [self setInfo:[NSString stringWithFormat:@"Name '%@' - %@%@", n, gNameStatus ?: @"saved", err ? [@" | " stringByAppendingString:err] : @""]];
     [self addLog:[NSString stringWithFormat:@"Name set to '%@'", n] on:YES];
+    NSString *stt = [(gNameStatus ?: @"") stringByAppendingString:gNameRep.length ? [@" | changed: " stringByAppendingString:gNameRep] : @""];
+    for (NSUInteger i = 0; i < stt.length; i += 60) [self addLog:[stt substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, stt.length - i))] on:YES];
 }
 - (void)setMod:(int)m value:(float)v {
     FMod *f = &gMod[m]; NSString *nm = m == 2 ? @"Jetpack speed" : (m ? @"Jump" : @"Speed");

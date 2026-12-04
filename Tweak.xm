@@ -1,3 +1,4 @@
+
 // ObjEditor v19.5 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v19.5: The game's own SendMyInfo()/0 (and AddPlayerInfo/5 on receivers) is the name sender. It is now called automatically 3 s and 8 s after your player object appears (after props.nickname
@@ -1051,6 +1052,72 @@ static BOOL IL2XReady(void) {
     *(void **)&gX.class_get_image = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image");
     gX.ok = gX.array_new && gX.get_corlib && gX.method_get_param;   // v18.9: the static-field functions are NOT exported by this binary, so they are optional
     return gX.ok;
+}
+
+// ===================== PHOTON / MATCH API DISCOVERY (READ-ONLY) =====================
+// This deliberately enumerates method names and parameter counts only. It does NOT invoke
+// Photon or game methods: metadata names alone do not establish safe signatures or authority.
+static NSString *OERoomAPIScan(BOOL matchOnly) {
+    if (gVer != 656) return @"Room API scan: this build is 6.5.6 only";
+    if (!IL2Ready() || !IL2XReady() || !gX.image_get_class_count || !gX.image_get_class)
+        return @"Room API scan: IL2CPP class-enumeration exports unavailable";
+    const char *assemblies[] = {
+        "Assembly-CSharp", "Assembly-CSharp-firstpass",
+        "PhotonUnityNetworking", "PhotonRealtime", "Photon3Unity3D"
+    };
+    const char *roomTerms[] = {
+        "CreateRoom", "JoinRoom", "LeaveRoom", "OnJoinedRoom", "OnLeftRoom",
+        "OnCreatedRoom", "OnConnectedToMaster", "OnJoinedLobby",
+        "isMasterClient", "IsMasterClient", "isOpen", "IsOpen",
+        "isVisible", "IsVisible", "CloseConnection", "set_isOpen",
+        "set_isVisible", "CurrentRoom", "get_room"
+    };
+    const char *matchTerms[] = {
+        "startPVP", "StartPVP", "EndPVP", "EndGame", "StartRace",
+        "StartRound", "SetRoomStartTimestamp", "showEndGameHolder",
+        "butCreateRoomPVP", "butCreateRoomAndPlay", "butEndGameExitMenu"
+    };
+    NSMutableString *report = [NSMutableString stringWithFormat:
+        @"%@ API scan (read-only)\n", matchOnly ? @"Match" : @"Photon room"];
+    int hits = 0, classes = 0;
+    for (unsigned ai = 0; ai < sizeof(assemblies)/sizeof(assemblies[0]); ai++) {
+        void *img = IL2Image(assemblies[ai]);
+        if (!img) continue;
+        unsigned long count = gX.image_get_class_count ? gX.image_get_class_count(img) : 0;
+        for (unsigned long ci = 0; ci < count; ci++) {
+            void *k = gX.image_get_class(img, ci);
+            if (!k) continue;
+            const char *cn = gIL2.class_get_name(k);
+            const char *ns = gX.class_get_namespace ? gX.class_get_namespace(k) : "";
+            if (!cn) continue;
+            void *it = NULL, *m;
+            while ((m = gIL2.class_get_methods(k, &it))) {
+                const char *mn = gIL2.method_get_name(m);
+                if (!mn) continue;
+                BOOL match = NO;
+                const char **terms = matchOnly ? matchTerms : roomTerms;
+                unsigned tn = matchOnly ? (unsigned)(sizeof(matchTerms)/sizeof(matchTerms[0]))
+                                         : (unsigned)(sizeof(roomTerms)/sizeof(roomTerms[0]));
+                for (unsigned ti = 0; ti < tn; ti++) {
+                    if (strcasestr(mn, terms[ti])) { match = YES; break; }
+                }
+                if (!match) continue;
+                if (hits < 90) {
+                    [report appendFormat:@"%@::%@  (%u parameter(s))\n",
+                        (ns && *ns) ? [NSString stringWithUTF8String:ns] : @"",
+                        [NSString stringWithUTF8String:cn],
+                        (unsigned)gIL2.method_get_param_count(m)];
+                    [report appendFormat:@"  %@\n", [NSString stringWithUTF8String:mn]];
+                }
+                hits++;
+            }
+            classes++;
+        }
+    }
+    [report appendFormat:@"\nScanned %d class(es); %d matching method(s).", classes, hits];
+    if (!hits) [report appendString:@"\nNo matching runtime methods were found in the scanned assemblies."];
+    [report appendString:@"\nNames/counts are discovery evidence only; no methods were called."];
+    return report;
 }
 static void *IL2MethodUp(void *k, const char *nm, int pc) {
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, pc); if (m) return m; }
@@ -2175,6 +2242,24 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
         ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1}; if (f) ((void (*)(Col *))f)(&c); }];
     [self check:@"FPS / position overlay" pg:0 on:NO act:^(BOOL on) { [me setHud:on]; }];
+    // ==== Photon / match administration discovery ====
+    [self note:@"ROOM / MATCH TOOLS: these scans inspect the live 6.5.6 runtime without calling network methods. A Photon Master Client can coordinate its room, but cannot shut down Photon Cloud. 'End my room session' must be wired only after the exact game/Photon signatures and callbacks are verified." pg:0];
+    [self action:@"Scan Photon room / Master Client API" pg:0 act:^{
+        NSString *r = OERoomAPIScan(NO);
+        for (NSUInteger i = 0; i < r.length; i += 60)
+            [me addLog:[r substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, r.length - i))] on:YES];
+        [me setInfo:@"Photon scan complete - see Log tab"];
+    }];
+    [self action:@"Scan game match start / end API" pg:0 act:^{
+        NSString *r = OERoomAPIScan(YES);
+        for (NSUInteger i = 0; i < r.length; i += 60)
+            [me addLog:[r substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, r.length - i))] on:YES];
+        [me setInfo:@"Match scan complete - see Log tab"];
+    }];
+    [self action:@"End my room session (not wired yet)" pg:0 act:^{
+        [me addLog:@"NOT RUN: exact room close/leave signatures and callback flow are not yet verified." on:NO];
+        [me setInfo:@"Not wired - run both API scans and share the Log output"];
+    }];
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
@@ -2786,20 +2871,17 @@ static OEOpener *gOpener;
 // ===================== CROC LOGIN SYSTEM =====================
 #define API @"https://croc-mod2.bcwcroc.workers.dev"   // your Worker URL, no slash at the end
 #define HB_FAILS_MAX 3
-#define HB_INTERVAL 2   // seconds between ban checks (lower = faster crash after a ban)
+#define HB_INTERVAL 10
 static NSString *gUser, *gToken; static int gHbFails;
 
 static void CrashNow(void) {
-    static BOOL going; if (going) return; going = YES;
-    // watchdog on a background queue: kills the game even if the main thread is busy mid-match
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ abort(); });
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = gWin ?: UIApplication.sharedApplication.windows.firstObject;
         UIView *v = [[UIView alloc] initWithFrame:w.bounds]; v.backgroundColor = UIColor.blackColor;
         UILabel *l = [[UILabel alloc] initWithFrame:v.bounds]; l.text = @"Error 404"; l.textColor = UIColor.whiteColor;
         l.textAlignment = NSTextAlignmentCenter; l.font = [UIFont boldSystemFontOfSize:36];
         [v addSubview:l]; [w addSubview:v];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ abort(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ abort(); });
     });
 }
 static NSString *DevID(void) { return UIDevice.currentDevice.identifierForVendor.UUIDString ?: @"x"; }
@@ -3067,9 +3149,6 @@ static void ShowToast(UIWindow *w, NSString *text) {
             }];
             StartMod(); StartHeartbeat(); return;
         }
-        NSString *st = j[@"status"];
-        if ([st isEqualToString:@"banned"]) { CrashNow(); return; }   // banned accounts crash on login
-        if ([st isEqualToString:@"denied"]) { [g->_poll invalidate]; g->_poll = nil; [g setBusy:NO]; [g fail:@"Your request was denied."]; return; }
         if (c == 202) { if (!s) { [g setBusy:NO]; [g setStatus:1 text:@"Your request is still waiting for approval."]; } return; }
         [g->_poll invalidate]; g->_poll = nil; [g setBusy:NO];
         if (c == 400) [g fail:@"Username: 3-20 letters, numbers or _ only"];

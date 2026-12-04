@@ -1,4 +1,5 @@
 
+
 // ObjEditor v19.5 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v19.5: The game's own SendMyInfo()/0 (and AddPlayerInfo/5 on receivers) is the name sender. It is now called automatically 3 s and 8 s after your player object appears (after props.nickname
@@ -1059,8 +1060,17 @@ static BOOL IL2XReady(void) {
 // Photon or game methods: metadata names alone do not establish safe signatures or authority.
 static NSString *OERoomAPIScan(BOOL matchOnly) {
     if (gVer != 656) return @"Room API scan: this build is 6.5.6 only";
-    if (!IL2Ready() || !IL2XReady() || !gX.image_get_class_count || !gX.image_get_class)
-        return @"Room API scan: IL2CPP class-enumeration exports unavailable";
+    if (!IL2Ready()) return @"Room API scan: core IL2CPP reflection exports unavailable";
+    // Do not gate this scanner on IL2XReady(): that helper also requires unrelated
+    // array/static-field exports. Class enumeration needs only these two exports.
+    if (!gX.image_get_class_count)
+        *(void **)&gX.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+    if (!gX.image_get_class)
+        *(void **)&gX.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+    if (!gX.image_get_class_count || !gX.image_get_class)
+        return [NSString stringWithFormat:@"Room API scan: class enumeration symbols missing (count=%@, class=%@)",
+            gX.image_get_class_count ? @"found" : @"missing",
+            gX.image_get_class ? @"found" : @"missing"];
     const char *assemblies[] = {
         "Assembly-CSharp", "Assembly-CSharp-firstpass",
         "PhotonUnityNetworking", "PhotonRealtime", "Photon3Unity3D"

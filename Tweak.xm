@@ -1,7 +1,11 @@
 
 
-// ObjEditor v19.5 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.6 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v19.6: WORLD TAB. Picking a sky option (Day / Morning / Route 66 / Night / Night horizon) is now PERSISTENT: the sky picture is swapped in AND the fog color of
+//   EVERY scene (all level files, not just the one you are in) is forced to that sky's bottom color. The fog color is re-applied every 0.1 s, and every time a new scene/camera appears
+//   the sky picture is swapped again (retried a few times while the scene finishes loading). The scene's own sky/fog/background are captured per scene, so the "Default" option puts back the
+//   scene's REAL look instead of the first scene's. There is no "Roofs" skybox in the game files (Roofs is a map name, not a sky texture), so no Roofs option was added.
 // v19.5: The game's own SendMyInfo()/0 (and AddPlayerInfo/5 on receivers) is the name sender. It is now called automatically 3 s and 8 s after your player object appears (after props.nickname
 //   is held on your name), exceptions are caught and their message is shown, and diagnostics show the last broadcast result. Photon's own method names are scrambled in this build (that is why RPC/get_owner never matched).
 // v19.4: "Broadcast name" button: after props.nickname is held, calls the game's own 0-argument sync/send methods on your player (names containing sync/send + info/nick/name/player)
@@ -1692,6 +1696,9 @@ static void PlayerScaleTick(void) {
 #import "oe_sky.h"
 #import "oe_skydiag.h"
 
+// v19.6: persistent sky + fog (defined further down, next to SkySet)
+static void SkyPersistTick(void);
+
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -1704,6 +1711,7 @@ static void Enforce(void) {
     FOVTick();
     StealTick();
     SkyTick();
+    SkyPersistTick();   // v19.6: keeps the chosen sky's fog color on EVERY scene and re-swaps the sky picture when a new scene loads
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
     if (tick % 2 == 0) SilentAimTick();
@@ -1732,6 +1740,7 @@ static NSString *NewMsg(NSString *n, BOOL on) {
 }
 
 // Sky options. Day / Morning / Route 66 / Night swap the real sky picture on 6.5.6 (see oe_sky.h) and also set the matching flat color + fog.
+// v19.6: .c is the BOTTOM color of that sky picture. It is used as the fog color of EVERY scene while the option is on.
 static const struct { const char *n; Col c; } kSky[5] = {
     { "Day  (your sky image)",      { 0.129f, 0.624f, 0.988f, 1 } },
     { "Morning  (croc morning sky)",  { 0.498f, 0.580f, 0.631f, 1 } },
@@ -1739,6 +1748,7 @@ static const struct { const char *n; Col c; } kSky[5] = {
     { "Night  (croc v13 skybox)",   { 0.098f, 0.176f, 0.345f, 1 } },
     { "Night horizon  (flat color)", { 0.145f, 0.235f, 0.439f, 1 } },
 };
+static const int kSkyKind[5] = { 0, 0, 0, 1, -1 };   // sky option -> picture kind used by SkyApply (-1 = flat color only)
 static BOOL gSkySaved; static int gOrigClear; static Col gOrigBg, gOrigFog;
 static void SkySave(void) {
     if (gSkySaved) return; void *cam = MainCam(); if (!cam) return;
@@ -1754,6 +1764,44 @@ static void SkySet(int clear, Col bg, Col fog) {
     if (scf) ((void (*)(void *, int))scf)(cam, clear);
     if (sbg) ((void (*)(void *, Col *))sbg)(cam, &bg);
     if (sfog) ((void (*)(Col *))sfog)(&fog);
+}
+
+// ---- v19.6: PERSISTENT sky + fog. gSkyOpt = the active option (0..4) or -1 for the game's own look.
+//   * every tick (0.1 s) the fog color is forced to the sky's bottom color, so ALL scenes (each level file has its own fog settings that
+//     the game loads on scene start) end up with the same fog color, not just the scene you were in when you tapped the option;
+//   * when MainCam() changes (= a new scene loaded) the scene's OWN camera clear-flags / background / fog are captured first (so
+//     "Default" can restore the real look of whichever scene you are in), then the flat color is set and the sky picture is swapped again
+//     (retried every 0.8 s, up to 6 times, while the new scene finishes building its sky dome). ----
+static int gSkyOpt = -1; static void *gSkyCamSeen; static CFAbsoluteTime gSkyCamAt; static int gSkyTries;
+static void SkyFogNow(void) {
+    if (gSkyOpt < 0) return;
+    ICALL(sfog, "UnityEngine.RenderSettings::INTERNAL_set_fogColor"); if (!sfog) return;
+    Col c = kSky[gSkyOpt].c; ((void (*)(Col *))sfog)(&c);
+}
+static void SkyPersistTick(void) {
+    if (gSkyOpt < 0) return;
+    void *cam = MainCam(); if (!cam) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cam != gSkyCamSeen) {   // new scene / new camera
+        gSkyCamSeen = cam; gSkyCamAt = now; gSkyTries = 6;
+        ICALL(gcf, "UnityEngine.Camera::get_clearFlags"); ICALL(gbg, "UnityEngine.Camera::INTERNAL_get_backgroundColor"); ICALL(gfog, "UnityEngine.RenderSettings::INTERNAL_get_fogColor");
+        if (gcf) gOrigClear = ((int (*)(void *))gcf)(cam);
+        if (gbg) ((void (*)(void *, Col *))gbg)(cam, &gOrigBg);
+        Col f = {0};
+        if (gfog) {
+            ((void (*)(Col *))gfog)(&f);
+            Col m = kSky[gSkyOpt].c;   // don't "capture" our own color as the scene's original
+            if (fabsf(f.r - m.r) + fabsf(f.g - m.g) + fabsf(f.b - m.b) > 0.01f) gOrigFog = f;
+        }
+        gSkySaved = YES;
+        SkySet(2, kSky[gSkyOpt].c, kSky[gSkyOpt].c);
+    }
+    SkyFogNow();
+    if (gSkyTries > 0 && kSkyKind[gSkyOpt] >= 0 && now - gSkyCamAt > 0.8) {
+        gSkyCamAt = now; gSkyTries--;
+        NSString *why = nil; gSkyVerbose = NO; gSkyKind = kSkyKind[gSkyOpt];
+        if (SkyApply(gSkyKind, &why)) gSkyTries = 0;
+    }
 }
 
 static void *gCollider; static BOOL gColOn = YES;
@@ -2345,14 +2393,15 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         [_colRows addObject:r];
     }
     // ==== World tab (pg:4) ====
+    [self note:@"SKY + FOG: pick one option. The sky picture is swapped in and the fog color of EVERY scene (all levels) is set to that sky's bottom color. It stays on when a new map loads. Tap 'Default' to go back to each scene's own sky and fog." pg:4];
     {
-        OEBtn *b0 = [self check:@"Default sky + fog (the game's own)" pg:4 on:YES act:^(BOOL on) {
+        OEBtn *b0 = [self check:@"Default sky + fog (the game's own, every scene)" pg:4 on:YES act:^(BOOL on) {
             for (int j = 1; j < 6; j++) { OEBtn *o = me->_skyChecks[j]; o.selected = NO; [me styleCheck:o]; }
             OEBtn *d = me->_skyChecks[0]; d.selected = YES; [me styleCheck:d]; [me skyReset]; }];
         [_skyChecks addObject:b0];
     }
     for (int i = 0; i < 5; i++) {
-        OEBtn *b = [self check:[NSString stringWithFormat:@"%s + matching fog", kSky[i].n] pg:4 on:NO act:^(BOOL on) {
+        OEBtn *b = [self check:[NSString stringWithFormat:@"%s + fog on all scenes", kSky[i].n] pg:4 on:NO act:^(BOOL on) {
             for (int j = 0; j < 6; j++) if (j != i + 1) { OEBtn *o = me->_skyChecks[j]; o.selected = NO; [me styleCheck:o]; }
             if (on) [me sky:i]; else { OEBtn *d = me->_skyChecks[0]; d.selected = YES; [me styleCheck:d]; [me skyReset]; } }];
         [_skyChecks addObject:b];
@@ -2692,27 +2741,32 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     gUnlock = on; if (on) UnlockTick();
     [self setInfo:on ? (gVer == 441 ? @"Unlock all ON (experimental) - reopen the shop/arsenal to check" : @"Unlock all is 4.4.1 only") : @"Unlock all OFF"];
 }
-// i: 0 Day, 1 Morning, 2 Route 66, 3 Night (these four swap the real sky picture), 4 Night horizon (flat color + fog only).
+// v19.6: i: 0 Day, 1 Morning, 2 Route 66, 3 Night (these four swap the real sky picture), 4 Night horizon (flat color + fog only).
+// The option becomes PERSISTENT (gSkyOpt): fog color of every scene = this sky's bottom color, picture re-swapped on every new scene.
 - (void)sky:(int)i {
+    if (!MainCam()) { [self setInfo:@"No camera yet - load into a map first"]; return; }
+    if (gSkyOpt < 0) gSkySaved = NO;   // coming from the game's own look: capture THIS scene's original sky/fog first
     SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
-    SkySet(2, kSky[i].c, kSky[i].c);
-    static const int kKind[5] = { 0, 0, 0, 1, -1 };   // sky option -> picture kind used by SkyApply
+    gSkyOpt = i; gSkyCamSeen = MainCam(); gSkyCamAt = CFAbsoluteTimeGetCurrent(); gSkyTries = 0;
+    SkySet(2, kSky[i].c, kSky[i].c); SkyFogNow();
     gSkyVerbose = YES;
-    if (kKind[i] >= 0) {
-        NSString *why = nil; gSkyKind = kKind[i];
+    if (kSkyKind[i] >= 0) {
+        NSString *why = nil; gSkyKind = kSkyKind[i];
         BOOL ok = SkyApply(gSkyKind, &why);
         [self flushSkyLog];
-        [self setInfo:ok ? [NSString stringWithFormat:@"Sky: %s - real sky picture swapped in (fog color matched)", kSky[i].n]
-                         : [NSString stringWithFormat:@"Sky: %s - fog set, picture not swapped yet: %@", kSky[i].n, why ?: @"unknown"]];
+        if (!ok) gSkyTries = 6;   // keep retrying in the background
+        [self setInfo:ok ? [NSString stringWithFormat:@"Sky: %s - picture swapped in, fog of ALL scenes = its bottom color", kSky[i].n]
+                         : [NSString stringWithFormat:@"Sky: %s - fog set on all scenes, picture not swapped yet (retrying): %@", kSky[i].n, why ?: @"unknown"]];
         return;
     }
     SkyRestore(); [self flushSkyLog];
-    [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat color + matching fog)", kSky[i].n]];
+    [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat color + fog on all scenes)", kSky[i].n]];
 }
 - (void)skyReset {
+    gSkyOpt = -1; gSkyTries = 0; gSkyCamSeen = NULL;
     gSkyVerbose = YES; SkyRestore(); [self flushSkyLog];
     if (!gSkySaved) { [self setInfo:@"Sky restored to the game's own picture"]; return; }
-    SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to the game's originals"];
+    SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to this scene's own look (other scenes use their own again)"];
 }
 - (void)tpEnemy {
     void *me = MyPlayer(); if (!me) { [self setInfo:@"No player found (start a mission first)"]; return; }
@@ -3039,7 +3093,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_card addSubview:_main];
 
-    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v18.9"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v19.6"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

@@ -2786,17 +2786,20 @@ static OEOpener *gOpener;
 // ===================== CROC LOGIN SYSTEM =====================
 #define API @"https://croc-mod2.bcwcroc.workers.dev"   // your Worker URL, no slash at the end
 #define HB_FAILS_MAX 3
-#define HB_INTERVAL 10
+#define HB_INTERVAL 2   // seconds between ban checks (lower = faster crash after a ban)
 static NSString *gUser, *gToken; static int gHbFails;
 
 static void CrashNow(void) {
+    static BOOL going; if (going) return; going = YES;
+    // watchdog on a background queue: kills the game even if the main thread is busy mid-match
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ abort(); });
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = gWin ?: UIApplication.sharedApplication.windows.firstObject;
         UIView *v = [[UIView alloc] initWithFrame:w.bounds]; v.backgroundColor = UIColor.blackColor;
         UILabel *l = [[UILabel alloc] initWithFrame:v.bounds]; l.text = @"Error 404"; l.textColor = UIColor.whiteColor;
         l.textAlignment = NSTextAlignmentCenter; l.font = [UIFont boldSystemFontOfSize:36];
         [v addSubview:l]; [w addSubview:v];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ abort(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ abort(); });
     });
 }
 static NSString *DevID(void) { return UIDevice.currentDevice.identifierForVendor.UUIDString ?: @"x"; }
@@ -3064,6 +3067,9 @@ static void ShowToast(UIWindow *w, NSString *text) {
             }];
             StartMod(); StartHeartbeat(); return;
         }
+        NSString *st = j[@"status"];
+        if ([st isEqualToString:@"banned"]) { CrashNow(); return; }   // banned accounts crash on login
+        if ([st isEqualToString:@"denied"]) { [g->_poll invalidate]; g->_poll = nil; [g setBusy:NO]; [g fail:@"Your request was denied."]; return; }
         if (c == 202) { if (!s) { [g setBusy:NO]; [g setStatus:1 text:@"Your request is still waiting for approval."]; } return; }
         [g->_poll invalidate]; g->_poll = nil; [g setBusy:NO];
         if (c == 400) [g fail:@"Username: 3-20 letters, numbers or _ only"];

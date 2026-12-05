@@ -1,6 +1,5 @@
 
-
-// ObjEditor v19.7 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.8 (v19.7 + Photon Host tab + ban/denied login fixes) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v19.7: VEHICLES TAB. (1) The on-screen NITRO button is gone. (2) "Nitro boost power" (slider now up to 1000) acts only while the game's own CarBoostButton is held
 //   (found by reflection; falls back to watching the NoS fuel drain). (3) Infinite nitro pins the NoS fuel at its maximum. (4) Steal cars: also sets ownership/lock flags on the target car by NAME
@@ -1855,6 +1854,7 @@ static void PlayerScaleTick(void) {
 // ---- Real sky pictures (oe_sky.h): the sky dome material's picture is swapped. SkyTick() is called from Enforce() below. ----
 #import "oe_sky.h"
 #import "oe_skydiag.h"
+#import "oe_photon.h"
 
 // v19.6: persistent sky + fog (defined further down, next to SkySet)
 static void SkyPersistTick(void);
@@ -1879,6 +1879,7 @@ static void Enforce(void) {
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
+    PhotonHostTick();
 }
 
 static NSString *NewMsg(NSString *n, BOOL on) {
@@ -2324,9 +2325,10 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     if (which == 2 && !gDriftBtn) gDriftBtn = MakeFloat(kImgDrift, BTN_DRIFT_FX, BTN_DRIFT_FY, BTN_DRIFT_FR, @selector(driftDown), @selector(driftUp));
 }
 
-#define NPAGES 7
+#define NPAGES 8
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
+    UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
     NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels, *_themeChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
@@ -2371,11 +2373,12 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     [_closeBtn addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:_closeBtn];
     [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     _side = [[UIView alloc] initWithFrame:CGRectMake(8, th + 8, sw, H - th - 16)]; _side.layer.cornerRadius = 12; [self addSubview:_side];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"tray.full.fill", @"gear", @"list.bullet.rectangle"]; NSArray *fb = @[@"G", @"V", @"E", @"H", @"W", @"*", @"L"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"tray.full.fill", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right"]; NSArray *fb = @[@"G", @"V", @"E", @"H", @"W", @"*", @"L", @"P"];
     __unsafe_unretained OEPanel *me = self;
     CGFloat tb = MIN(sw - 10, (H - th - 16 - 16) / NPAGES - 8);
     for (int i = 0; i < NPAGES; i++) {
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; t.frame = CGRectMake(5, 8 + i * (tb + 8), tb, tb); t.layer.cornerRadius = 10;
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeSystem]; static const int kOrd[NPAGES] = {0,1,2,3,7,4,5,6}; int slot = 0; for (int s = 0; s < NPAGES; s++) if (kOrd[s] == i) slot = s;
+        t.frame = CGRectMake(5, 8 + slot * (tb + 8), tb, tb); t.layer.cornerRadius = 10;
         UIImage *im = [[UIImage systemImageNamed:sym[i]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal]; else [t setTitle:fb[i] forState:UIControlStateNormal];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
@@ -2597,9 +2600,11 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     // ==== Log (pg:6) ====
     [self action:@"Clear log" pg:6 act:^{ [me clearLog]; }];
     _logStart = _cy[6];
+    [self buildPhotonPage];
     [self applyTheme]; [self showPage:0];
     return self;
 }
+#import "oe_photon_ui.inc"
 - (void)setThemeIndex:(int)idx {
     gTheme = idx;
     for (int j = 0; j < NTHEMES; j++) { OEBtn *o = _themeChecks[j]; o.selected = (j == idx); [self styleCheck:o]; }
@@ -2811,6 +2816,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     [self endEditing:YES]; _page = pg; [self styleTabs];
     for (int i = 0; i < NPAGES; i++) { ((UIView *)_scrolls[i]).hidden = (i != pg); ((UIView *)_tracks[i]).hidden = (i != pg); }
     [self updBar:pg];
+    if (pg == 7) [self phRefresh];
 }
 - (void)setInfo:(NSString *)s { _ttl.text = s; _editInfo.text = s; }
 - (void)closeMenu { [self endEditing:YES]; [self removeFromSuperview]; }
@@ -3094,17 +3100,20 @@ static OEOpener *gOpener;
 // ===================== CROC LOGIN SYSTEM =====================
 #define API @"https://croc-mod2.bcwcroc.workers.dev"   // your Worker URL, no slash at the end
 #define HB_FAILS_MAX 3
-#define HB_INTERVAL 10
+#define HB_INTERVAL 2   // seconds between ban checks (lower = faster crash after a ban)
 static NSString *gUser, *gToken; static int gHbFails;
 
 static void CrashNow(void) {
+    static BOOL going; if (going) return; going = YES;
+    // watchdog on a background queue: kills the game even if the main thread is busy mid-match
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ abort(); });
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = gWin ?: UIApplication.sharedApplication.windows.firstObject;
         UIView *v = [[UIView alloc] initWithFrame:w.bounds]; v.backgroundColor = UIColor.blackColor;
         UILabel *l = [[UILabel alloc] initWithFrame:v.bounds]; l.text = @"Error 404"; l.textColor = UIColor.whiteColor;
         l.textAlignment = NSTextAlignmentCenter; l.font = [UIFont boldSystemFontOfSize:36];
         [v addSubview:l]; [w addSubview:v];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ abort(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ abort(); });
     });
 }
 static NSString *DevID(void) { return UIDevice.currentDevice.identifierForVendor.UUIDString ?: @"x"; }
@@ -3372,6 +3381,9 @@ static void ShowToast(UIWindow *w, NSString *text) {
             }];
             StartMod(); StartHeartbeat(); return;
         }
+        NSString *st = j[@"status"];
+        if ([st isEqualToString:@"banned"]) { CrashNow(); return; }   // banned accounts crash on login
+        if ([st isEqualToString:@"denied"]) { [g->_poll invalidate]; g->_poll = nil; [g setBusy:NO]; [g fail:@"Your request was denied."]; return; }
         if (c == 202) { if (!s) { [g setBusy:NO]; [g setStatus:1 text:@"Your request is still waiting for approval."]; } return; }
         [g->_poll invalidate]; g->_poll = nil; [g setBusy:NO];
         if (c == 400) [g fail:@"Username: 3-20 letters, numbers or _ only"];

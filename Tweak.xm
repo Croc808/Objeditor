@@ -34,7 +34,7 @@
 //      calls the game's own GetInCar(). Steal cars rescans 4x per second.
 //   2) NAME: set once, stays put, local only. The 3-second SetNick re-apply loop is gone. The name is applied when you tap Set name, once
 //      whenever a new player object appears (new mission / respawn), and once a few seconds after login (lobby). keyName is saved for next launch.
-//   3) SINGLE-PLAYER ONLY: Silent aim and Telekill now only affect mission enemies. They no longer look for or touch other players.
+//   3) ONLY-PLAYER ONLY: Silent aim and Telekill now only affect real-online enemies. They no longer look for or touch NPC/offline enemies.
 // v18.5: KindOf hierarchy walk, FindObjectsOfTypeAll fallback, forced own-name fields always overwritten.
 // v18.4: Auto shoot rewrite, infinite ammo on every live weapon, name scan remembers old names first.
 // v18.3: Free camera offsets, invisibility hides every renderer, set name pushes through PlayerPrefs.

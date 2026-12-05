@@ -2,7 +2,7 @@
 // It only READS what every Photon client can already see: the lobby statistics, the room list, and the players of the room you are in.
 // It never writes game/Photon state and never sends a network operation.
 // Import this AFTER oe_skydiag.h (it uses SafeRead, ObjIs, KindOf, ClassName, IL2*, FieldList, ReadMStr, ArrAt, NameStripTags, MyPlayer, gIL2).
-// The LAST line of this file imports oe_photon_host.h, so the actions layer can never be missing (that was the v20.1 build failure).
+// oe_photon_host.h must be imported right AFTER this file in the main source (it already is: #import "oe_photon.h" then #import "oe_photon_host.h").
 // Photon's method names may be scrambled in this build, so every lookup tries several names (PUN 1 and PUN 2 spellings) and fails soft;
 // "Photon diagnostics" prints what it found so the lookups can be tuned.
 #pragma once
@@ -419,4 +419,4 @@ static NSString *PhDiag(void) {
     return s;
 }
 
-#import "oe_photon_host.h
+// ---- end of oe_photon.h ----

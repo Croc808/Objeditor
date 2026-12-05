@@ -1,7 +1,12 @@
 
 
-// ObjEditor v19.6 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v19.7 - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v19.7: VEHICLES TAB. (1) The on-screen NITRO button is gone. (2) "Nitro boost power" (slider now up to 1000) acts only while the game's own CarBoostButton is held
+//   (found by reflection; falls back to watching the NoS fuel drain). (3) Infinite nitro pins the NoS fuel at its maximum. (4) Steal cars: also sets ownership/lock flags on the target car by NAME
+//   (isMine / locked / busy ...) before the game's GetInCar runs, and switches on the game's own "buttonGetInCar" object while a car is within 12 m. Steal diagnostics button added.
+//   (5) New "Remove car spawn cooldown" toggle: every int/float field with car + respawn/cooldown/spawntime/wait in its name is held at 0 (originals restored when off) + a diagnostics button.
+//   Fields are found at runtime through il2cpp reflection (FieldList), so no new hard-coded offsets are used.
 // v19.6: WORLD TAB. Picking a sky option (Day / Morning / Route 66 / Night / Night horizon) is now PERSISTENT: the sky picture is swapped in AND the fog color of
 //   EVERY scene (all level files, not just the one you are in) is forced to that sky's bottom color. The fog color is re-applied every 0.1 s, and every time a new scene/camera appears
 //   the sky picture is swapped again (retried a few times while the scene finishes loading). The scene's own sky/fog/background are captured per scene, so the "Default" option puts back the
@@ -521,7 +526,7 @@ static void LockRespawnTick(void) {
 #define SPEED_CAP 1000.f  // never push beyond this many m/s
 #define JUMP_BASE 7.0f    // m/s of upward speed per 1.0 of the car jump multiplier (JUMP button)
 static BOOL gCarJumpOn, gCarSpeedOn, gSteal; static float gCarJumpMult = 1.f, gCarSpeedMult = 1.f;
-static BOOL gNitroOn, gNitroHeld; static float gNitroAccel __attribute__((unused)) = 40.f;
+static BOOL gNitroOn;   // v19.7: the on-screen NITRO button is gone; nitro power now acts while the game's CarBoostButton is held
 static BOOL gInfNitro; static float gNitroMult = 1.f;
 static BOOL SaneF(float v) { return v == v && fabsf(v) > 0.001f && fabsf(v) < 1e6f; }
 static BOOL RdF(void *b, int off, float *o) { return b && SafeRead((char *)b + off, o, 4) && SaneF(*o); }
@@ -629,10 +634,12 @@ static void CarModsTick(void) {
         }
     } else if (z->as && !ws) CarRestoreSpeed(z, c);
 }
-// Nitro: while the on-screen NITRO button is held, push the car forward with the nitro power (m/s^2).
+// Nitro (v19.7): the power slider acts only while the game's own CarBoostButton is held (BoostButtonHeld, defined with the reflection helpers),
+// or while the NoS fuel is visibly draining (the game is boosting). Infinite nitro pins the NoS fuel at its maximum.
+static BOOL BoostButtonHeld(void);
 static void NitroTick(void) {
     static void *car; static float maxNos, last; static CFAbsoluteTime boostUntil;
-    if (!gNitroOn && !gInfNitro && !gNitroHeld) { car = NULL; return; }
+    if (!gNitroOn && !gInfNitro) { car = NULL; return; }
     void *c = CurCar(); void *r = c ? RccOf(c) : NULL;
     if (!r) { car = NULL; return; }
     float nos = 0;
@@ -640,14 +647,14 @@ static void NitroTick(void) {
     if (r != car) { car = r; maxNos = nos; last = nos; boostUntil = 0; }
     if (nos > maxNos) maxNos = nos;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (nos < last - 0.0005f) boostUntil = now + 0.15;   // the game is boosting right now
-    if (((gNitroOn && now < boostUntil) || gNitroHeld) && PhysOK()) {
+    if (nos < last - 0.0005f) boostUntil = now + 0.15;   // the game's own boost is draining fuel right now
+    BOOL held = BoostButtonHeld() || now < boostUntil;    // CarBoostButton pressed OR fuel draining
+    if (gNitroOn && held && PhysOK()) {
         void *rb = RigOf(r); V3 vel = {0}, fw;
-        float m = MAX(gNitroMult, 2.f);   // button always gives at least a x2 push
         if (rb && RigVel(rb, &vel) && CarFwd(c, &fw) && sqrtf(vel.x*vel.x + vel.y*vel.y + vel.z*vel.z) < SPEED_CAP)
-            RigAccel(rb, fw, (m - 1.f) * SPEED_PUSH);
+            RigAccel(rb, fw, (gNitroMult - 1.f) * SPEED_PUSH);   // power slider only acts while the boost button is down
     }
-    if (gInfNitro && nos < maxNos) { *(float *)((char *)r + OFF_RCC_NOS) = maxNos; nos = maxNos; }
+    if (gInfNitro && nos < maxNos) { *(float *)((char *)r + OFF_RCC_NOS) = maxNos; nos = maxNos; }   // fuel pinned at full
     last = nos;
 }
 // Drift: while the on-screen DRIFT button is held, the car's handbrake input is forced to 1 (works on every car).
@@ -668,10 +675,13 @@ static NSString *DoCarJump(void) {
     return @"Jump!";
 }
 // ---- Steal cars (v18.6). The game only fills nearestCar when its own trigger fires, so we find the nearest car ourselves: every live
-//   CarBehavior (subclasses included, via KindOf) within 12 m. forward declarations: these are defined further down with the il2cpp helpers. ----
+//   CarBehavior (subclasses included, via KindOf) within 12 m. forward declarations: these are defined further down with the il2cpp helpers.
+//   v19.7: StealPrepCar() sets ownership/lock flags on the target car by name, ShowGetInCarButton() switches on the game's own get-in button. ----
 static BOOL KindOf(void *o, const char *nm);
 static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly);
 static BOOL IL2Ready(void);
+static void StealPrepCar(void *car);
+static void ShowGetInCarButton(void);
 static void *FindNearestCar(void) {
     void *p = MyPlayer(); if (!p || !IL2Ready()) return NULL;
     void *pt = GetTransform(p); if (!pt) return NULL;
@@ -698,6 +708,8 @@ static void StealTick(void) {
     void *nc = FindNearestCar(); if (!nc) return;
     *(void **)((char *)p + OFF_NEARCAR) = nc;
     *(void **)((char *)p + OFF_WANTCAR) = nc;
+    StealPrepCar(nc);          // v19.7: make the car look like yours (ownership/lock flags by name)
+    ShowGetInCarButton();      // v19.7: switch on the game's own get-in (door) button while a car is within 12 m
 }
 // "Enter nearest car now": finds the nearest car, sets nearestCar + carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (no arguments).
 static NSString *EnterNearestCar(void) {
@@ -709,6 +721,7 @@ static NSString *EnterNearestCar(void) {
     void *nc = FindNearestCar(); if (!nc) return @"No car within 12 m";
     *(void **)((char *)p + OFF_NEARCAR) = nc;
     *(void **)((char *)p + OFF_WANTCAR) = nc;
+    StealPrepCar(nc);
     ((void (*)(void *, void *))G(gGetInCarAddr))(p, NULL); // PlayerBehavior::GetInCar()
     return @"Tried to enter the nearest car";
 }
@@ -935,7 +948,9 @@ static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
-static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
+static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
+static void CooldownTick(void);
+static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1143,6 +1158,151 @@ static BOOL KindOf(void *o, const char *nm) {
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { const char *n = gIL2.class_get_name(k); if (n && !strcmp(n, nm)) return YES; }
     return NO;
 }
+
+// ===== v19.7: field-by-name helpers, CarBoostButton, steal prep, car cooldown =====
+// FieldList: [name, il2cpp type (2 bool, 8 int, 12 float, 18 class), offset] for every instance field of an object's class chain (cached per class).
+static NSArray *FieldList(void *obj) {
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    if (!obj || !IL2Ready()) return nil;
+    void *k0 = gIL2.object_get_class(obj); if (!k0) return nil;
+    NSValue *key = [NSValue valueWithPointer:k0]; NSArray *hit = cache[key]; if (hit) return hit;
+    NSMutableArray *a = [NSMutableArray array]; void *k = k0;
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;   // skip static fields
+            const char *fn = gIL2.field_get_name(fi); if (!fn) continue;
+            void *ty = gIL2.field_get_type(fi); int tt = ty ? gIL2.type_get_type(ty) : 0;
+            size_t off = gIL2.field_get_offset(fi); if (!off || off > 8192) continue;
+            [a addObject:@[[NSString stringWithUTF8String:fn], @(tt), @(off)]];
+        }
+    }
+    cache[key] = a; return a;
+}
+static NSString *ObjClassName(void *o) {
+    const char *n = (o && IL2Ready()) ? gIL2.class_get_name(gIL2.object_get_class(o)) : NULL;
+    return n ? [NSString stringWithUTF8String:n] : @"?";
+}
+
+// CarBoostButton: the game's on-screen boost button. "Held" = any bool field named press/hold/down/held is true.
+static void *gBB, *gBBk; static CFAbsoluteTime gBBt;
+static BOOL BoostButtonHeld(void) {
+    if (gVer != 656 || !IL2Ready()) return NO;
+    if (gBB) { void *k = NULL; if (!SafeRead(gBB, &k, 8) || k != gBBk) gBB = NULL; }
+    if (!gBB) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gBBt < 0.5) return NO; gBBt = now;
+        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && KindOf(o, "CarBoostButton")) { gBB = o; SafeRead(o, &gBBk, 8); break; } }
+        if (!gBB) return NO;
+    }
+    for (NSArray *f in FieldList(gBB)) {
+        if ([f[1] intValue] != 2) continue;
+        NSString *n = [f[0] lowercaseString];
+        if (![n containsString:@"press"] && ![n containsString:@"hold"] && ![n containsString:@"down"] && ![n containsString:@"held"]) continue;
+        unsigned char v = 0; if (SafeRead((char *)gBB + [f[2] intValue], &v, 1) && v == 1) return YES;
+    }
+    return NO;
+}
+
+// Steal cars: make the target car look like "yours" (ownership / lock flags found by name) before the game's GetInCar runs.
+static void StealPrepCar(void *car) {
+    static const char *allow[] = { "isMine", "_isMine", "photonIsMine", "canGetIn", "canGetInCar", "mayGetIn" };
+    static const char *block[] = { "locked", "isLocked", "isBusy", "busy", "hasDriver", "isOccupied", "occupied", "isOwned", "owned" };
+    for (NSArray *f in FieldList(car)) {
+        if ([f[1] intValue] != 2) continue;
+        const char *n = [f[0] UTF8String]; int v = -1;
+        for (size_t i = 0; i < sizeof allow / sizeof *allow; i++) if (!strcasecmp(n, allow[i])) v = 1;
+        for (size_t i = 0; i < sizeof block / sizeof *block; i++) if (!strcasecmp(n, block[i])) v = 0;
+        if (v < 0) continue;
+        unsigned char *p = (unsigned char *)car + [f[2] intValue], cur = 9;
+        if (SafeRead(p, &cur, 1) && cur <= 1) *p = (unsigned char)v;
+    }
+}
+// Door button: finds a live object holding a class-typed field called "buttonGetInCar" and switches its GameObject on (best effort, 6.5.6 only).
+static void ShowGetInCarButton(void) {
+    static void *holder, *holderK; static int off = -1; static CFAbsoluteTime t;
+    ICALL(sa, "UnityEngine.GameObject::SetActive"); if (!sa || !IL2Ready()) return;
+    if (holder) { void *k = NULL; if (!SafeRead(holder, &k, 8) || k != holderK) holder = NULL; }
+    if (!holder) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - t < 2.0) return; t = now;
+        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO);
+        for (long long i = 0; i < n && arr && !holder; i++) { void *o = ArrAt(arr, i); if (!o) continue;
+            for (NSArray *f in FieldList(o)) if ([f[1] intValue] == 18 && !strcasecmp([f[0] UTF8String], "buttonGetInCar")) { holder = o; off = [f[2] intValue]; SafeRead(o, &holderK, 8); break; } }
+        if (!holder) return;
+    }
+    void *b = NULL; if (off < 0 || !SafeRead((char *)holder + off, &b, 8) || !b || (uintptr_t)b < 0x100000000ULL) return;
+    void *go = KindOf(b, "GameObject") ? b : GOOf(b); if (!go) return;
+    ((void (*)(void *, BOOL))sa)(go, YES);
+}
+static NSString *StealDiag(void) {
+    void *c = CurCar() ?: FindNearestCar(); void *p = MyPlayer();
+    if (!c || !p) return @"Stand next to a car (or sit in one) in a mission first";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@ bool fields: ", ObjClassName(c)];
+    for (NSArray *f in FieldList(c)) if ([f[1] intValue] == 2) {
+        unsigned char v = 9; SafeRead((char *)c + [f[2] intValue], &v, 1); [s appendFormat:@"%@=%d, ", f[0], v]; }
+    [s appendString:@"| player methods: "];
+    void *k = gIL2.object_get_class(p);
+    for (int d = 0; k && d < 6; d++, k = gIL2.class_get_parent(k)) { void *it = NULL, *m;
+        while ((m = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(m);
+            if (n && (strcasestr(n, "getin") || strcasestr(n, "maygetin") || strcasestr(n, "car"))) [s appendFormat:@"%s/%u, ", n, gIL2.method_get_param_count(m)]; } }
+    return s;
+}
+
+// Remove car spawn cooldown: every int/float field whose name has "car" + respawn/cooldown/spawntime/wait (chase cars excluded) is held at 0; originals are restored when it is turned off.
+static NSMutableArray *gCDList; static CFAbsoluteTime gCDT; static NSMutableDictionary *gCDOrig;
+static BOOL CDName(const char *cn) {
+    NSString *s = [NSString stringWithUTF8String:cn].lowercaseString;
+    if ([s containsString:@"chase"] || ![s containsString:@"car"]) return NO;
+    return [s containsString:@"respawn"] || [s containsString:@"cooldown"] || [s containsString:@"spawntime"] || [s containsString:@"wait"];
+}
+static NSArray *CDFields(void *o) {
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    void *k = NULL; if (!SafeRead(o, &k, 8)) return nil;
+    NSValue *key = [NSValue valueWithPointer:k]; NSArray *h = cache[key]; if (h) return h;
+    NSMutableArray *a = [NSMutableArray array];
+    for (NSArray *f in FieldList(o)) { int t = [f[1] intValue]; if ((t == 12 || t == 8) && CDName([f[0] UTF8String])) [a addObject:f]; }
+    cache[key] = a; return a;
+}
+static void CooldownTick(void) {
+    if (!gCDOrig) gCDOrig = [NSMutableDictionary dictionary];
+    if (!gNoCarCD) {
+        for (NSArray *e in gCDList) { void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
+            NSNumber *orig = gCDOrig[[NSString stringWithFormat:@"%p:%@", o, e[2]]];
+            if (orig && SafeRead(o, &k2, 8) && k2 == k) WPutI(o, [e[2] intValue], (int)orig.unsignedIntValue); }
+        gCDList = nil; [gCDOrig removeAllObjects]; return;
+    }
+    if (gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gCDList || now - gCDT > 1.0) {
+        gCDT = now; NSMutableArray *a = [NSMutableArray array];
+        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO);
+        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (!o) continue;
+            NSArray *fl = CDFields(o); if (!fl.count) continue; void *k = NULL; SafeRead(o, &k, 8);
+            for (NSArray *f in fl) [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], f[2]]]; }
+        gCDList = a;
+    }
+    for (NSArray *e in gCDList) {
+        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL; int off = [e[2] intValue];
+        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
+        unsigned cur = 0; if (!SafeRead((char *)o + off, &cur, 4)) continue;
+        NSString *key = [NSString stringWithFormat:@"%p:%@", o, e[2]];
+        if (!gCDOrig[key]) gCDOrig[key] = @(cur);
+        if (cur) WPutI(o, off, 0);
+    }
+}
+static NSString *CooldownDiag(void) {
+    if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
+    NSMutableString *s = [NSMutableString string]; void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO); int cnt = 0;
+    for (long long i = 0; i < n && arr && cnt < 60; i++) { void *o = ArrAt(arr, i); if (!o) continue;
+        for (NSArray *f in FieldList(o)) { int t = [f[1] intValue]; NSString *nm = [f[0] lowercaseString];
+            if ((t != 12 && t != 8) || (![nm containsString:@"respawn"] && ![nm containsString:@"cooldown"])) continue;
+            int raw = 0; SafeRead((char *)o + [f[2] intValue], &raw, 4);
+            if (t == 12) { float fv; memcpy(&fv, &raw, 4); [s appendFormat:@"%@.%@(f)=%.4g%s, ", ObjClassName(o), f[0], fv, CDName([f[0] UTF8String]) ? " [ZEROED]" : ""]; }
+            else [s appendFormat:@"%@.%@(i)=%d%s, ", ObjClassName(o), f[0], raw, CDName([f[0] UTF8String]) ? " [ZEROED]" : ""];
+            cnt++; } }
+    return s.length ? s : @"No respawn/cooldown fields found on live objects - open the car spawn menu first";
+}
+
 // ---- Gradient name builder + broadcast toggle ----
 
 static NSString *NameStripTags(NSString *s) {
@@ -2125,21 +2285,19 @@ static OEBorder *gBd; static CADisplayLink *gAnim;
 }
 @end
 
-// ---- On-screen NITRO / JUMP / DRIFT buttons. Images + positions come from oe_btn.h (cut from the Rocket Ball screenshot). ----
+// ---- On-screen JUMP / DRIFT buttons (v19.7: the NITRO button was removed). Images + positions come from oe_btn.h (cut from the Rocket Ball screenshot). ----
 @interface OEFl : NSObject
-+ (void)nitroDown; + (void)nitroUp; + (void)jumpDown; + (void)driftDown; + (void)driftUp;
++ (void)jumpDown; + (void)driftDown; + (void)driftUp;
 + (void)vDown:(UIButton *)b; + (void)vUp:(UIButton *)b;
 @end
 @implementation OEFl
-+ (void)nitroDown { gNitroHeld = YES; }
-+ (void)nitroUp { gNitroHeld = NO; }
 + (void)jumpDown { DoCarJump(); }
 + (void)driftDown { gDriftHeld = YES; }
 + (void)driftUp { gDriftHeld = NO; }
 + (void)vDown:(UIButton *)b { b.alpha = 0.6; b.layer.shadowColor = [UIColor yellowColor].CGColor; b.layer.shadowOpacity = 1; b.layer.shadowRadius = 10; b.layer.shadowOffset = CGSizeZero; }
 + (void)vUp:(UIButton *)b { b.alpha = 1; b.layer.shadowOpacity = 0; }
 @end
-static UIButton *gNitroBtn, *gJumpBtn, *gDriftBtn;
+static UIButton *gJumpBtn, *gDriftBtn;
 static UIButton *MakeFloat(const char *b64, CGFloat fx, CGFloat fy, CGFloat fr, SEL dn, SEL up) {
     CGRect b = gWin.bounds; CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height), r = fr * H;
     UIButton *bt = [UIButton buttonWithType:UIButtonTypeCustom]; bt.frame = CGRectMake(fx * W - r, fy * H - r, 2 * r, 2 * r);
@@ -2154,16 +2312,14 @@ static UIButton *MakeFloat(const char *b64, CGFloat fx, CGFloat fy, CGFloat fr, 
     if (up) [bt addTarget:OEFl.class action:up forControlEvents:ue];
     [gWin addSubview:bt]; return bt;
 }
-// which: 0 = NITRO, 1 = JUMP, 2 = DRIFT
+// which: 1 = JUMP, 2 = DRIFT (0 = the old NITRO button, removed in v19.7)
 static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     if (!on) {
-        if (which == 0) { [gNitroBtn removeFromSuperview]; gNitroBtn = nil; gNitroHeld = NO; }
-        else if (which == 1) { [gJumpBtn removeFromSuperview]; gJumpBtn = nil; }
-        else { [gDriftBtn removeFromSuperview]; gDriftBtn = nil; gDriftHeld = NO; }
+        if (which == 1) { [gJumpBtn removeFromSuperview]; gJumpBtn = nil; }
+        else if (which == 2) { [gDriftBtn removeFromSuperview]; gDriftBtn = nil; gDriftHeld = NO; }
         return;
     }
     if (!gWin) return;
-    if (which == 0 && !gNitroBtn) gNitroBtn = MakeFloat(kImgNitro, BTN_NITRO_FX, BTN_NITRO_FY, BTN_NITRO_FR, @selector(nitroDown), @selector(nitroUp));
     if (which == 1 && !gJumpBtn) gJumpBtn = MakeFloat(kImgJump, BTN_JUMP_FX, BTN_JUMP_FY, BTN_JUMP_FR, @selector(jumpDown), nil);
     if (which == 2 && !gDriftBtn) gDriftBtn = MakeFloat(kImgDrift, BTN_DRIFT_FX, BTN_DRIFT_FY, BTN_DRIFT_FR, @selector(driftDown), @selector(driftUp));
 }
@@ -2323,22 +2479,25 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     [self action:@"Reset free camera (X/Y/Z back to 0)" pg:0 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];
     // ==== Vehicles tab (pg:1) ====
-    [self note:@"Car and Titan mods (6.5.6). NITRO/JUMP/DRIFT buttons, the speed push and the nitro slider need the NEWER 6.5.6 build. If something does nothing, tap CHECK ALL while driving and read the Log tab." pg:1];
+    [self note:@"Car and Titan mods (6.5.6). Nitro power works with the game's own boost button (CarBoostButton). Speed push and the nitro slider need the NEWER 6.5.6 build. Steal cars + cooldown are by-name best effort: if one does nothing, run its diagnostics button and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
-    [self check:@"Steal cars (door button targets the nearest car within 12 m, even enemy ones)" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
+    [self check:@"Steal cars (door button targets the nearest car within 12 m, even other players')" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
     [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
     void (^dumpLog)(NSString *) = ^(NSString *s) { for (NSUInteger i = 0; i < s.length; i += 60) [me addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES]; };
+    [self action:@"Steal cars diagnostics (stand next to a car)" pg:1 act:^{ dumpLog(StealDiag()); [me setInfo:@"Steal diagnostics done - see Log tab"]; }];
+    [self check:@"Remove car spawn cooldown (instant respawn of your car)" pg:1 on:NO act:^(BOOL on) {
+        gNoCarCD = on; [me setInfo:on ? (gVer == 656 ? @"Car cooldown removal ON - run 'Car cooldown diagnostics' if the wait is still there" : @"Car cooldown removal is 6.5.6 only") : @"Car cooldown removal OFF (original timers restored)"]; }];
+    [self action:@"Car cooldown diagnostics (open the car spawn menu first)" pg:1 act:^{ dumpLog(CooldownDiag()); [me setInfo:@"Cooldown scan done - see Log tab"]; }];
     [self action:@"Scan car offsets (sit in a car first)" pg:1 act:^{ dumpLog(CarScan()); [me setInfo:@"Car scan done - see Log tab"]; }];
     [self action:@"CHECK ALL car-tab mods (sit in a car first)" pg:1 act:^{ dumpLog(CarVerify()); [me setInfo:@"Check done - see Log tab"]; }];
     [self action:@"Dump RCC float fields" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
     [self action:@"Dump car float fields" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
     [self slider:@"Car jump height (x multiplier - game's own jump button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
         gCarJumpMult = v; gCarJumpOn = (v != 1.f); [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
-    [self slider:@"Nitro boost power (x multiplier - game's own boost button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
-        gNitroMult = v; gNitroOn = (v > 1.001f); [me setInfo:[NSString stringWithFormat:@"Nitro boost power x%.3g (applies while the game's boost is held)", v]]; }];
-    [self check:@"Infinite nitro (never run out while boosting)" pg:1 on:NO act:^(BOOL on) {
+    [self slider:@"Nitro boost power (x multiplier, CarBoostButton - up to 1000)" pg:1 min:0.1f max:1000.f def:1.f tmax:1000.f log:YES act:^(float v) {
+        gNitroMult = v; gNitroOn = (v > 1.001f); [me setInfo:[NSString stringWithFormat:@"Nitro boost power x%.3g (applies while CarBoostButton is held)", v]]; }];
+    [self check:@"Infinite nitro (nitro fuel locked at full while boosting)" pg:1 on:NO act:^(BOOL on) {
         gInfNitro = on; [me setInfo:on ? (CurCar() ? @"Infinite nitro ON" : @"Infinite nitro ON - applies while you are driving a car") : @"Infinite nitro OFF"]; }];
-    [self check:@"On-screen NITRO button (hold to boost)" pg:1 on:NO act:^(BOOL on) { FloatBtn(0, on); }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
     [self slider:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
     [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
@@ -3093,7 +3252,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_card addSubview:_main];
 
-    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v19.6"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v19.7"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

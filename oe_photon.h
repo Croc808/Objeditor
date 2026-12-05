@@ -158,9 +158,18 @@ static BOOL PhIntField(void *obj, const char *needle, int *out) {
     return NO;
 }
 
+static BOOL PhBoolField(void *obj, const char *needle) {   // v20.3: bool field whose name contains `needle` (used when the getter is scrambled)
+    if (!PhValid(obj)) return NO;
+    for (NSArray *f in FieldList(obj)) {
+        if ([f[1] intValue] != 2 || !strcasestr([f[0] UTF8String], needle)) continue;
+        unsigned char v = 0; if (SafeRead((char *)obj + [f[2] intValue], &v, 1) && v <= 1) return v == 1;
+    }
+    return NO;
+}
+
 static const char *const kNm[]       = { "get_name", "get_Name", "get_NickName", "get_nickName", NULL };
 static const char *const kUser[]     = { "get_userId", "get_UserId", NULL };
-static const char *const kActor[]    = { "get_ID", "get_Id", "get_ActorNumber", "get_actorNumber", NULL };
+static const char *const kActor[]    = { "get_ID", "get_Id", "get_ActorNumber", "get_actorNumber", "get_actorID", "get_ActorID", NULL };
 static const char *const kMaster[]   = { "get_isMasterClient", "get_IsMasterClient", NULL };
 static const char *const kLocal[]    = { "get_isLocal", "get_IsLocal", NULL };
 static const char *const kRoom[]     = { "get_room", "get_Room", "get_CurrentRoom", NULL };
@@ -212,11 +221,12 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     for (long long i = 0; i < n && arr; i++) {
         void *o = ArrAt(arr, i); if (!o || !KindOf(o, "PlayerBehavior")) continue;
         NSString *nick = PhClean(PhNickOfBehaviour(o));
-        [beh addObject:@{ @"name": nick ?: @"", @"me": @(o == myp) }];
+        void *ownPP = NULL;
         for (NSArray *f in FieldList(o)) {
             if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
-            void *p = NULL; if (SafeRead((char *)o + [f[2] intValue], &p, 8) && p) nickByPtr[[NSValue valueWithPointer:p]] = nick ?: @"";
+            void *p = NULL; if (SafeRead((char *)o + [f[2] intValue], &p, 8) && p) { nickByPtr[[NSValue valueWithPointer:p]] = nick ?: @""; if (!ownPP) ownPP = p; }
         }
+        [beh addObject:@{ @"name": nick ?: @"", @"me": @(o == myp), @"pp": ownPP ? [NSValue valueWithPointer:ownPP] : (id)NSNull.null }];
     }
     NSString *rname = room ? PhStrAny(room, kNm, "name") : nil;
     *roomOut = rname.length ? rname : (room ? @"(room)" : nil);
@@ -229,6 +239,26 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
         NSString *name = PhClean(nick.length ? nick : pname);
         int actor = 0; PhUnbox(PhCallO(p, kActor), &actor, 4);
         [out addObject:@{ @"id": PhRecord(user, name), @"name": name.length ? name : @"?", @"actor": @(actor), @"master": @(PhBool(p, kMaster)), @"me": @(PhBool(p, kLocal)) }];
+    }
+    // 2b) v20.3: PhotonNetwork can't be found by name in this build, but every PlayerBehavior holds its own PhotonPlayer object
+    //     (the "_photonPlayer" field seen in diagnostics). Read actor ID / host / user ID straight from those objects (getters first, fields as backup).
+    if (!out.count) {
+        NSMutableSet *seenP = [NSMutableSet set];
+        for (NSDictionary *b in beh) {
+            NSValue *pv = [b[@"pp"] isKindOfClass:NSValue.class] ? b[@"pp"] : nil; void *p = pv ? pv.pointerValue : NULL;
+            if (!p || !PhValid(p) || [seenP containsObject:pv]) continue; [seenP addObject:pv];
+            int actor = 0;
+            if (!PhUnbox(PhCallO(p, kActor), &actor, 4) || actor <= 0) { actor = 0; if (!PhIntField(p, "actor", &actor)) PhIntField(p, "id", &actor); }
+            if (actor < 0 || actor > 100000) actor = 0;
+            NSString *user = PhStrAny(p, kUser, "userid"), *pname = PhStrAny(p, kNm, "name");
+            NSString *nm = PhClean([b[@"name"] length] ? b[@"name"] : pname);
+            BOOL master = PhBool(p, kMaster) || PhBoolField(p, "master"), me = [b[@"me"] boolValue] || PhBool(p, kLocal) || PhBoolField(p, "islocal");
+            [out addObject:@{ @"id": PhRecord(user, nm), @"name": nm.length ? nm : @"?", @"actor": @(actor), @"master": @(master), @"me": @(me) }];
+        }
+        if (out.count) {
+            if (!*roomOut) *roomOut = @"(on-screen players)";
+            *why = pn ? @"Photon player list not readable - using each player's own PhotonPlayer object" : @"PhotonNetwork class not found - actor IDs read from each player's own PhotonPlayer; kick needs the PhotonNetwork class";
+        }
     }
     // 3) fallback: Photon's list unavailable -> use the on-screen players only (read-only, no actor IDs)
     if (!out.count && beh.count) {
@@ -388,6 +418,25 @@ static NSString *PhImageDump(void) {
     [s appendFormat:@"scrambled-looking names=%d | name matches: %@ | classes with Photon-API methods: %@", odd, byName.length ? byName : @"none", byApi.length ? byApi : @"none"];
     return s;
 }
+// v20.3: names of everything on a live PhotonPlayer object (class name, fields with il2cpp type numbers, methods with parameter counts).
+static NSString *PhPlayerDump(void) {
+    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+    for (long long i = 0; i < n && arr; i++) {
+        void *o = ArrAt(arr, i); if (!o || !KindOf(o, "PlayerBehavior")) continue;
+        for (NSArray *f in FieldList(o)) {
+            if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
+            void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || !PhValid(p)) continue;
+            NSMutableString *s = [NSMutableString stringWithFormat:@"PhotonPlayer object class=%@ fields: ", ObjClassName(p)];
+            for (NSArray *g in FieldList(p)) [s appendFormat:@"%@(t%@), ", g[0], g[1]];
+            [s appendString:@"| methods: "];
+            void *k = gIL2.object_get_class(p);
+            for (int d = 0; k && d < 4; d++, k = gIL2.class_get_parent(k)) { void *it = NULL, *m; int c = 0;
+                while ((m = gIL2.class_get_methods(k, &it)) && c < 70) { const char *mn = gIL2.method_get_name(m); if (mn) { [s appendFormat:@"%s/%u, ", mn, gIL2.method_get_param_count(m)]; c++; } } }
+            return s;
+        }
+    }
+    return @"PhotonPlayer object: none found (join a match first)";
+}
 // Everything the lookups found - paste this back when a number shows "-" so the names can be tuned.
 static NSString *PhDiag(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
@@ -415,6 +464,7 @@ static NSString *PhDiag(void) {
         [s appendString:@"| "];
         break;
     }
+    [s appendString:PhPlayerDump()]; [s appendString:@" | "];
     [s appendString:PhImageDump()];
     return s;
 }

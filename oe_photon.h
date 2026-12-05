@@ -1,10 +1,14 @@
-// oe_photon.h - ObjEditor v20.0 "Photon Host" data layer.  READ-ONLY.
+// oe_photon.h - ObjEditor v20.2 "Photon Host" data layer.  READ-ONLY.
 // It only READS what every Photon client can already see: the lobby statistics, the room list, and the players of the room you are in.
 // It never writes game/Photon state and never sends a network operation.
-// Import this AFTER oe_skydiag.h (it uses SafeRead, ObjIs, KindOf, ClassName, IL2*, FieldList, ReadMStr, ArrAt, NameStripTags, gIL2).
-// Photon's method names are scrambled in this build, so every lookup tries several names (PUN 1 and PUN 2 spellings) and fails soft;
-// the "Photon diagnostics" button prints what it found so the lookups can be tuned.
+// Import this AFTER oe_skydiag.h (it uses SafeRead, ObjIs, KindOf, ClassName, IL2*, FieldList, ReadMStr, ArrAt, NameStripTags, MyPlayer, gIL2).
+// The LAST line of this file imports oe_photon_host.h, so the actions layer can never be missing (that was the v20.1 build failure).
+// Photon's method names may be scrambled in this build, so every lookup tries several names (PUN 1 and PUN 2 spellings) and fails soft;
+// "Photon diagnostics" prints what it found so the lookups can be tuned.
+#pragma once
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
+#import <ctype.h>
 
 static BOOL gPhOn = YES;                       // live monitor (1 s poll)
 static void (^gPhUI)(void);                    // set by the panel: redraws the Photon Host tab
@@ -43,10 +47,11 @@ static NSString *PhRecord(NSString *userId, NSString *name) {
     NSMutableDictionary *db = PhDB(); NSDictionary *e = db[key];
     NSString *pid = PhHashID(key);
     NSMutableArray *names = e[@"names"] ? [e[@"names"] mutableCopy] : [NSMutableArray array];
+    BOOL changed = NO;
     if (clean.length && ![names containsObject:clean]) {
-        [names addObject:clean]; while (names.count > 6) [names removeObjectAtIndex:0]; gPhDirty = YES;
+        [names addObject:clean]; while (names.count > 6) [names removeObjectAtIndex:0]; changed = YES;
     }
-    if (!e || ![e[@"id"] isEqual:pid] || gPhDirty) {
+    if (!e || ![e[@"id"] isEqual:pid] || changed) {
         NSMutableDictionary *n = e ? [e mutableCopy] : [NSMutableDictionary dictionary];
         n[@"id"] = pid; n[@"names"] = names; if (!n[@"first"]) n[@"first"] = @([NSDate date].timeIntervalSince1970);
         if (userId.length) n[@"user"] = userId;
@@ -71,6 +76,22 @@ static BOOL PhValid(void *o) {   // the pointer really is a managed object with 
     char n[16]; ClassName(o, n);
     return n[0] != 0;
 }
+// v20.2: last-resort lookup through EVERY loaded assembly (il2cpp_domain_get_assemblies), in case the Photon classes live in an
+// assembly whose name is not in the fixed list below.
+static void *PhClassAnyAsm(const char *name) {
+    static void *(*getAsms)(void *, size_t *); static BOOL ld;
+    if (!ld) { ld = YES; *(void **)&getAsms = dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies"); }
+    if (!getAsms || !IL2Ready()) return NULL;
+    void *dom = gIL2.domain_get(); if (!dom) return NULL;
+    size_t n = 0; void **asms = (void **)getAsms(dom, &n);
+    if (!asms || n == 0 || n > 4000) return NULL;
+    static const char *nss[] = { "", "Photon.Pun", "Photon.Realtime", "Photon", "ExitGames.Client.Photon" };
+    for (size_t i = 0; i < n; i++) {
+        void *img = asms[i] ? gIL2.assembly_get_image(asms[i]) : NULL; if (!img) continue;
+        for (size_t k = 0; k < sizeof nss / sizeof *nss; k++) { void *c = gIL2.class_from_name(img, nss[k], name); if (c) return c; }
+    }
+    return NULL;
+}
 static void *PhClass(const char *name) {
     static NSMutableDictionary *pos, *neg; if (!pos) { pos = [NSMutableDictionary dictionary]; neg = [NSMutableDictionary dictionary]; }
     if (!IL2Ready()) return NULL;
@@ -86,6 +107,8 @@ static void *PhClass(const char *name) {
             if (c) { pos[k] = [NSValue valueWithPointer:c]; return c; }
         }
     }
+    void *c = PhClassAnyAsm(name);
+    if (c) { pos[k] = [NSValue valueWithPointer:c]; return c; }
     neg[k] = @(now); return NULL;
 }
 static void *PhCall(void *obj, void *klass, const char *name) {   // 0-argument method (instance when obj != NULL, else static)
@@ -97,6 +120,11 @@ static void *PhCall(void *obj, void *klass, const char *name) {   // 0-argument 
 static void *PhCallAny(void *obj, void *klass, const char *const *names) {
     for (; *names; names++) { void *r = PhCall(obj, klass, *names); if (r) return r; }
     return NULL;
+}
+static BOOL PhHasAny(void *klass, const char *const *names) {   // does the class (or a parent) have ANY of these 0-argument methods?
+    if (!klass) return NO;
+    for (; *names; names++) if (IL2MethodUp(klass, *names, 0)) return YES;
+    return NO;
 }
 static void *PhCallO(void *obj, const char *const *names) {
     if (!PhValid(obj)) return NULL;
@@ -173,14 +201,18 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     NSMutableArray *out = [NSMutableArray array];
     void *pn = PhClass("PhotonNetwork");
     void *room = pn ? PhCallAny(NULL, pn, kRoom) : NULL;
-    if (pn && !room) return out;                 // not in a match
-    if (!pn) *why = @"PhotonNetwork class not found - showing on-screen players only";
+    BOOL roomGetter = pn && PhHasAny(pn, kRoom);
+    if (pn && roomGetter && !room) return out;     // the getter exists and says: not in a match
+    if (!pn) *why = @"PhotonNetwork class not found - showing on-screen players only (no actor IDs, no kick)";
+    else if (!roomGetter) *why = @"Room getter not found (names scrambled) - showing on-screen players only";
     // 1) in-game nicknames from every live PlayerBehavior (the lobby/match UI name), linked to their PhotonPlayer when possible
     NSMutableDictionary *nickByPtr = [NSMutableDictionary dictionary]; NSMutableArray *beh = [NSMutableArray array];
+    void *myp = MyPlayer();
     void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
     for (long long i = 0; i < n && arr; i++) {
         void *o = ArrAt(arr, i); if (!o || !KindOf(o, "PlayerBehavior")) continue;
-        NSString *nick = PhClean(PhNickOfBehaviour(o)); [beh addObject:nick ?: @""];
+        NSString *nick = PhClean(PhNickOfBehaviour(o));
+        [beh addObject:@{ @"name": nick ?: @"", @"me": @(o == myp) }];
         for (NSArray *f in FieldList(o)) {
             if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
             void *p = NULL; if (SafeRead((char *)o + [f[2] intValue], &p, 8) && p) nickByPtr[[NSValue valueWithPointer:p]] = nick ?: @"";
@@ -198,10 +230,14 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
         int actor = 0; PhUnbox(PhCallO(p, kActor), &actor, 4);
         [out addObject:@{ @"id": PhRecord(user, name), @"name": name.length ? name : @"?", @"actor": @(actor), @"master": @(PhBool(p, kMaster)), @"me": @(PhBool(p, kLocal)) }];
     }
-    // 3) fallback: Photon's list unavailable -> use the on-screen players only
+    // 3) fallback: Photon's list unavailable -> use the on-screen players only (read-only, no actor IDs)
     if (!out.count && beh.count) {
         if (!*why) *why = @"Photon player list getter not found - showing on-screen players only";
-        for (NSString *nm in beh) if (nm.length) [out addObject:@{ @"id": PhRecord(nil, nm), @"name": nm, @"actor": @0, @"master": @NO, @"me": @NO }];
+        if (!*roomOut) *roomOut = @"(on-screen players)";
+        for (NSDictionary *b in beh) {
+            NSString *nm = b[@"name"]; if (!nm.length) continue;
+            [out addObject:@{ @"id": PhRecord(nil, nm), @"name": nm, @"actor": @0, @"master": @NO, @"me": b[@"me"] }];
+        }
     }
     return out;
 }
@@ -243,7 +279,7 @@ static NSString *PhModeKey(void *ro, NSString *name) {
 static void PhLobbyRead(void) {
     gPhLobT = CFAbsoluteTimeGetCurrent();
     void *pn = PhClass("PhotonNetwork");
-    if (!pn) { gPhLobNote = @"PhotonNetwork class not found"; gPhLobP = gPhLobR = gPhLobM = gPhLobIn = -1; gPhRows = nil; gPhModes = nil; return; }
+    if (!pn) { gPhLobNote = @"PhotonNetwork class not found - run Photon diagnostics"; gPhLobP = gPhLobR = gPhLobM = gPhLobIn = -1; gPhRows = nil; gPhModes = nil; return; }
     int v; gPhLobNote = nil;
     gPhLobP  = PhUnbox(PhCallAny(NULL, pn, kOnline), &v, 4)   && v >= 0 && v < 100000000 ? v : -1;
     gPhLobR  = PhUnbox(PhCallAny(NULL, pn, kRoomsN), &v, 4)   && v >= 0 && v < 100000000 ? v : -1;
@@ -317,6 +353,41 @@ static NSString *PhReportText(void) {
     [s appendFormat:@"\nSaved player IDs on this device: %lu", (unsigned long)PhDB().count];
     return s;
 }
+
+// ---------- v20.2 diagnostics: where do the Photon classes really live? ----------
+// Finds a live PhotonView, takes the assembly image it belongs to, and lists (a) classes there whose NAME looks Photon-related and
+// (b) classes that own methods named like the Photon API (CloseConnection / GetRoomList / Instantiate / get_isMasterClient), so a
+// renamed PhotonNetwork shows up under whatever name it really has. Read-only: it only reads class and method NAMES.
+static NSString *PhImageDump(void) {
+    static const char *(*imgName)(void *); static void *(*clsImg)(void *); static unsigned long (*cCount)(void *); static void *(*cGet)(void *, unsigned long); static BOOL ld;
+    if (!ld) { ld = YES;
+        *(void **)&imgName = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name"); *(void **)&clsImg = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image");
+        *(void **)&cCount = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count"); *(void **)&cGet = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class"); }
+    if (!clsImg || !cCount || !cGet) return @"image scan: il2cpp_class_get_image / image_get_class exports missing";
+    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO); void *pk = NULL;
+    for (long long i = 0; i < n && arr && !pk; i++) { void *o = ArrAt(arr, i); if (o && KindOf(o, "PhotonView")) pk = gIL2.object_get_class(o); }
+    if (!pk) return @"image scan: no live PhotonView yet (start a mission first)";
+    void *img = clsImg(pk); if (!img) return @"image scan: PhotonView image not readable";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"PhotonView image=%s classes=%lu | ", imgName ? (imgName(img) ?: "?") : "?", cCount(img)];
+    static const char *kw[] = { "photon", "room", "lobby", "network", "region", "masterclient" };
+    static const char *api[] = { "CloseConnection", "GetRoomList", "Instantiate", "get_isMasterClient", "get_IsMasterClient", "get_playerList", "get_PlayerList", "get_room", "get_Room" };
+    unsigned long total = cCount(img); int named = 0, withApi = 0, odd = 0;
+    NSMutableString *byName = [NSMutableString string], *byApi = [NSMutableString string];
+    for (unsigned long i = 0; i < total; i++) {
+        void *k = cGet(img, i); const char *cn = k ? gIL2.class_get_name(k) : NULL; if (!cn) continue;
+        if (!isalpha((unsigned char)cn[0]) || strlen(cn) <= 2) odd++;
+        for (size_t t = 0; t < sizeof kw / sizeof *kw && named < 40; t++) if (strcasestr(cn, kw[t])) { [byName appendFormat:@"%s, ", cn]; named++; break; }
+        if (withApi >= 20) continue;
+        void *it = NULL, *m; NSMutableString *hit = nil;
+        while ((m = gIL2.class_get_methods(k, &it))) {
+            const char *mn = gIL2.method_get_name(m); if (!mn) continue;
+            for (size_t a = 0; a < sizeof api / sizeof *api; a++) if (!strcmp(mn, api[a])) { if (!hit) hit = [NSMutableString string]; [hit appendFormat:@"%s ", mn]; }
+        }
+        if (hit) { [byApi appendFormat:@"%s{%@}, ", cn, [hit stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]]; withApi++; }
+    }
+    [s appendFormat:@"scrambled-looking names=%d | name matches: %@ | classes with Photon-API methods: %@", odd, byName.length ? byName : @"none", byApi.length ? byApi : @"none"];
+    return s;
+}
 // Everything the lookups found - paste this back when a number shows "-" so the names can be tuned.
 static NSString *PhDiag(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
@@ -341,7 +412,11 @@ static NSString *PhDiag(void) {
         for (NSArray *f in FieldList(o)) if ([f[1] intValue] == 14) [s appendFormat:@"%@, ", f[0]];
         [s appendString:@"photon fields: "];
         for (NSArray *f in FieldList(o)) if (strcasestr([f[0] UTF8String], "photon")) [s appendFormat:@"%@, ", f[0]];
+        [s appendString:@"| "];
         break;
     }
+    [s appendString:PhImageDump()];
     return s;
 }
+
+#import "oe_photon_host.h"

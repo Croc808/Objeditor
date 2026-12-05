@@ -1,10 +1,11 @@
-// oe_photon.h - ObjEditor v20.2 "Photon Host" data layer.  READ-ONLY.
+// oe_photon.h - ObjEditor v20.4 "Photon Host" data layer.  READ-ONLY.
 // It only READS what every Photon client can already see: the lobby statistics, the room list, and the players of the room you are in.
 // It never writes game/Photon state and never sends a network operation.
 // Import this AFTER oe_skydiag.h (it uses SafeRead, ObjIs, KindOf, ClassName, IL2*, FieldList, ReadMStr, ArrAt, NameStripTags, MyPlayer, gIL2).
 // oe_photon_host.h must be imported right AFTER this file in the main source (it already is: #import "oe_photon.h" then #import "oe_photon_host.h").
 // Photon's method names may be scrambled in this build, so every lookup tries several names (PUN 1 and PUN 2 spellings) and fails soft;
 // "Photon diagnostics" prints what it found so the lookups can be tuned.
+// v20.4: the player list now also finds PhotonPlayer objects held by ANY live object (PhotonView owners etc.), not only by PlayerBehavior.
 #pragma once
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -204,6 +205,35 @@ static NSString *PhNickOfBehaviour(void *pb) {
     return PhStrField(pb, "playername");
 }
 
+// v20.4: every live object (PhotonView owner fields, PlayerBehavior, anything) that points at a PhotonPlayer object, found by CLASS
+// (same class as YOUR PhotonPlayer), so it works with scrambled names and finds players that have no PlayerBehavior of their own.
+// Throttled to one scan every 2 s and limited to classes that can plausibly hold a player reference.
+static NSArray *PhExtraPlayerPtrs(void *ownPP) {
+    static NSArray *cache; static CFAbsoluteTime last; static void *cacheFor;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cache && cacheFor == ownPP && now - last < 2.0) return cache;
+    last = now; cacheFor = ownPP;
+    NSMutableArray *res = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+    void *ppk = ownPP ? gIL2.object_get_class(ownPP) : NULL;
+    if (ppk) {
+        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+        for (long long i = 0; i < n && arr && res.count < 64; i++) {
+            void *o = ArrAt(arr, i); if (!o) continue;
+            NSString *cn = ObjClassName(o); const char *c = cn.UTF8String;
+            BOOL plausible = !isalpha((unsigned char)c[0]) || strcasestr(c, "photon") || strcasestr(c, "player") || strcasestr(c, "view") || strcasestr(c, "owner");
+            if (!plausible) continue;
+            for (NSArray *f in FieldList(o)) {
+                if ([f[1] intValue] != 18) continue;
+                void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || (uintptr_t)p < 0x100000000ULL) continue;
+                void *k = NULL; if (!SafeRead(p, &k, 8) || k != ppk) continue;
+                NSValue *v = [NSValue valueWithPointer:p]; if ([seen containsObject:v]) continue;
+                [seen addObject:v]; [res addObject:v];
+            }
+        }
+    }
+    cache = res; return res;
+}
+
 // ---------- the players of the match you are in ----------
 static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     *roomOut = nil; *why = nil;
@@ -227,6 +257,11 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
             void *p = NULL; if (SafeRead((char *)o + [f[2] intValue], &p, 8) && p) { nickByPtr[[NSValue valueWithPointer:p]] = nick ?: @""; if (!ownPP) ownPP = p; }
         }
         [beh addObject:@{ @"name": nick ?: @"", @"me": @(o == myp), @"pp": ownPP ? [NSValue valueWithPointer:ownPP] : (id)NSNull.null }];
+    }
+    {   // v20.4: add PhotonPlayer objects that no PlayerBehavior holds (other players' PhotonViews etc.)
+        void *ownPP = NULL; NSMutableSet *have = [NSMutableSet set];
+        for (NSDictionary *b in beh) { NSValue *v = [b[@"pp"] isKindOfClass:NSValue.class] ? b[@"pp"] : nil; if (v) { [have addObject:v]; if (!ownPP) ownPP = v.pointerValue; } }
+        for (NSValue *v in PhExtraPlayerPtrs(ownPP)) if (![have containsObject:v]) [beh addObject:@{ @"name": @"", @"me": @NO, @"pp": v }];
     }
     NSString *rname = room ? PhStrAny(room, kNm, "name") : nil;
     *roomOut = rname.length ? rname : (room ? @"(room)" : nil);
@@ -256,6 +291,7 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
             }
             NSString *user = PhStrAny(p, kUser, "userid"), *pname = PhStrAny(p, kNm, "name");
             NSString *nm = PhClean([b[@"name"] length] ? b[@"name"] : pname);
+            if (!nm.length && actor > 0) nm = [NSString stringWithFormat:@"Player %d", actor];   // v20.4: unnamed players keep distinct SX IDs
             BOOL master = PhBool(p, kMaster) || PhBoolField(p, "master"), me = [b[@"me"] boolValue] || PhBool(p, kLocal) || PhBoolField(p, "islocal");
             [out addObject:@{ @"id": PhRecord(user, nm), @"name": nm.length ? nm : @"?", @"actor": @(actor), @"master": @(master), @"me": @(me), @"ptr": pv }];
         }

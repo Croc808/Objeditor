@@ -86,28 +86,94 @@ static NSDictionary *PhSelected(void) {
     return nil;
 }
 
-// ---------- KICK (Photon's own CloseConnection, Master Client only) ----------
+// ---------- v20.3: locate the SCRAMBLED PhotonNetwork.CloseConnection from the game's own il2cpp metadata ----------
+// This build renames PhotonNetwork and its methods to unicode junk, so name lookups fail. The game ships Data/Managed/Metadata/global-metadata.dat
+// (metadata v21). We read it (read-only) and find CloseConnection by its SHAPE, which survives renaming:
+//   a static class (abstract+sealed) with a static method that takes ONE PhotonPlayer, returns bool, sits right after three 0-argument static
+//   methods (GetPing / FetchServerTimestamp / SendOutgoingCommands) and right before SetMasterClient (the other bool(PhotonPlayer) method).
+// The PhotonPlayer type is taken from the game's own OnPhotonPlayerConnected(PhotonPlayer) callback, so nothing is hard-coded per build.
+static NSData *gPhMeta; static NSString *gPhKCls, *gPhKMeth, *gPhMetaWhy; static BOOL gPhMetaTried;
+static BOOL PhMetaFind(void) {
+    if (gPhMetaTried) return gPhKCls != nil;
+    gPhMetaTried = YES;
+    NSString *path = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Data/Managed/Metadata/global-metadata.dat"];
+    NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (d.length < 1000) { gPhMetaWhy = @"metadata file not found in the app bundle"; return NO; }
+    const unsigned char *b = (const unsigned char *)d.bytes; const int *h = (const int *)b;
+    if ((unsigned)h[0] != 0xFAB11BAFu || h[1] != 21) { gPhMetaWhy = [NSString stringWithFormat:@"unsupported metadata version %d (needs 21)", h[1]]; return NO; }
+    gPhMeta = d;
+    long strOff = h[6], mOff = h[12], pOff = h[22], tOff = h[40]; long mN = h[13] / 56, tN = h[41] / 120;
+    #define MI(m, k) (*(const int *)(b + mOff + (long)(m) * 56 + (k) * 4))
+    #define MU16(m, k) (*(const unsigned short *)(b + mOff + (long)(m) * 56 + 48 + (k) * 2))
+    #define TI(t, k) (*(const int *)(b + tOff + (long)(t) * 120 + (k) * 4))
+    #define TU16(t, k) (*(const unsigned short *)(b + tOff + (long)(t) * 120 + 96 + (k) * 2))
+    #define PTYPE(m) (*(const int *)(b + pOff + (long)MI(m, 3) * 16 + 12))
+    #define MNAME(m) ((const char *)b + strOff + MI(m, 0))
+    int ppType = -1, boolType = -1;
+    for (long m = 0; m < mN && (ppType < 0 || boolType < 0); m++) {
+        const char *n = MNAME(m);
+        if (ppType < 0 && !strcmp(n, "OnPhotonPlayerConnected") && MU16(m, 3) == 1) ppType = PTYPE(m);
+        if (boolType < 0 && !strcmp(n, "Equals") && MU16(m, 3) == 1) boolType = MI(m, 2);
+    }
+    if (ppType < 0 || boolType < 0) { gPhMetaWhy = @"PhotonPlayer / bool type not found in metadata"; return NO; }
+    int hits = 0; NSString *cn = nil, *mn = nil;
+    for (long t = 0; t < tN; t++) {
+        if ((TI(t, 15) & 0x180) != 0x180 || TU16(t, 0) < 60) continue;   // static class with many methods
+        long ms = TI(t, 17); int mc = TU16(t, 0);
+        for (int k = 3; k + 1 < mc; k++) {
+            long m = ms + k;
+            BOOL st = MU16(m, 0) & 0x10;
+            if (!st || MU16(m, 3) != 1 || MI(m, 2) != boolType || PTYPE(m) != ppType) continue;
+            long m2 = m + 1;   // next method must be the other bool(PhotonPlayer) one (SetMasterClient)
+            if (!(MU16(m2, 0) & 0x10) || MU16(m2, 3) != 1 || MI(m2, 2) != boolType || PTYPE(m2) != ppType) continue;
+            BOOL three = YES; for (int q = 1; q <= 3; q++) { long mq = m - q; if (!(MU16(mq, 0) & 0x10) || MU16(mq, 3) != 0) three = NO; }
+            if (!three) continue;
+            hits++; cn = [NSString stringWithUTF8String:(const char *)b + strOff + TI(t, 0)]; mn = [NSString stringWithUTF8String:MNAME(m)];
+        }
+    }
+    #undef MI
+    #undef MU16
+    #undef TI
+    #undef TU16
+    #undef PTYPE
+    #undef MNAME
+    if (hits != 1) { gPhMetaWhy = [NSString stringWithFormat:@"shape match gave %d candidate(s), need exactly 1 - kick stays off", hits]; return NO; }
+    gPhKCls = cn; gPhKMeth = mn; gPhMetaWhy = @"matched by shape (static bool(PhotonPlayer), after GetPing/FetchServerTimestamp/SendOutgoingCommands, before SetMasterClient)";
+    return YES;
+}
+// The CloseConnection method: by its real name when the build has it, otherwise through the metadata match above.
+static void *PhKickMethod(NSString **why) {
+    if (!IL2Ready()) { *why = @"il2cpp reflection unavailable"; return NULL; }
+    void *pn = PhClass("PhotonNetwork");
+    if (pn) { BOOL chk = NO; void *m = PhFindMethod(pn, "CloseConnection", 1, 1, "Player", &chk); if (m) return m; }
+    if (!PhMetaFind()) { *why = gPhMetaWhy ?: @"CloseConnection not found"; return NULL; }
+    void *img = IL2Image("Assembly-CSharp"); if (!img) { *why = @"Assembly-CSharp image not found"; return NULL; }
+    void *k = gIL2.class_from_name(img, "", gPhKCls.UTF8String);
+    if (!k) { *why = @"scrambled PhotonNetwork class (from metadata) not loaded in this build - the metadata and the binary don't match"; return NULL; }
+    void *m = IL2FindMethod(k, gPhKMeth.UTF8String, 1);
+    if (!m) *why = @"scrambled CloseConnection method not found in the class";
+    return m;
+}
+// ---------- KICK (Photon's own CloseConnection; the game/Photon only honours the Master Client) ----------
 static NSString *PhKick(NSString *sx) {
     if (gVer != 656 || !IL2Ready()) return @"Kick unavailable: needs the 6.5.6 build with il2cpp reflection";
-    void *pn = PhClass("PhotonNetwork"); if (!pn) return @"Kick unavailable: PhotonNetwork class not found (run Photon diagnostics)";
-    if (!PhCallAny(NULL, pn, kRoom)) return @"Kick unavailable: not in a room (or the room getter is missing)";
-    int m = PhIsMaster();
-    if (m == 0) return @"Kick unavailable: you are not the Master Client - the Photon server only honours the Master Client";
-    if (m < 0) return @"Kick unavailable: can't confirm you are Master Client (getter not found) - run Verify";
     NSString *room = nil, *why = nil; NSDictionary *t = nil;
     for (NSDictionary *d in PhPlayersNow(&room, &why)) if ([d[@"id"] isEqual:sx]) t = d;
     if (!t) return @"Kick unavailable: that player is no longer in the room";
-    if ([t[@"me"] boolValue] || [t[@"master"] boolValue]) return @"Kick unavailable: that is you (the Master Client)";
-    int actor = [t[@"actor"] intValue]; if (actor <= 0) return @"Kick unavailable: no actor ID for this player (fallback list)";
-    void *p = PhPtrForActor(actor); if (!p) return @"Kick unavailable: this player has no live Photon player object";
-    BOOL chk = NO; void *km = PhFindMethod(pn, "CloseConnection", 1, 1, "Player", &chk);
-    if (!km) return @"Kick unavailable: PhotonNetwork.CloseConnection(Player) not found in this build";
-    if (!chk && PhCountMethods(pn, "CloseConnection", 1) != 1) return @"Kick unavailable: several CloseConnection overloads and parameter types unreadable";
+    if ([t[@"me"] boolValue]) return @"Kick unavailable: that is you";
+    int m = PhIsMaster();
+    if (m == 0) return @"Kick unavailable: you are not the Master Client - Photon only honours the Master Client";
+    NSValue *pv = [t[@"ptr"] isKindOfClass:NSValue.class] ? t[@"ptr"] : nil; void *p = pv ? pv.pointerValue : NULL;
+    if (!p) { void *pn = PhClass("PhotonNetwork"); int a = [t[@"actor"] intValue]; if (pn && a > 0) p = PhPtrForActor(a); }
+    if (!p || !PhValid(p)) return @"Kick unavailable: this player has no live Photon player object";
+    NSString *kw = nil; void *km = PhKickMethod(&kw);
+    if (!km) return [@"Kick unavailable: " stringByAppendingString:kw ?: @"CloseConnection not found"];
     void *args[1] = { p }, *exc = NULL; void *r = gIL2.runtime_invoke(km, NULL, args, &exc);
     if (exc) return [@"Kick failed: " stringByAppendingString:PhExcMsg(exc)];
-    int ok = 1; if (r && PhUnbox(r, &ok, 1) && ok == 0) return @"Photon refused the kick (CloseConnection returned false)";
-    PhFeedAdd([NSString stringWithFormat:@"kick sent: %@ #%d %@", sx, actor, t[@"name"]]);
-    return [NSString stringWithFormat:@"Kick sent: %@  actor #%d  %@", sx, actor, t[@"name"]];
+    int ok = 0; if (!r || !PhUnbox(r, &ok, 1)) return @"Kick: Photon returned nothing readable - check whether the player left";
+    if (ok == 0) return @"Photon refused the kick (CloseConnection returned false: you are not Master Client, or that player is gone)";
+    PhFeedAdd([NSString stringWithFormat:@"kick sent: %@ #%@ %@", sx, t[@"actor"], t[@"name"]]);
+    return [NSString stringWithFormat:@"Kick sent: %@  actor #%@  %@", sx, t[@"actor"], t[@"name"]];
 }
 
 // ---------- pickup spawning: intentionally NOT implemented ----------
@@ -134,6 +200,9 @@ static NSString *PhKickVerify(void) {
         BOOL chk = NO; BOOL kick = PhFindMethod(pn, "CloseConnection", 1, 1, "Player", &chk) != NULL;
         [s appendFormat:@"| kick handler %s%s | ", kick ? "OK" : "NOT FOUND", (kick && !chk) ? " (param type unreadable)" : ""];
     } else [s appendString:@"kick handler NOT FOUND (no PhotonNetwork class) | "];
+    { NSString *kw = nil; void *km = PhKickMethod(&kw);
+      [s appendFormat:@"CloseConnection %s | metadata: %@ class/method=%@ / %@ | ", km ? "RESOLVED" : "NOT resolved", gPhMetaWhy ?: @"-", gPhKCls ?: @"-", gPhKMeth ?: @"-"];
+      if (!km && kw) [s appendFormat:@"why: %@ | ", kw]; }
     NSDictionary *sel = PhSelected();
     [s appendFormat:@"selected: %@ | ", sel ? [NSString stringWithFormat:@"%@ actor #%@ ptr %s", sel[@"id"], sel[@"actor"], PhPtrForActor([sel[@"actor"] intValue]) ? "ok" : "none"] : @"none"];
     [s appendString:@"game-side names: "];
@@ -183,7 +252,7 @@ static NSString *PhRoomHeader(void) {
 }
 static NSString *PhSelText(void) {
     NSDictionary *d = PhSelected(); int m = PhIsMaster();
-    NSString *ms = m == 1 ? @"you are Master Client - kick available" : (m == 0 ? @"you are NOT Master Client - kick unavailable" : @"Master Client status unknown - kick unavailable");
+    NSString *ms = m == 1 ? @"you are Master Client - kick available" : (m == 0 ? @"you are NOT Master Client - kick unavailable" : @"Master Client status unknown - kick will be tried; Photon refuses it unless you are Master Client");
     if (!d) return [NSString stringWithFormat:@"SELECTED: none\n%@", ms];
     NSString *extra = [d[@"actor"] intValue] > 0 ? @"" : @"  (no actor ID: on-screen list only)";
     return [NSString stringWithFormat:@"SELECTED: %@  actor #%@  %@%@\n%@", d[@"id"], d[@"actor"], d[@"name"], extra, ms];

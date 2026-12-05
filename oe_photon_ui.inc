@@ -1,6 +1,7 @@
-// oe_photon_ui.inc - ObjEditor v20.1 "Photon Host" tab (page index 7).  Include INSIDE @implementation OEPanel:  #import "oe_photon_ui.inc"
+// oe_photon_ui.inc - ObjEditor v20.2 "Photon Host" tab (page index 7).  Include INSIDE @implementation OEPanel:  #import "oe_photon_ui.inc"
 // Needs these ivars in @interface OEPanel (already there):  UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
-// All other state lives in static variables in oe_photon_host.h, so the main file needs no changes.
+// All other state lives in static variables in oe_photon.h / oe_photon_host.h (which oe_photon.h imports), so the main file needs no
+// other changes. Because this .inc is imported inside @implementation, oe_photon.h MUST be imported earlier in the file.
 - (UILabel *)phLabelPg:(int)pg {
     UIScrollView *sv = _scrolls[pg];
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, _cy[pg], _cw - 4, 20)];
@@ -31,36 +32,25 @@
         gPhArmID = nil; [self phLog:PhKick(gPhSelID)]; [self phRefresh]; return;
     }
     gPhArmID = gPhSelID; gPhArmT = now;
-    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 5 s to kick %@ (actor #%@)", d[@"name"], d[@"actor"]]];
-}
-- (void)phDrop:(int)kind {   // 0 = jetpack, 1 = cash
-    UITextField *tf = kind ? gPhCashTf : gPhJetTf; NSString *key = kind ? @"oe_ph_cash" : @"oe_ph_jet";
-    NSString *name = [tf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    [self endEditing:YES];
-    if (name.length) [NSUserDefaults.standardUserDefaults setObject:name forKey:key];
-    int count = kind ? MAX(1, MIN(25, gPhCashNTf.text.intValue)) : 1;
-    [self phLog:PhDrop(name, count, gPhSelID)];
+    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 5 s to kick %@ (actor #%@) - works only as Master Client", d[@"name"], d[@"actor"]]];
 }
 - (void)buildPhotonPage {
     __unsafe_unretained OEPanel *me = self; const int pg = 7;
-    [self note:@"PHOTON HOST: live lobby stats + the players of your match, each with its Photon actor number and a permanent SX- ID. Tap a player to select them. KICK uses Photon's own CloseConnection and only works while YOU are Master Client (Photon ignores anyone else). DROP spawns a jetpack / cash pickup for everyone through Photon, so the prefab name must be one the game keeps in its Resources folder - use 'Find pickup prefab names' in a mission first." pg:pg];
+    [self note:@"PHOTON HOST: live lobby stats + the players of your match with Photon actor number and a permanent SX- ID. Tap a player to select. KICK uses Photon's own CloseConnection and only works while YOU are Master Client; otherwise it says why it is unavailable. Pickup spawning is not offered." pg:pg];
     [self check:@"Live monitor (polls once a second)" pg:pg on:gPhOn act:^(BOOL on) {
         gPhOn = on; [me setInfo:on ? @"Photon Host monitor ON" : @"Photon Host monitor OFF"]; [me phRefresh]; }];
     [self action:@"Refresh now" pg:pg act:^{ PhPollRoom(); PhLobbyRead(); [me phRefresh]; [me setInfo:@"Photon Host refreshed"]; }];
     [self action:@"Copy players + actor IDs + lobby report" pg:pg act:^{
         UIPasteboard.generalPasteboard.string = PhReportText2(); [me setInfo:@"Photon Host report copied"]; }];
     [self action:@"Photon diagnostics (writes to the Log tab)" pg:pg act:^{ [me phDump:PhDiag()]; [me setInfo:@"Photon diagnostics done - see Log tab"]; }];
-    [self action:@"Verify kick + spawn handlers (writes to the Log tab)" pg:pg act:^{ [me phDump:PhKickVerify()]; [me setInfo:@"Handler check done - see Log tab"]; }];
-    [self action:@"Find pickup prefab names (be in a mission)" pg:pg act:^{
-        [me phDump:PhPickupScan()];
-        if (gPhSugJet.length && !gPhJetTf.text.length) gPhJetTf.text = gPhSugJet;
-        if (gPhSugCash.length && !gPhCashTf.text.length) gPhCashTf.text = gPhSugCash;
-        [me setInfo:@"Pickup scan done - see Log tab (matching names were filled in)"]; }];
+    [self action:@"Verify kick handler (writes to the Log tab)" pg:pg act:^{ [me phDump:PhKickVerify()]; [me setInfo:@"Handler check done - see Log tab"]; }];
+    [self action:@"Find pickup names (read-only, be in a mission)" pg:pg act:^{
+        [me phDump:PhPickupScan()]; [me setInfo:@"Pickup scan done - see Log tab (nothing was spawned)"]; }];
     _phTop = _cy[pg];
     gPhLayout = [NSMutableArray array]; gPhPool = [NSMutableArray array];
     _phLobby = [self phLabelPg:pg]; _phRoom = [self phLabelPg:pg]; _phFeed = [self phLabelPg:pg]; gPhSelL = [self phLabelPg:pg];
     [gPhLayout addObject:_phLobby]; [gPhLayout addObject:_phRoom];
-    for (int i = 0; i < 16; i++) {   // player rows (reused every refresh)
+    for (int i = 0; i < 16; i++) {   // player rows (reused every refresh, never re-created)
         OEBtn *b = [self rowWithTitle:@"" pg:pg on:NO]; int idx = i;
         b.act = ^{ [me phPick:idx]; }; b.hidden = YES;
         [gPhPool addObject:b]; [gPhLayout addObject:b];
@@ -71,18 +61,7 @@
         NSDictionary *d = PhSelected(); if (!d) { [me setInfo:@"Select a player first"]; return; }
         UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@ actor #%@ %@", d[@"id"], d[@"actor"], d[@"name"]];
         [me setInfo:@"Copied SX ID + actor ID"]; }]];
-    UIScrollView *sv = _scrolls[pg];
-    gPhJetTf = [self nameField:CGRectMake(0, 0, _cw, 30) hint:@"Jetpack pickup prefab name" tag:200 in:sv];
-    gPhJetTf.text = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_ph_jet"];
-    gPhCashTf = [self nameField:CGRectMake(0, 0, _cw, 30) hint:@"Cash pickup prefab name" tag:200 in:sv];
-    gPhCashTf.text = [NSUserDefaults.standardUserDefaults stringForKey:@"oe_ph_cash"];
-    gPhCashNTf = [self nameField:CGRectMake(0, 0, _cw, 30) hint:@"How many cash pickups (1-25)" tag:200 in:sv];
-    gPhCashNTf.keyboardType = UIKeyboardTypeNumberPad; gPhCashNTf.text = @"5";
-    [gPhLayout addObject:[self check:@"Spawn as room scene object (stays for everyone, Master Client only)" pg:pg on:NO act:^(BOOL on) { gPhScene = on; }]];
-    [gPhLayout addObject:gPhJetTf];
-    [gPhLayout addObject:[self action:@"Drop jetpack pickup (at selected player, else in front of you)" pg:pg act:^{ [me phDrop:0]; }]];
-    [gPhLayout addObject:gPhCashTf]; [gPhLayout addObject:gPhCashNTf];
-    [gPhLayout addObject:[self action:@"Drop cash pickups (at selected player, else in front of you)" pg:pg act:^{ [me phDrop:1]; }]];
+    [gPhLayout addObject:[self action:@"Drop pickups (unavailable by design)" pg:pg act:^{ [me phLog:PhDrop(nil, 0, gPhSelID)]; }]];
     [gPhLayout addObject:_phFeed];
     gPhUI = ^{ [me phRefresh]; };
     [self applyTheme];
@@ -107,8 +86,7 @@
         if ([v isKindOfClass:UILabel.class]) {
             CGSize s = [(UILabel *)v sizeThatFits:CGSizeMake(_cw - 4, CGFLOAT_MAX)];
             v.frame = CGRectMake(4, y, _cw - 4, s.height); y += s.height + 10;
-        } else if ([v isKindOfClass:UITextField.class]) { v.frame = CGRectMake(0, y, _cw, 30); y += 34; }
-        else { v.frame = CGRectMake(0, y, _cw, 34); y += 38; }
+        } else { v.frame = CGRectMake(0, y, _cw, 34); y += 38; }
     }
     _cy[7] = y; sv.contentSize = CGSizeMake(_cw, y + 8); [self updBar:7];
 }

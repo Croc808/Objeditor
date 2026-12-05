@@ -26,7 +26,8 @@ static NSString *PhParamType(void *m, unsigned idx) {
     void *t = gp(m, idx); if (!t) return nil;
     char *n = tn(t); return n ? [NSString stringWithUTF8String:n] : nil;
 }
-__attribute__((unused)) static int PhCountMethods(void *klass, const char *name, int pc) {
+static int __attribute__((unused))
+PhCountMethods(void *klass, const char *name, int pc) {
     int c = 0; void *it = NULL, *m;
     while ((m = gIL2.class_get_methods(klass, &it))) { const char *n = gIL2.method_get_name(m); if (n && !strcmp(n, name) && (int)gIL2.method_get_param_count(m) == pc) c++; }
     return c;

@@ -250,10 +250,14 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
             int actor = 0;
             if (!PhUnbox(PhCallO(p, kActor), &actor, 4) || actor <= 0) { actor = 0; if (!PhIntField(p, "actor", &actor)) PhIntField(p, "id", &actor); }
             if (actor < 0 || actor > 100000) actor = 0;
+            if (actor <= 0) {   // v20.3: field names are scrambled - the first int field of PhotonPlayer is its actor number (declaration order)
+                for (NSArray *f in FieldList(p)) { if ([f[1] intValue] != 8) continue; int v = 0;
+                    if (SafeRead((char *)p + [f[2] intValue], &v, 4) && v > 0 && v < 100000) { actor = v; break; } }
+            }
             NSString *user = PhStrAny(p, kUser, "userid"), *pname = PhStrAny(p, kNm, "name");
             NSString *nm = PhClean([b[@"name"] length] ? b[@"name"] : pname);
             BOOL master = PhBool(p, kMaster) || PhBoolField(p, "master"), me = [b[@"me"] boolValue] || PhBool(p, kLocal) || PhBoolField(p, "islocal");
-            [out addObject:@{ @"id": PhRecord(user, nm), @"name": nm.length ? nm : @"?", @"actor": @(actor), @"master": @(master), @"me": @(me) }];
+            [out addObject:@{ @"id": PhRecord(user, nm), @"name": nm.length ? nm : @"?", @"actor": @(actor), @"master": @(master), @"me": @(me), @"ptr": pv }];
         }
         if (out.count) {
             if (!*roomOut) *roomOut = @"(on-screen players)";

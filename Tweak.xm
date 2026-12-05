@@ -1,5 +1,4 @@
-
-// ObjEditor v19.8 (v19.7 + Photon Host tab + ban/denied login fixes) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v20.1 (v19.7 + Photon Host tab + ban/denied login fixes) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v19.7: VEHICLES TAB. (1) The on-screen NITRO button is gone. (2) "Nitro boost power" (slider now up to 1000) acts only while the game's own CarBoostButton is held
 //   (found by reflection; falls back to watching the NoS fuel drain). (3) Infinite nitro pins the NoS fuel at its maximum. (4) Steal cars: also sets ownership/lock flags on the target car by NAME
@@ -1855,6 +1854,7 @@ static void PlayerScaleTick(void) {
 #import "oe_sky.h"
 #import "oe_skydiag.h"
 #import "oe_photon.h"
+#import "oe_photon_host.h"
 
 // v19.6: persistent sky + fog (defined further down, next to SkySet)
 static void SkyPersistTick(void);
@@ -3261,7 +3261,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_card addSubview:_main];
 
-    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v19.7"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v20.1"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

@@ -1,22 +1,21 @@
-// oe_photon_host.h - ObjEditor v20.1 "Photon Host" ACTIONS layer.
-// Import as the LAST line of oe_photon.h (it uses everything oe_photon.h defines: PhClass, PhCallAny, PhCallO, PhUnbox, PhValid,
-// PhPlayersNow, PhFeedAdd, kRoom, kPList, kActor, ... plus ReadMStr, IL2*, gIL2, FieldList, KindOf, NameOf, GOOf, GetTransform, GetPos, GetRot, MyPlayer).
-//
-// What is "verified" here: nothing is sent on a guess. Every action re-checks at the moment you tap it:
-//   KICK  -> you are in a room, you ARE the Master Client (Photon ignores everyone else), the target is a different player that still has a
-//            live Photon player object, and PhotonNetwork.CloseConnection(<Player>) exists with exactly one parameter whose type name says "Player".
-//   DROP  -> you are in a room, PhotonNetwork.Instantiate / InstantiateSceneObject exists with a string first parameter, and (scene mode) you are Master Client.
-// The "Verify kick + spawn handlers" button prints all of this so you can see what the build really contains.
+// oe_photon_host.h - ObjEditor v20.2 "Photon Host" ACTIONS layer.
+// Imported automatically by the last line of oe_photon.h (and it imports oe_photon.h itself, so either order works).
+// Everything here is either READ-ONLY or a Master-Client-only Photon kick that is re-verified at the moment you tap it:
+//   KICK  -> you are in a room, you ARE the Master Client (the Photon server ignores everyone else), the target is a different player that
+//            still has a live Photon player object, and PhotonNetwork.CloseConnection(<Player>) exists with exactly one parameter whose
+//            type name says "Player". If any check fails the status says exactly which one; nothing is sent.
+//   PICKUP SPAWNING is NOT implemented (it would change other players' game state). PhDrop() only reports that it is unavailable.
+#pragma once
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <ctype.h>
+#import "oe_photon.h"
 
-static NSString *gPhSelID, *gPhArmID, *gPhSugJet, *gPhSugCash;   // selected player's SX- ID, armed-kick ID, prefab-name suggestions from the scene scan
+static NSString *gPhSelID, *gPhArmID, *gPhSugJet, *gPhSugCash;   // selected player's SX- ID, armed-kick ID, names seen by the read-only pickup scan
 static CFAbsoluteTime gPhArmT;
-static BOOL gPhScene;                                             // drop as room scene object (Master Client only, stays for everyone)
-static UITextField *gPhJetTf, *gPhCashTf, *gPhCashNTf;
-static NSMutableArray *gPhLayout, *gPhPool;
-static UILabel *gPhSelL;
+static UILabel *gPhSelL;                                          // "selected player" label in the tab
+static NSMutableArray *gPhLayout, *gPhPool;                       // tab layout order / reusable player rows
 static const char *const kPNMaster[] = { "get_isMasterClient", "get_IsMasterClient", NULL };
 
 // ---------- il2cpp helpers ----------
@@ -74,22 +73,11 @@ static void *PhPtrForActor(int actor) {
     }
     return NULL;
 }
-static void *PhBehaviourFor(void *photonPlayer) {   // the live PlayerBehavior whose *photonplayer* field points at this Photon player
-    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
-    for (long long i = 0; i < n && arr; i++) {
-        void *o = ArrAt(arr, i); if (!o || !KindOf(o, "PlayerBehavior")) continue;
-        for (NSArray *f in FieldList(o)) {
-            if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
-            void *p = NULL; if (SafeRead((char *)o + [f[2] intValue], &p, 8) && p == photonPlayer) return o;
-        }
-    }
-    return NULL;
-}
 // 1 = you are Master Client, 0 = you are not, -1 = can't tell
 static int PhIsMaster(void) {
     void *pn = PhClass("PhotonNetwork"); if (!pn || !IL2Ready()) return -1;
     int v = 0; if (PhUnbox(PhCallAny(NULL, pn, kPNMaster), &v, 1)) return v == 1 ? 1 : 0;
-    for (NSDictionary *d in gPhPlayers) if ([d[@"me"] boolValue]) return [d[@"master"] boolValue] ? 1 : 0;
+    for (NSDictionary *d in gPhPlayers) if ([d[@"me"] boolValue] && [d[@"actor"] intValue] > 0) return [d[@"master"] boolValue] ? 1 : 0;
     return -1;
 }
 static NSDictionary *PhSelected(void) {
@@ -100,21 +88,21 @@ static NSDictionary *PhSelected(void) {
 
 // ---------- KICK (Photon's own CloseConnection, Master Client only) ----------
 static NSString *PhKick(NSString *sx) {
-    if (gVer != 656 || !IL2Ready()) return @"Kick blocked: needs the 6.5.6 build with il2cpp reflection";
-    void *pn = PhClass("PhotonNetwork"); if (!pn) return @"Kick blocked: PhotonNetwork class not found";
-    if (!PhCallAny(NULL, pn, kRoom)) return @"Kick blocked: you are not in a room";
+    if (gVer != 656 || !IL2Ready()) return @"Kick unavailable: needs the 6.5.6 build with il2cpp reflection";
+    void *pn = PhClass("PhotonNetwork"); if (!pn) return @"Kick unavailable: PhotonNetwork class not found (run Photon diagnostics)";
+    if (!PhCallAny(NULL, pn, kRoom)) return @"Kick unavailable: not in a room (or the room getter is missing)";
     int m = PhIsMaster();
-    if (m == 0) return @"Kick blocked: you are not the Master Client. Photon only lets the Master Client kick, so the server would ignore it";
-    if (m < 0) return @"Kick blocked: can't confirm you are Master Client (getter not found) - run Verify";
+    if (m == 0) return @"Kick unavailable: you are not the Master Client - the Photon server only honours the Master Client";
+    if (m < 0) return @"Kick unavailable: can't confirm you are Master Client (getter not found) - run Verify";
     NSString *room = nil, *why = nil; NSDictionary *t = nil;
     for (NSDictionary *d in PhPlayersNow(&room, &why)) if ([d[@"id"] isEqual:sx]) t = d;
-    if (!t) return @"Kick blocked: that player is no longer in the room";
-    if ([t[@"me"] boolValue] || [t[@"master"] boolValue]) return @"Kick blocked: that is you (the Master Client)";
-    int actor = [t[@"actor"] intValue]; if (actor <= 0) return @"Kick blocked: no actor ID for this player (fallback list)";
-    void *p = PhPtrForActor(actor); if (!p) return @"Kick blocked: this player has no live Photon player object";
+    if (!t) return @"Kick unavailable: that player is no longer in the room";
+    if ([t[@"me"] boolValue] || [t[@"master"] boolValue]) return @"Kick unavailable: that is you (the Master Client)";
+    int actor = [t[@"actor"] intValue]; if (actor <= 0) return @"Kick unavailable: no actor ID for this player (fallback list)";
+    void *p = PhPtrForActor(actor); if (!p) return @"Kick unavailable: this player has no live Photon player object";
     BOOL chk = NO; void *km = PhFindMethod(pn, "CloseConnection", 1, 1, "Player", &chk);
-    if (!km) return @"Kick blocked: PhotonNetwork.CloseConnection(Player) not found";
-    if (!chk && PhCountMethods(pn, "CloseConnection", 1) != 1) return @"Kick blocked: several CloseConnection overloads and parameter types unreadable";
+    if (!km) return @"Kick unavailable: PhotonNetwork.CloseConnection(Player) not found in this build";
+    if (!chk && PhCountMethods(pn, "CloseConnection", 1) != 1) return @"Kick unavailable: several CloseConnection overloads and parameter types unreadable";
     void *args[1] = { p }, *exc = NULL; void *r = gIL2.runtime_invoke(km, NULL, args, &exc);
     if (exc) return [@"Kick failed: " stringByAppendingString:PhExcMsg(exc)];
     int ok = 1; if (r && PhUnbox(r, &ok, 1) && ok == 0) return @"Photon refused the kick (CloseConnection returned false)";
@@ -122,46 +110,12 @@ static NSString *PhKick(NSString *sx) {
     return [NSString stringWithFormat:@"Kick sent: %@  actor #%d  %@", sx, actor, t[@"name"]];
 }
 
-// ---------- DROP pickups (networked: PhotonNetwork.Instantiate / InstantiateSceneObject) ----------
-// The prefab MUST live in a Resources folder of the game, otherwise Photon cannot create it for everyone.
+// ---------- pickup spawning: intentionally NOT implemented ----------
+// v20.1 called PhotonNetwork.Instantiate / InstantiateSceneObject here, which creates objects on OTHER players' games. That is network
+// spawning, so it was removed. This function never calls Photon and never reports success.
 static NSString *PhDrop(NSString *prefab, int count, NSString *forSelID) {
-    if (gVer != 656 || !IL2Ready()) return @"Drop blocked: needs the 6.5.6 build with il2cpp reflection";
-    prefab = [prefab stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!prefab.length) return @"Drop blocked: type the prefab name first (or run 'Find pickup prefab names')";
-    void *pn = PhClass("PhotonNetwork"); if (!pn) return @"Drop blocked: PhotonNetwork class not found";
-    if (!PhCallAny(NULL, pn, kRoom)) return @"Drop blocked: you are not in a room";
-    if (gPhScene && PhIsMaster() != 1) return @"Drop blocked: scene objects need you to be Master Client";
-    const char *mn = gPhScene ? "InstantiateSceneObject" : "Instantiate";
-    BOOL chk = NO; void *im = PhFindMethod(pn, mn, 4, 5, "String", &chk);
-    if (!im) return [NSString stringWithFormat:@"Drop blocked: PhotonNetwork.%s(string, ...) not found", mn];
-    // where: at the selected player (not you), else 2.5 m in front of you
-    V3 base = {0}; NSString *where = @"in front of you"; BOOL placed = NO;
-    NSDictionary *sel = nil; for (NSDictionary *d in gPhPlayers) if ([d[@"id"] isEqual:forSelID]) sel = d;
-    if (sel && ![sel[@"me"] boolValue] && [sel[@"actor"] intValue] > 0) {
-        void *pp = PhPtrForActor([sel[@"actor"] intValue]); void *b = pp ? PhBehaviourFor(pp) : NULL; void *tr = b ? GetTransform(b) : NULL;
-        if (tr) { base = GetPos(tr); base.y += 0.6f; where = @"at the selected player"; placed = YES; }
-    }
-    if (!placed) {
-        void *me = MyPlayer(); void *tr = me ? GetTransform(me) : NULL; if (!tr) return @"Drop blocked: no player yet - start a mission";
-        base = GetPos(tr); Q4 q = GetRot(tr);
-        float fx = 2 * (q.x * q.z + q.w * q.y), fz = 1 - 2 * (q.x * q.x + q.y * q.y), l = sqrtf(fx * fx + fz * fz);
-        if (l > 0.001f) { fx /= l; fz /= l; }
-        base.x += fx * 2.5f; base.z += fz * 2.5f; base.y += 0.6f;
-    }
-    if (count < 1) count = 1; if (count > 25) count = 25;
-    int made = 0; NSString *err = nil;
-    for (int i = 0; i < count; i++) {
-        float ang = count > 1 ? (float)(i * 2.0 * M_PI / count) : 0.f, rad = count > 1 ? 1.2f : 0.f;
-        V3 pos = { base.x + cosf(ang) * rad, base.y, base.z + sinf(ang) * rad }; Q4 rot = { 0, 0, 0, 1 }; int grp = 0;
-        void *s = gIL2.string_new(prefab.UTF8String); void *args[5] = { s, &pos, &rot, &grp, NULL }, *exc = NULL;
-        void *r = gIL2.runtime_invoke(im, NULL, args, &exc);
-        if (exc) { err = PhExcMsg(exc); break; }
-        if (r) made++;
-    }
-    if (err) return [@"Drop failed: " stringByAppendingString:err];
-    PhFeedAdd([NSString stringWithFormat:@"dropped %d x %@ %@", made, prefab, where]);
-    if (!made) return [NSString stringWithFormat:@"Photon returned nothing for '%@' - the prefab is probably not in the game's Resources folder (check the exact name)", prefab];
-    return [NSString stringWithFormat:@"Dropped %d/%d '%@' %@%@", made, count, prefab, where, gPhScene ? @" (scene object)" : @""];
+    (void)prefab; (void)count; (void)forSelID;
+    return @"Pickup spawning is unavailable by design: it would create objects on other players' games. Use 'Find pickup names' for read-only info.";
 }
 
 // ---------- read-only scans ----------
@@ -174,12 +128,12 @@ static NSString *PhKickVerify(void) {
         void *it = NULL, *m; int c = 0;
         while ((m = gIL2.class_get_methods(pn, &it)) && c < 40) {
             const char *nm = gIL2.method_get_name(m); if (!nm) continue;
-            if (strcasestr(nm, "CloseConnection") || strcasestr(nm, "kick") || strcasestr(nm, "Instantiate") || strcasestr(nm, "DestroyPlayer")) {
+            if (strcasestr(nm, "CloseConnection") || strcasestr(nm, "kick") || strcasestr(nm, "DestroyPlayer")) {
                 unsigned pc = gIL2.method_get_param_count(m); [s appendFormat:@"%s(%u, first=%@) ", nm, pc, pc ? (PhParamType(m, 0) ?: @"?") : @"-"]; c++; }
         }
         BOOL chk = NO; BOOL kick = PhFindMethod(pn, "CloseConnection", 1, 1, "Player", &chk) != NULL;
         [s appendFormat:@"| kick handler %s%s | ", kick ? "OK" : "NOT FOUND", (kick && !chk) ? " (param type unreadable)" : ""];
-    }
+    } else [s appendString:@"kick handler NOT FOUND (no PhotonNetwork class) | "];
     NSDictionary *sel = PhSelected();
     [s appendFormat:@"selected: %@ | ", sel ? [NSString stringWithFormat:@"%@ actor #%@ ptr %s", sel[@"id"], sel[@"actor"], PhPtrForActor([sel[@"actor"] intValue]) ? "ok" : "none"] : @"none"];
     [s appendString:@"game-side names: "];
@@ -195,7 +149,7 @@ static NSString *PhKickVerify(void) {
     [s appendString:@" | (game-side kick code is only listed, never called)"];
     return s;
 }
-// Lists live objects that look like pickups (jetpack / cash / coin / money / pickup / loot / bonus) and suggests prefab names.
+// Lists live objects that look like pickups (jetpack / cash / coin / money / pickup / loot / bonus). READ-ONLY information.
 static NSString *PhPickupScan(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
     static const char *terms[] = { "jetpack", "cash", "coin", "money", "pickup", "loot", "bonus" };
@@ -216,7 +170,7 @@ static NSString *PhPickupScan(void) {
         if (!gPhSugCash && ([ln containsString:@"cash"] || [ln containsString:@"money"] || [ln containsString:@"coin"])) gPhSugCash = base;
         [s appendFormat:@"%@ / '%@' %@ | ", cls, nm, clone ? @"(live clone)" : @"(prefab or scene original)"]; c++;
     }
-    [s appendFormat:@"-> suggested jetpack='%@' cash='%@'. Only prefabs in the game's Resources folder can be spawned for other players.", gPhSugJet ?: @"-", gPhSugCash ?: @"-"];
+    [s appendFormat:@"-> names seen: jetpack='%@' cash='%@' (information only; nothing is spawned)", gPhSugJet ?: @"-", gPhSugCash ?: @"-"];
     return c ? s : @"No pickup-like objects loaded right now - be in a mission where jetpacks/cash exist, then scan again";
 }
 
@@ -229,9 +183,10 @@ static NSString *PhRoomHeader(void) {
 }
 static NSString *PhSelText(void) {
     NSDictionary *d = PhSelected(); int m = PhIsMaster();
-    NSString *ms = m == 1 ? @"you are Master Client - kick available" : (m == 0 ? @"you are NOT Master Client - kick unavailable" : @"Master Client status unknown");
+    NSString *ms = m == 1 ? @"you are Master Client - kick available" : (m == 0 ? @"you are NOT Master Client - kick unavailable" : @"Master Client status unknown - kick unavailable");
     if (!d) return [NSString stringWithFormat:@"SELECTED: none\n%@", ms];
-    return [NSString stringWithFormat:@"SELECTED: %@  actor #%@  %@\n%@", d[@"id"], d[@"actor"], d[@"name"], ms];
+    NSString *extra = [d[@"actor"] intValue] > 0 ? @"" : @"  (no actor ID: on-screen list only)";
+    return [NSString stringWithFormat:@"SELECTED: %@  actor #%@  %@%@\n%@", d[@"id"], d[@"actor"], d[@"name"], extra, ms];
 }
 static NSString *PhReportText2(void) {
     NSMutableString *s = [NSMutableString stringWithString:PhReportText()];

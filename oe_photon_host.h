@@ -26,8 +26,7 @@ static NSString *PhParamType(void *m, unsigned idx) {
     void *t = gp(m, idx); if (!t) return nil;
     char *n = tn(t); return n ? [NSString stringWithUTF8String:n] : nil;
 }
-static int __attribute__((unused))
-PhCountMethods(void *klass, const char *name, int pc) {
+__attribute__((unused)) static int PhCountMethods(void *klass, const char *name, int pc) {
     int c = 0; void *it = NULL, *m;
     while ((m = gIL2.class_get_methods(klass, &it))) { const char *n = gIL2.method_get_name(m); if (n && !strcmp(n, name) && (int)gIL2.method_get_param_count(m) == pc) c++; }
     return c;
@@ -75,10 +74,14 @@ static void *PhPtrForActor(int actor) {
     return NULL;
 }
 // 1 = you are Master Client, 0 = you are not, -1 = can't tell
+// 1 = you are Master Client, 0 = you are not, -1 = can't tell.
+// v20.5: this build's PhotonPlayer object has no stored master-client field at all (confirmed by diagnostics - real Photon computes
+// it by comparing actor numbers against the room, which needs the Room/PhotonNetwork classes this build can't resolve by name).
+// So the only TRUSTWORTHY source here is PhotonNetwork's own static getter; there is no reliable per-player fallback to fall back to -
+// a fallback that read gPhPlayers[*]["master"] would just always read "false" and falsely claim you are never the Master Client.
 static int PhIsMaster(void) {
     void *pn = PhClass("PhotonNetwork"); if (!pn || !IL2Ready()) return -1;
     int v = 0; if (PhUnbox(PhCallAny(NULL, pn, kPNMaster), &v, 1)) return v == 1 ? 1 : 0;
-    for (NSDictionary *d in gPhPlayers) if ([d[@"me"] boolValue] && [d[@"actor"] intValue] > 0) return [d[@"master"] boolValue] ? 1 : 0;
     return -1;
 }
 static NSDictionary *PhSelected(void) {
@@ -162,8 +165,9 @@ static NSString *PhKick(NSString *sx) {
     for (NSDictionary *d in PhPlayersNow(&room, &why)) if ([d[@"id"] isEqual:sx]) t = d;
     if (!t) return @"Kick unavailable: that player is no longer in the room";
     if ([t[@"me"] boolValue]) return @"Kick unavailable: that is you";
-    int m = PhIsMaster();
-    if (m == 0) return @"Kick unavailable: you are not the Master Client - Photon only honours the Master Client";
+    // v20.5: master-client status can't be read reliably on this build (see PhIsMaster), so it is no longer used to block the
+    // attempt locally - CloseConnection itself checks it server-side and returns false / does nothing if you are not Master Client,
+    // which PhKick already reports below. Attempting it is what the real game's own UI does too; it does not pre-check locally either.
     NSValue *pv = [t[@"ptr"] isKindOfClass:NSValue.class] ? t[@"ptr"] : nil; void *p = pv ? pv.pointerValue : NULL;
     if (!p) { void *pn = PhClass("PhotonNetwork"); int a = [t[@"actor"] intValue]; if (pn && a > 0) p = PhPtrForActor(a); }
     if (!p || !PhValid(p)) return @"Kick unavailable: this player has no live Photon player object";
@@ -253,7 +257,9 @@ static NSString *PhRoomHeader(void) {
 }
 static NSString *PhSelText(void) {
     NSDictionary *d = PhSelected(); int m = PhIsMaster();
-    NSString *ms = m == 1 ? @"you are Master Client - kick available" : (m == 0 ? @"you are NOT Master Client - kick unavailable" : @"Master Client status unknown - kick will be tried; Photon refuses it unless you are Master Client");
+    NSString *ms = m == 1 ? @"you are Master Client - kick available"
+                 : m == 0 ? @"PhotonNetwork says you are NOT Master Client - Photon will refuse the kick"
+                          : @"Master Client status unknown on this build - kick will still be tried; Photon itself decides and the result is shown";
     if (!d) return [NSString stringWithFormat:@"SELECTED: none\n%@", ms];
     NSString *extra = [d[@"actor"] intValue] > 0 ? @"" : @"  (no actor ID: on-screen list only)";
     return [NSString stringWithFormat:@"SELECTED: %@  actor #%@  %@%@\n%@", d[@"id"], d[@"actor"], d[@"name"], extra, ms];

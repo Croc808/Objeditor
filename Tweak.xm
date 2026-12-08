@@ -1596,8 +1596,8 @@ static BOOL KindOfPrefix(void *o, const char *pre) {
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { const char *n = gIL2.class_get_name(k); if (n && !strncmp(n, pre, strlen(pre))) return YES; }
     return NO;
 }
-static Q4 QConj(Q4 q) { Q4 r = { -q.x, -q.y, -q.z, q.w }; return r; }
-static V3 QRotV(Q4 q, V3 v) { Q4 p = { v.x, v.y, v.z, 0 }; Q4 r = QMul(QMul(q, p), QConj(q)); V3 o = { r.x, r.y, r.z }; return o; }
+static __attribute__((unused)) Q4 QConj(Q4 q) { Q4 r = { -q.x, -q.y, -q.z, q.w }; return r; }
+static __attribute__((unused)) V3 QRotV(Q4 q, V3 v) { Q4 p = { v.x, v.y, v.z, 0 }; Q4 r = QMul(QMul(q, p), QConj(q)); V3 o = { r.x, r.y, r.z }; return o; }
 
 // Vector3 instance fields of an object's class chain: [name, offset] (cached per class). If il2cpp_class_from_type isn't exported, every value-type field is offered
 // (callers filter by name and sanity-check the floats).

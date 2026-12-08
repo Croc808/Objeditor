@@ -1,5 +1,12 @@
-// ObjEditor v20.1 (v19.7 + Photon Host tab + ban/denied login fixes) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v20.2 (v20.1 + Telekill rewrite, Akimbo, player teleports, POI teleports) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v20.2: (1) TELEKILL now grabs EVERY other player in the match automatically (no radius slider). Players are found as live PlayerBehavior objects (not yours), held in a stable grid in front of
+//   you (base = your position + the camera's yaw, slots never swap), every 20 ms AND every display frame. The game's own position-sync fields on each remote player (Vector3 fields named
+//   correct/network/sync/target/... pos) are written too, and net-interpolation scripts (class names with TransformView/Interpolat/...) are switched off while Telekill is on, so they can't snap back.
+//   (2) AKIMBO toggle (General tab): clones the weapon in your hand (found through the WeaponManager), strips the clone's scripts/colliders while it is still inactive, mirrors its pose across your body and parents it to
+//   the opposite hand bone. Visual replica only (the second gun does not shoot by itself). Akimbo diagnostics button writes the hand search to the Log tab.
+//   (3) EDIT TAB (lock icon): "Players in this match" list with a Teleport button per player + Refresh, then 12 POI buttons (Port, Statue, Hospital, China Town, Beach, Police Station, Fire Station, Base, Carrier,
+//   Construction Site, Stadium, Zombie Land). A POI is found by object names in the scene; you are sent to the nearest live spawn point to that landmark. POI diagnostics writes what was found to the Log tab.
 // v19.7: VEHICLES TAB. (1) The on-screen NITRO button is gone. (2) "Nitro boost power" (slider now up to 1000) acts only while the game's own CarBoostButton is held
 //   (found by reflection; falls back to watching the NoS fuel drain). (3) Infinite nitro pins the NoS fuel at its maximum. (4) Steal cars: also sets ownership/lock flags on the target car by NAME
 //   (isMine / locked / busy ...) before the game's GetInCar runs, and switches on the game's own "buttonGetInCar" object while a car is within 12 m. Steal diagnostics button added.
@@ -1509,6 +1516,142 @@ static void JetTick(void) {
     }
 }
 
+// ===================== v20.2 HELPERS: safe object checks, reflection calls, other players =====================
+static BOOL KlassOK(void *k) {
+    const char *np = NULL; char b = 0;
+    return k && (uintptr_t)k >= 0x100000000ULL && SafeRead((char *)k + 0x10, &np, 8) && np && SafeRead(np, &b, 1);
+}
+static BOOL SafeObj(void *o) {   // true only when o is a readable pointer whose first word is a valid il2cpp class
+    void *k = NULL;
+    return o && (uintptr_t)o >= 0x100000000ULL && SafeRead(o, &k, 8) && KlassOK(k);
+}
+// Finds an il2cpp method by assembly/namespace/class/name/param-count (cached, searches parent classes too).
+static void *MethodOn(const char *asmName, const char *ns, const char *cn, const char *mn, int pc) {
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithFormat:@"%s|%s|%s|%d", asmName, cn, mn, pc];
+    NSValue *v = cache[key]; if (v) return v.pointerValue;
+    if (!IL2Ready()) return NULL;
+    void *img = IL2Image(asmName); if (!img && !strcmp(asmName, "UnityEngine")) img = IL2Image("UnityEngine.CoreModule");
+    void *k = img ? gIL2.class_from_name(img, ns, cn) : NULL;
+    void *m = k ? IL2MethodUp(k, mn, pc) : NULL;
+    if (m) cache[key] = [NSValue valueWithPointer:m];
+    return m;
+}
+static void *TypeObj(const char *asmName, const char *ns, const char *cn) {   // System.Type object for a class
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithFormat:@"%s|%s|%s", asmName, ns, cn];
+    NSValue *v = cache[key]; if (v) return v.pointerValue;
+    if (!IL2Ready()) return NULL;
+    void *img = IL2Image(asmName); if (!img && !strcmp(asmName, "UnityEngine")) img = IL2Image("UnityEngine.CoreModule");
+    void *k = img ? gIL2.class_from_name(img, ns, cn) : NULL;
+    void *ty = k ? gIL2.class_get_type(k) : NULL;
+    void *o = ty ? gIL2.type_get_object(ty) : NULL;
+    if (o) cache[key] = [NSValue valueWithPointer:o];
+    return o;
+}
+static void *Inv(void *m, void *obj, void **args) {   // runtime_invoke that swallows managed exceptions (returns NULL on exception)
+    if (!m) return NULL;
+    void *exc = NULL; void *r = gIL2.runtime_invoke(m, obj, args, &exc);
+    return exc ? NULL : r;
+}
+// Component.GetComponentsInChildren(Type, includeInactive=true) on `comp` for the class asm/ns/cn. Returns the count; *arr is the managed array.
+static long long CompsInChildren(void *comp, const char *asmName, const char *ns, const char *cn, void **arr) {
+    *arr = NULL; if (!comp || !IL2Ready()) return 0;
+    void *ty = TypeObj(asmName, ns, cn), *m = MethodOn("UnityEngine", "UnityEngine", "Component", "GetComponentsInChildren", 2);
+    if (!ty || !m) return 0;
+    BOOL inc = YES; void *args[2] = { ty, &inc };
+    void *r = Inv(m, comp, args); long long n = 0;
+    if (!r || !SafeRead((char *)r + 0x18, &n, 8) || n <= 0 || n > 4000) return 0;
+    *arr = r; return n;
+}
+// UnityEngine.Object.FindObjectsOfType(typeof(cn)) - every ACTIVE object of that UnityEngine class in the scene.
+static long long FindAll(const char *cn, void **arr) {
+    *arr = NULL; if (!IL2Ready()) return 0;
+    void *ty = TypeObj("UnityEngine", "UnityEngine", cn), *m = MethodOn("UnityEngine", "UnityEngine", "Object", "FindObjectsOfType", 1);
+    if (!ty || !m) return 0;
+    void *args[1] = { ty }; void *r = Inv(m, NULL, args); long long n = 0;
+    if (!r || !SafeRead((char *)r + 0x18, &n, 8) || n <= 0 || n > 300000) return 0;
+    *arr = r; return n;
+}
+static void BehaviourEnable(void *b, BOOL on) {
+    void *m = MethodOn("UnityEngine", "UnityEngine", "Behaviour", "set_enabled", 1);
+    if (!m || !SafeObj(b)) return;
+    BOOL v = on; void *args[1] = { &v }; Inv(m, b, args);
+}
+static void *TParent(void *t) { return Inv(MethodOn("UnityEngine", "UnityEngine", "Transform", "get_parent", 0), t, NULL); }
+static void *GOTransform(void *go) { return Inv(MethodOn("UnityEngine", "UnityEngine", "GameObject", "get_transform", 0), go, NULL); }
+static void TSetParent(void *t, void *parent, BOOL stay) {
+    void *m = MethodOn("UnityEngine", "UnityEngine", "Transform", "SetParent", 2); BOOL s = stay; void *args[2] = { parent, &s };
+    Inv(m, t, args);
+}
+static void ObjDestroy(void *o) { void *args[1] = { o }; Inv(MethodOn("UnityEngine", "UnityEngine", "Object", "Destroy", 1), NULL, args); }
+static void ObjDestroyNow(void *o) { void *args[1] = { o }; Inv(MethodOn("UnityEngine", "UnityEngine", "Object", "DestroyImmediate", 1), NULL, args); }
+static BOOL KindOfPrefix(void *o, const char *pre) {
+    void *k = gIL2.object_get_class(o);
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { const char *n = gIL2.class_get_name(k); if (n && !strncmp(n, pre, strlen(pre))) return YES; }
+    return NO;
+}
+static Q4 QConj(Q4 q) { Q4 r = { -q.x, -q.y, -q.z, q.w }; return r; }
+static V3 QRotV(Q4 q, V3 v) { Q4 p = { v.x, v.y, v.z, 0 }; Q4 r = QMul(QMul(q, p), QConj(q)); V3 o = { r.x, r.y, r.z }; return o; }
+
+// Vector3 instance fields of an object's class chain: [name, offset] (cached per class). If il2cpp_class_from_type isn't exported, every value-type field is offered
+// (callers filter by name and sanity-check the floats).
+static NSArray *V3FieldList(void *obj) {
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    static void *(*cft)(void *); static BOOL ld;
+    if (!obj || !IL2Ready()) return nil;
+    if (!ld) { ld = YES; *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_class_from_type"); }
+    void *k0 = gIL2.object_get_class(obj); if (!k0) return nil;
+    NSValue *key = [NSValue valueWithPointer:k0]; NSArray *hit = cache[key]; if (hit) return hit;
+    NSMutableArray *a = [NSMutableArray array]; void *k = k0;
+    for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 17) continue;   // 17 = value type
+            if (cft) { void *kk = cft(ty); const char *cn = kk ? gIL2.class_get_name(kk) : NULL; if (!cn || strcmp(cn, "Vector3")) continue; }
+            const char *fn = gIL2.field_get_name(fi); size_t off = gIL2.field_get_offset(fi);
+            if (!fn || !off || off > 8192) continue;
+            [a addObject:@[[NSString stringWithUTF8String:fn], @(off)]];
+        }
+    }
+    cache[key] = a; return a;
+}
+
+// Every live, active PlayerBehavior that is NOT you = the other players in the match. Returns the count (max `max`).
+static int LivePlayers(void **out, int max) {
+    if (gVer != 656 || !IL2Ready()) return 0;
+    void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL;
+    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES); int c = 0;
+    for (long long i = 0; i < n && arr && c < max; i++) {
+        void *o = ArrAt(arr, i);
+        if (!o || o == me || !SafeObj(o) || !KindOf(o, "PlayerBehavior")) continue;
+        void *t = GetTransform(o); if (!t || t == mt) continue;
+        BOOL dup = NO; for (int j = 0; j < c; j++) if (out[j] == o) { dup = YES; break; }
+        if (!dup) out[c++] = o;
+    }
+    return c;
+}
+// A player's display name: the PlayerNick component's nickname string (colour tags stripped), else any string field with "nick" in its name, else the GameObject name.
+static NSString *PlayerLabel(void *pb) {
+    if (!SafeObj(pb)) return @"?";
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(pb), "Assembly-CSharp", "", "PlayerNick", &arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *c = ArrAt(arr, i); if (!SafeObj(c)) continue;
+        for (NSArray *g in FieldList(c)) {
+            if ([g[1] intValue] != 14 || !strcasestr([g[0] UTF8String], "nick")) continue;
+            void *s = NULL;
+            if (SafeRead((char *)c + [g[2] intValue], &s, 8) && s) { NSString *r = ReadMStr(s); if (r.length) return NameStripTags(r); }
+        }
+    }
+    for (NSArray *g in FieldList(pb)) {
+        if ([g[1] intValue] != 14 || !strcasestr([g[0] UTF8String], "nick")) continue;
+        void *s = NULL;
+        if (SafeRead((char *)pb + [g[2] intValue], &s, 8) && s) { NSString *r = ReadMStr(s); if (r.length) return NameStripTags(r); }
+    }
+    return NameOf(GOOf(pb));
+}
+
 // ===================== SILENT AIM + TELEKILL (v18.6: mission enemies ONLY) =====================
 // Targets are mission enemies: colliders whose name starts with "enemy" or "collidepoint" (the same objects Tp to enemy uses).
 // A target's "object" is its root Transform (Transform.get_root). Your own root is never touched.
@@ -1555,61 +1698,90 @@ static int KillInRadiusEx(float R, BOOL players) {
 }
 static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadiusEx(gSilentR, NO); }   // mission enemies only, no shooting needed
 
-// ---- Telekill: every mission enemy inside gTkDist metres is teleported (whole object = root transform, so the model and all
-//   meshes come along) into a row gTkFront metres in front of the camera. TelekillScan() (0.1 s, from Enforce) builds the list;
-//   TelekillMove() (20 ms, from FastTick) keeps them there so the AI can't pull them back. ----
-static BOOL gTelekill; static float gTkDist = 50.f, gTkFront = 6.f; static int gTkN;
-static NSMutableArray *gTkT;
-static void TelekillScan(void) {
-    if (!gTkT) gTkT = [NSMutableArray array];
-    if (!gTelekill) { if (gTkT.count) [gTkT removeAllObjects]; return; }
-    void *p = MyPlayer(); if (!p) { [gTkT removeAllObjects]; return; }
-    void *pt = GetTransform(p); if (!pt) return;
-    V3 pp = GetPos(pt); void *proot = TransformRoot(pt);
-    float r2 = gTkDist * gTkDist;
-    NSMutableArray *list = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
-    enum { MAXC = 256 };
-    void *cts[MAXC], *roots[MAXC]; BOOL sh[MAXC]; int nc = 0;
-    void *arr = NULL; long long len = Overlap(pp, &arr);
-    for (long long i = 0; i < len && nc < MAXC; i++) {
-        void *col = ArrAt(arr, i); if (!col) continue;
-        void *go = GOOf(col); if (!go) continue;
-        NSString *nm = NameOf(go).lowercaseString;
-        if (![nm hasPrefix:@"enemy"] && ![nm hasPrefix:@"collidepoint"]) continue;
-        void *ct = GetTransform(col); if (!ct) continue;
-        V3 ep = GetPos(ct); float dx = ep.x - pp.x, dy = ep.y - pp.y, dz = ep.z - pp.z;
-        if (dx*dx + dy*dy + dz*dz > r2) continue;
-        void *root = TransformRoot(ct);
-        if (root && (root == pt || (proot && root == proot))) continue;
-        cts[nc] = ct; roots[nc] = root; sh[nc] = NO; nc++;
-    }
-    // if several colliders share one root but sit far apart, that root is a shared container (not one enemy): move the colliders themselves
-    for (int i = 0; i < nc; i++) for (int j = 0; j < i; j++) if (roots[i] && roots[i] == roots[j]) {
-        V3 a = GetPos(cts[i]), b = GetPos(cts[j]); float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-        if (dx*dx + dy*dy + dz*dz > 16.f) sh[i] = sh[j] = YES;
-    }
-    for (int i = 0; i < nc; i++) {
-        void *t = (roots[i] && !sh[i]) ? roots[i] : cts[i];
-        NSValue *k = [NSValue valueWithPointer:t]; if ([seen containsObject:k]) continue;
-        [seen addObject:k]; [list addObject:k];
-    }
-    gTkT = list; gTkN = (int)list.count;
+// ---- Telekill (v20.2). Grabs EVERY other player in the match (live PlayerBehavior objects that are not yours; no radius) and holds them in a fixed grid in front of you.
+//   * Slots are stable: a player keeps the same slot until they leave, so nobody swaps places. The grid is anchored on YOUR position and the camera's yaw (flattened),
+//     8 players per row, rows stacked further away.
+//   * The game keeps pulling remote players back to their network position, so besides setting the transform (every 20 ms from FastTick AND every display frame)
+//     (a) every Vector3 field on the player's scripts named like a network target position (correct/net/sync/target/real/receiv/remote/lerp/interp/smooth/dest/desired/next + "pos") is written too, and
+//     (b) net-interpolation scripts (class name with TransformView / Interpolat / NetworkPos / SyncPos / NetworkTransform) are switched OFF while Telekill is on (switched back on when it is turned off).
+//   Local only: it only changes where those players are drawn/simulated on YOUR device. ----
+static BOOL gTelekill; static float gTkFront = 6.f; static int gTkN;
+#define TK_MAX 32
+typedef struct { void *pb, *k; int nf; void *fo[12], *fk[12]; int foff[12]; } TkV;
+static TkV gTkV[TK_MAX]; static int gTkVn; static CFAbsoluteTime gTkScanAt;
+static void *gTkDis[64], *gTkDisK[64]; static int gTkDisN;
+static BOOL TkSyncClass(const char *cn) {
+    return cn && (strcasestr(cn, "TransformView") || strcasestr(cn, "Interpolat") || strcasestr(cn, "NetworkPos") || strcasestr(cn, "SyncPos") || strcasestr(cn, "NetworkTransform"));
 }
-static void TelekillMove(void) {
-    if (!gTelekill || !gTkT.count) return;
-    void *p = MyPlayer(); if (!p) return;
-    void *pt = GetTransform(p), *cam = MainCam(); if (!pt || !cam) return;
+static BOOL TkPosField(const char *fn) {
+    if (!strcasestr(fn, "pos") || strcasestr(fn, "rot")) return NO;
+    static const char *no[] = { "spawn", "start", "init", "origin", "home", "default", "save", "cam" };
+    static const char *yes[] = { "correct", "net", "sync", "target", "real", "receiv", "remote", "lerp", "interp", "smooth", "dest", "desired", "next" };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) if (strcasestr(fn, no[i])) return NO;
+    for (size_t i = 0; i < sizeof yes / sizeof *yes; i++) if (strcasestr(fn, yes[i])) return YES;
+    return NO;
+}
+static void TkRelease(void) {   // put every switched-off script back on
+    for (int i = 0; i < gTkDisN; i++) {
+        void *k = NULL;
+        if (SafeRead(gTkDis[i], &k, 8) && k == gTkDisK[i]) BehaviourEnable(gTkDis[i], YES);
+    }
+    gTkDisN = 0; gTkVn = 0;
+}
+static void TkScanOne(TkV *v) {
+    v->nf = 0;
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(v->pb), "UnityEngine", "UnityEngine", "MonoBehaviour", &arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *c = ArrAt(arr, i); if (!SafeObj(c)) continue;
+        void *ck = NULL; SafeRead(c, &ck, 8);
+        const char *cn = gIL2.class_get_name(gIL2.object_get_class(c));
+        if (c != v->pb && TkSyncClass(cn) && gTkDisN < 64) {
+            BOOL have = NO; for (int j = 0; j < gTkDisN; j++) if (gTkDis[j] == c) { have = YES; break; }
+            if (!have) { gTkDis[gTkDisN] = c; gTkDisK[gTkDisN] = ck; gTkDisN++; BehaviourEnable(c, NO); }
+        }
+        for (NSArray *f in V3FieldList(c)) {
+            if (v->nf >= 12) break;
+            if (!TkPosField([f[0] UTF8String])) continue;
+            v->fo[v->nf] = c; v->fk[v->nf] = ck; v->foff[v->nf] = [f[1] intValue]; v->nf++;
+        }
+    }
+}
+static void TelekillScan(void) {   // 0.1 s tick from Enforce; re-reads the player list every 0.5 s
+    if (!gTelekill) { if (gTkVn || gTkDisN) TkRelease(); gTkN = 0; return; }
+    if (gVer != 656 || !IL2Ready()) return;
+    if (!MyPlayer()) { gTkVn = 0; gTkN = 0; return; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gTkScanAt < 0.5) return; gTkScanAt = now;
+    void *live[TK_MAX]; int nl = LivePlayers(live, TK_MAX);
+    TkV nv[TK_MAX]; int nn = 0;
+    for (int i = 0; i < gTkVn; i++) for (int j = 0; j < nl; j++) if (live[j] == gTkV[i].pb) {   // keep existing players in their old slots
+        nv[nn].pb = live[j]; nv[nn].k = gTkV[i].k; nn++; live[j] = NULL; break;
+    }
+    for (int j = 0; j < nl && nn < TK_MAX; j++) if (live[j]) { nv[nn].pb = live[j]; nv[nn].k = NULL; SafeRead(live[j], &nv[nn].k, 8); nn++; }
+    for (int i = 0; i < nn; i++) TkScanOne(&nv[i]);
+    memcpy(gTkV, nv, sizeof(TkV) * (size_t)nn); gTkVn = nn; gTkN = nn;
+}
+static void TelekillMove(void) {   // 20 ms from FastTick + every display frame
+    if (!gTelekill || !gTkVn) return;
+    void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL, *cam = MainCam(); if (!pt || !cam) return;
     void *ct = GetTransform(cam); if (!ct) return;
-    V3 cp = GetPos(ct), pp = GetPos(pt); Q4 q = GetRot(ct);
+    V3 pp = GetPos(pt); Q4 q = GetRot(ct);
     V3 f = { 2 * (q.x * q.z + q.w * q.y), 0, 1 - 2 * (q.x * q.x + q.y * q.y) };
     float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) return;
     f.x /= fl; f.z /= fl;
     V3 r = { f.z, 0, -f.x };
-    int n = (int)gTkT.count;
-    for (int i = 0; i < n; i++) {
-        float lat = (i - (n - 1) * 0.5f) * 1.4f;
-        V3 pos = { cp.x + f.x * gTkFront + r.x * lat, pp.y, cp.z + f.z * gTkFront + r.z * lat };
-        SetPos([gTkT[i] pointerValue], pos);
+    for (int i = 0; i < gTkVn; i++) {
+        TkV *v = &gTkV[i]; void *k = NULL;
+        if (!SafeRead(v->pb, &k, 8) || k != v->k) continue;   // object gone
+        int row = i / 8, col = i % 8, inRow = MIN(8, gTkVn - row * 8);
+        float lat = (col - (inRow - 1) * 0.5f) * 1.4f, dist = gTkFront + row * 1.6f;
+        V3 pos = { pp.x + f.x * dist + r.x * lat, pp.y, pp.z + f.z * dist + r.z * lat };
+        void *t = GetTransform(v->pb); if (t) SetPos(t, pos);
+        for (int j = 0; j < v->nf; j++) {
+            void *k2 = NULL; V3 tmp;
+            if (SafeRead(v->fo[j], &k2, 8) && k2 == v->fk[j] && SafeRead((char *)v->fo[j] + v->foff[j], &tmp, sizeof tmp))
+                *(V3 *)((char *)v->fo[j] + v->foff[j]) = pos;
+        }
     }
 }
 
@@ -1822,6 +1994,138 @@ static void AmmoAllTick(void) {
     }
 }
 
+// ---- AKIMBO (v20.2). Reads the weapon in your hand (WeaponManager current weapon -> BaseWeapon component -> its GameObject) and builds a replica in your empty hand:
+//   1. Which hand holds it: walk up the weapon's parents until a transform whose name says left/right (Bip001 R Hand, hand_L, RightHand, ...). The target is the transform with the OPPOSITE
+//      side and the same name once the side is removed (fallback: any other-side "hand" transform).
+//   2. The weapon's GameObject is switched off for an instant, Object.Instantiate'd (so the clone is born INACTIVE - no Awake/OnEnable runs on its scripts), switched back on.
+//   3. While the clone is still inactive every MonoBehaviour, Collider and Rigidbody on it is DestroyImmediate'd (so it can't register as a second weapon, shoot, collide or sync over the network).
+//   4. The clone's pose is the original's pose mirrored across your body (your own left/right axis), then it is parented to the target hand bone (world pose kept) and switched on.
+//   It is a VISUAL replica: the second gun does not fire by itself. Rebuilt automatically when you switch weapons. 6.5.6 only. ----
+static BOOL gAkimbo;
+static void *gAkClone, *gAkCloneK, *gAkSrc, *gAkSrcK, *gAkPlayer; static CFAbsoluteTime gAkAt; static NSString *gAkMsg = @"";
+static NSArray *NameTokens(NSString *lo) {
+    NSMutableArray *a = [NSMutableArray array]; NSMutableString *cur = [NSMutableString string];
+    for (NSUInteger i = 0; i < lo.length; i++) {
+        unichar c = [lo characterAtIndex:i]; BOOL al = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (al) [cur appendFormat:@"%C", c];
+        else if (cur.length) { [a addObject:[cur copy]]; [cur setString:@""]; }
+    }
+    if (cur.length) [a addObject:[cur copy]];
+    return a;
+}
+static int HandSide(NSString *lo) {   // -1 = left, +1 = right, 0 = no side in the name
+    if ([lo containsString:@"left"]) return -1;
+    if ([lo containsString:@"right"]) return 1;
+    for (NSString *t in NameTokens(lo)) {
+        if ([t isEqualToString:@"l"] || [t isEqualToString:@"lhand"] || [t isEqualToString:@"lh"]) return -1;
+        if ([t isEqualToString:@"r"] || [t isEqualToString:@"rhand"] || [t isEqualToString:@"rh"]) return 1;
+    }
+    return 0;
+}
+static NSString *HandKey(NSString *lo) {   // the name with the side removed, so "bip001 l hand" and "bip001 r hand" give the same key
+    lo = [[lo stringByReplacingOccurrencesOfString:@"left" withString:@" "] stringByReplacingOccurrencesOfString:@"right" withString:@" "];
+    NSMutableArray *k = [NSMutableArray array];
+    for (NSString *t in NameTokens(lo)) {
+        if ([t isEqualToString:@"l"] || [t isEqualToString:@"r"]) continue;
+        if ([t isEqualToString:@"lhand"] || [t isEqualToString:@"rhand"]) { [k addObject:@"hand"]; continue; }
+        [k addObject:t];
+    }
+    return [k componentsJoinedByString:@" "];
+}
+static BOOL IsHandName(NSString *lo) {
+    if (![lo containsString:@"hand"]) return NO;
+    static NSString *bad[] = { @"finger", @"thumb", @"index", @"middle", @"ring", @"pinky", @"forearm" };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if ([lo containsString:bad[i]]) return NO;
+    return YES;
+}
+static void AkimboClear(void) {
+    if (gAkClone && gAkPlayer && gAkPlayer == MyPlayer()) {   // same scene: destroy the clone (after a scene change it is already gone)
+        void *k = NULL; if (SafeRead(gAkClone, &k, 8) && k == gAkCloneK) ObjDestroy(gAkClone);
+    }
+    gAkClone = gAkCloneK = gAkSrc = gAkSrcK = gAkPlayer = NULL;
+}
+static NSString *AkimboBuild(void *p, void *w) {
+    void *wt = GetTransform(w), *wgo = GOOf(w), *pt = GetTransform(p);
+    if (!wt || !wgo || !pt) return @"Akimbo: couldn't read your weapon";
+    NSString *wn = NameOf(wgo), *wl = wn.lowercaseString;
+    if ([wl containsString:@"dual"] || [wl containsString:@"akimbo"]) return [NSString stringWithFormat:@"Akimbo: %@ is already a dual weapon", wn];
+    int side = 0; void *hand = NULL; void *t = TParent(wt);
+    for (int d = 0; t && d < 8; d++, t = TParent(t)) {
+        int s = HandSide(NameOf(GOOf(t)).lowercaseString);
+        if (s) { side = s; hand = t; break; }
+    }
+    if (!side) return @"Akimbo: can't tell which hand holds the weapon - run Akimbo diagnostics";
+    NSString *key = HandKey(NameOf(GOOf(hand)).lowercaseString);
+    void *tarr = NULL; long long tn = CompsInChildren(pt, "UnityEngine", "UnityEngine", "Transform", &tarr);
+    void *target = NULL, *fb = NULL;
+    for (long long i = 0; i < tn && tarr; i++) {
+        void *x = ArrAt(tarr, i); if (!x) continue;
+        NSString *lo = NameOf(GOOf(x)).lowercaseString;
+        if (HandSide(lo) != -side) continue;
+        if ([HandKey(lo) isEqualToString:key]) { target = x; break; }
+        if (!fb && IsHandName(lo)) fb = x;
+    }
+    if (!target) target = fb;
+    ICALL(sa, "UnityEngine.GameObject::SetActive"); ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle");
+    if (!sa || !inst) return @"Akimbo: needed icalls missing";
+    // mirror the weapon's pose across your body (your own local X axis)
+    V3 wp = GetPos(wt), pp = GetPos(pt); Q4 wq = GetRot(wt), pq = GetRot(pt);
+    V3 rel = QRotV(QConj(pq), (V3){ wp.x - pp.x, wp.y - pp.y, wp.z - pp.z }); rel.x = -rel.x;
+    V3 mr = QRotV(pq, rel); V3 np = { pp.x + mr.x, pp.y + mr.y, pp.z + mr.z };
+    Q4 rr = QMul(QConj(pq), wq); rr.y = -rr.y; rr.z = -rr.z; Q4 nq = QMul(pq, rr);
+    ((void (*)(void *, BOOL))sa)(wgo, NO);   // original off for an instant so the clone is created inactive
+    void *clone = ((void *(*)(void *, V3 *, Q4 *))inst)(wgo, &np, &nq);
+    ((void (*)(void *, BOOL))sa)(wgo, YES);
+    if (!clone || !SafeObj(clone)) return @"Akimbo: clone failed";
+    void *cgt = GOTransform(clone);
+    static const char *strip[3][2] = { { "UnityEngine", "MonoBehaviour" }, { "UnityEngine", "Collider" }, { "UnityEngine", "Rigidbody" } };
+    for (int s = 0; s < 3 && cgt; s++) {
+        void *arr = NULL; long long n = CompsInChildren(cgt, "UnityEngine", strip[s][0], strip[s][1], &arr);
+        for (long long i = 0; i < n && arr; i++) { void *c = ArrAt(arr, i); if (c) ObjDestroyNow(c); }
+    }
+    if (cgt) { SetPos(cgt, np); SetRot(cgt, nq); TSetParent(cgt, target ?: pt, YES); }
+    ((void (*)(void *, BOOL))sa)(clone, YES);
+    gAkClone = clone; SafeRead(clone, &gAkCloneK, 8); gAkSrc = w; SafeRead(w, &gAkSrcK, 8); gAkPlayer = p;
+    return [NSString stringWithFormat:@"Akimbo ON - copied %@ into your %@ hand%@", wn, side > 0 ? @"left" : @"right", target ? @"" : @" (no hand bone found, attached to your body)"];
+}
+static void AkimboTick(void) {   // 0.1 s tick from Enforce
+    if (!gAkimbo) { if (gAkClone) AkimboClear(); return; }
+    if (gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) { gAkClone = gAkCloneK = gAkSrc = gAkSrcK = gAkPlayer = NULL; return; }
+    if (gAkPlayer && gAkPlayer != p) gAkClone = gAkCloneK = gAkSrc = gAkSrcK = gAkPlayer = NULL;   // new scene / respawn: old clone is gone
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gAkAt < 0.3) return; gAkAt = now;
+    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    if (!w) return;
+    void *wk = NULL; SafeRead(w, &wk, 8);
+    if (gAkClone) {
+        void *ck = NULL; BOOL alive = SafeRead(gAkClone, &ck, 8) && ck == gAkCloneK;
+        if (alive && w == gAkSrc && wk == gAkSrcK) return;   // same weapon, clone still there
+        AkimboClear();
+    }
+    gAkMsg = AkimboBuild(p, w);
+}
+static NSString *AkimboDiag(void) {
+    if (gVer != 656 || !IL2Ready()) return @"Akimbo needs the 6.5.6 build (il2cpp reflection)";
+    void *p = MyPlayer(); if (!p) return @"No player yet - start a mission first";
+    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    NSMutableString *s = [NSMutableString stringWithFormat:@"slot weapons: %d | ", n];
+    if (!w) { [s appendString:@"current weapon: NOT FOUND (WeaponManager has no cur/act/sel/hold/equip field pointing at a slot weapon) | "]; }
+    else {
+        void *wgo = GOOf(w); [s appendFormat:@"weapon %@ (%@) | chain: ", NameOf(wgo), ObjClassName(w)];
+        void *t = TParent(GetTransform(w));
+        for (int d = 0; t && d < 8; d++, t = TParent(t)) { NSString *nm = NameOf(GOOf(t)); [s appendFormat:@"%@[%d] > ", nm, HandSide(nm.lowercaseString)]; }
+        [s appendString:@"| "];
+    }
+    void *tarr = NULL; long long tn = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Transform", &tarr); int c = 0;
+    [s appendFormat:@"player transforms: %lld | hand candidates: ", tn];
+    for (long long i = 0; i < tn && tarr && c < 14; i++) {
+        void *x = ArrAt(tarr, i); if (!x) continue; NSString *nm = NameOf(GOOf(x));
+        if (IsHandName(nm.lowercaseString)) { [s appendFormat:@"%@[%d], ", nm, HandSide(nm.lowercaseString)]; c++; }
+    }
+    [s appendFormat:@"| clone: %s | last: %@", gAkClone ? "present" : "none", gAkMsg];
+    return s;
+}
+
 // ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back.
 //   Player size now scales the actual mesh's own transform (via PlayerBehavior.playerMesh, the same field Invisibility uses),
 //   not the root PlayerBehavior transform. On a rigged character the mesh's local scale is usually reset to (1,1,1) by the
@@ -1876,6 +2180,7 @@ static void Enforce(void) {
     if (tick % 3 == 0) EnemyScaleTick();
     if (tick % 2 == 0) SilentAimTick();
     TelekillScan();
+    AkimboTick();       // v20.2
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
@@ -1992,6 +2297,147 @@ static BOOL Pick(CGPoint p, void **outT) {
 }
 
 static UIColor *RGB(int h) { return [UIColor colorWithRed:((h >> 16) & 255) / 255.0 green:((h >> 8) & 255) / 255.0 blue:(h & 255) / 255.0 alpha:1]; }
+
+// ===================== v20.2: PLAYER + POI TELEPORTS (Edit tab) =====================
+// Player teleport: you are put 1.5 m above that player's position (Undo on the Edit tab brings you back).
+// POI teleport: the scene's active Transforms are searched for object NAMES that belong to the landmark (kPOI keywords, matched on word boundaries,
+//   UI/texture-like names skipped). Then every live spawn point (SpawnPoint* script objects, objects named *spawn*, and the children of containers called
+//   *spawnpoints* / respawnPointsPlayer) is ranked by its distance to the nearest landmark object, and you are put on the nearest one.
+//   If the landmark exists but no spawn point is known you are put on the landmark itself; if the landmark isn't in the loaded map you are told so.
+#define NPOI 12
+static const struct { const char *label; const char *kw[8]; } kPOI[NPOI] = {   // a leading '=' means the whole word must match
+    { "Port",                   { "=port", "harbor", "harbour", "=dock", "docks", "=pier", "seaport", NULL } },
+    { "Statue",                 { "statue", "liberty", NULL } },
+    { "Hospital",               { "hospital", NULL } },
+    { "China Town",             { "chinatown", "china", "chinese", NULL } },
+    { "Beach",                  { "beach", NULL } },
+    { "Police Station",         { "policestation", "police_station", "police station", "=police", NULL } },
+    { "Fire Station",           { "firestation", "fire_station", "fire station", "firehouse", "firedep", "fire_dep", NULL } },
+    { "Base",                   { "=base", "militarybase", "military_base", "army", NULL } },
+    { "Carrier",                { "carrier", "aircraft", NULL } },
+    { "Construction Site",      { "construction", "construct", "building_site", NULL } },
+    { "Stadium",                { "stadium", NULL } },
+    { "Zombie Land (Old City)", { "zombieland", "zombie_land", "zombie land", "oldcity", "old_city", "old city", "oldtown", NULL } },
+};
+static BOOL POIExcluded(NSString *lo) {
+    static NSString *bad[] = { @"texture", @"material", @"label", @"stats", @"marker", @"result", @"icon", @"minimap", @"button", @"text", @"panel", @"window",
+        @"canvas", @"kills", @"sprite", @"audio", @"sound", @"music", @"particle", @"effect", @"gui", @"hud" };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if ([lo containsString:bad[i]]) return YES;
+    return NO;
+}
+static BOOL POIWordAt(NSString *lo, NSString *kw, BOOL strict) {
+    NSUInteger from = 0;
+    while (from < lo.length) {
+        NSRange r = [lo rangeOfString:kw options:0 range:NSMakeRange(from, lo.length - from)];
+        if (r.location == NSNotFound) return NO;
+        unichar lc = r.location ? [lo characterAtIndex:r.location - 1] : 0;
+        BOOL lok = r.location == 0 || !(lc >= 'a' && lc <= 'z');
+        unichar rc = NSMaxRange(r) < lo.length ? [lo characterAtIndex:NSMaxRange(r)] : 0;
+        BOOL rok = !strict || NSMaxRange(r) >= lo.length || !(rc >= 'a' && rc <= 'z');
+        if (lok && rok) return YES;
+        from = r.location + 1;
+    }
+    return NO;
+}
+static BOOL POIMatch(NSString *lo, int poi) {
+    for (int k = 0; k < 8 && kPOI[poi].kw[k]; k++) {
+        const char *w = kPOI[poi].kw[k]; BOOL strict = (w[0] == '='); if (strict) w++;
+        if (POIWordAt(lo, [NSString stringWithUTF8String:w], strict)) return YES;
+    }
+    return NO;
+}
+static BOOL PosOK(V3 p) { return p.x == p.x && p.y == p.y && p.z == p.z && fabsf(p.x) < 1e5f && fabsf(p.y) < 1e5f && fabsf(p.z) < 1e5f; }
+// spawn list entries: @[name, x, y, z]
+static NSArray *SpawnEntry(NSString *n, V3 p) { return @[n, @(p.x), @(p.y), @(p.z)]; }
+static void GatherSpawns(NSMutableArray *out, void *tarr, long long tn) {
+    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+    for (long long i = 0; i < n && arr; i++) {   // 1) live SpawnPoint* script objects
+        void *o = ArrAt(arr, i); if (!o || !SafeObj(o) || !KindOfPrefix(o, "SpawnPoint")) continue;
+        void *t = GetTransform(o); if (!t) continue; V3 p = GetPos(t); if (!PosOK(p)) continue;
+        [out addObject:SpawnEntry(NameOf(GOOf(o)), p)];
+    }
+    static NSString *skip[] = { @"titan", @"texture", @"car", @"bonus", @"mob", @"ball", @"pickup", @"item", @"gun", @"chase", @"zombiezone", @"text", @"bot", @"npc",
+        @"sample", @"particle", @"effect", @"label", @"icon", @"stars", @"coin", @"cash", @"money", @"ui" };
+    for (long long i = 0; i < tn && tarr; i++) {   // 2) objects named like a spawn point, or the children of a spawn-point container
+        void *t = ArrAt(tarr, i); if (!t) continue;
+        NSString *lo = NameOf(GOOf(t)).lowercaseString;
+        if (![lo containsString:@"spawn"]) continue;
+        BOOL bad = NO; for (size_t k = 0; k < sizeof skip / sizeof *skip; k++) if ([lo containsString:skip[k]]) { bad = YES; break; }
+        if (bad) continue;
+        if ([lo containsString:@"points"]) {   // container: use its children
+            void *carr = NULL; long long cn = CompsInChildren(t, "UnityEngine", "UnityEngine", "Transform", &carr);
+            for (long long j = 0; j < cn && j < 400 && carr; j++) {
+                void *c = ArrAt(carr, j); if (!c || c == t) continue;
+                V3 p = GetPos(c); if (PosOK(p)) [out addObject:SpawnEntry(NameOf(GOOf(c)), p)];
+            }
+        } else { V3 p = GetPos(t); if (PosOK(p)) [out addObject:SpawnEntry(NameOf(GOOf(t)), p)]; }
+    }
+}
+// anchors[poi] = array of @[name, x, y, z]
+static void GatherAnchors(NSMutableArray *anchors, void *tarr, long long tn) {
+    for (int i = 0; i < NPOI; i++) [anchors addObject:[NSMutableArray array]];
+    for (long long i = 0; i < tn && tarr; i++) {
+        void *t = ArrAt(tarr, i); if (!t) continue;
+        NSString *lo = NameOf(GOOf(t)).lowercaseString;
+        if ([lo isEqualToString:@"?"] || POIExcluded(lo)) continue;
+        for (int poi = 0; poi < NPOI; poi++) {
+            if (!POIMatch(lo, poi)) continue;
+            V3 p = GetPos(t); if (PosOK(p)) [anchors[poi] addObject:SpawnEntry(lo, p)];
+        }
+    }
+}
+static NSString *POITeleport(int poi) {
+    if (gVer != 656 || !IL2Ready()) return @"POI teleports are 6.5.6 only";
+    void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL;
+    if (!mt) return @"No player yet - join a match first";
+    void *tarr = NULL; long long tn = FindAll("Transform", &tarr);
+    if (tn <= 0) return @"Couldn't read the scene objects";
+    NSMutableArray *anchors = [NSMutableArray array]; GatherAnchors(anchors, tarr, tn);
+    NSArray *an = anchors[poi]; const char *label = kPOI[poi].label;
+    if (!an.count) return [NSString stringWithFormat:@"%s: no object with that name in the loaded map - are you in the right map? (POI diagnostics)", label];
+    NSMutableArray *sp = [NSMutableArray array]; GatherSpawns(sp, tarr, tn);
+    float best = 1e30f; NSArray *bs = nil;
+    for (NSArray *s in sp) for (NSArray *a in an) {
+        float dx = [s[1] floatValue] - [a[1] floatValue], dy = [s[2] floatValue] - [a[2] floatValue], dz = [s[3] floatValue] - [a[3] floatValue], d = dx*dx + dy*dy + dz*dz;
+        if (d < best) { best = d; bs = s; }
+    }
+    V3 dest; NSString *msg;
+    if (bs) {
+        dest = (V3){ [bs[1] floatValue], [bs[2] floatValue] + 1.f, [bs[3] floatValue] };
+        msg = [NSString stringWithFormat:@"Teleported to %s - spawn point '%@' (%.0f m from the landmark, %lu landmark object(s))", label, bs[0], sqrtf(best), (unsigned long)an.count];
+    } else {
+        float cx = 0, cy = 0, cz = 0; for (NSArray *a in an) { cx += [a[1] floatValue]; cy += [a[2] floatValue]; cz += [a[3] floatValue]; }
+        float k = 1.f / an.count; dest = (V3){ cx * k, cy * k + 3.f, cz * k };
+        msg = [NSString stringWithFormat:@"Teleported to %s landmark (no spawn points found in this map, %lu landmark object(s))", label, (unsigned long)an.count];
+    }
+    Push(mt); SetPos(mt, dest);
+    return msg;
+}
+static NSString *POIDiag(void) {
+    if (gVer != 656 || !IL2Ready()) return @"POI diagnostics: 6.5.6 only";
+    void *tarr = NULL; long long tn = FindAll("Transform", &tarr);
+    if (tn <= 0) return @"POI diagnostics: couldn't read the scene objects";
+    NSMutableArray *anchors = [NSMutableArray array]; GatherAnchors(anchors, tarr, tn);
+    NSMutableArray *sp = [NSMutableArray array]; GatherSpawns(sp, tarr, tn);
+    NSMutableString *s = [NSMutableString stringWithFormat:@"scene transforms: %lld | spawn points: %lu", tn, (unsigned long)sp.count];
+    for (int i = 0; i < 3 && i < (int)sp.count; i++) [s appendFormat:@" (%@ @ %.0f,%.0f,%.0f)", sp[i][0], [sp[i][1] floatValue], [sp[i][2] floatValue], [sp[i][3] floatValue]];
+    [s appendString:@" | landmarks: "];
+    for (int i = 0; i < NPOI; i++) {
+        NSArray *a = anchors[i]; [s appendFormat:@"%s=%lu", kPOI[i].label, (unsigned long)a.count];
+        if (a.count) [s appendFormat:@" (e.g. %@)", a[0][0]];
+        [s appendString:@", "];
+    }
+    return s;
+}
+static NSString *TeleportToPlayer(void *pb, void *k) {
+    void *k2 = NULL;
+    if (!pb || !SafeRead(pb, &k2, 8) || k2 != k) return @"That player left - tap Refresh";
+    void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL; void *pt = GetTransform(pb);
+    if (!mt || !pt) return @"No player yet - join a match first";
+    V3 p = GetPos(pt); if (!PosOK(p)) return @"Couldn't read that player's position";
+    Push(mt); p.y += 1.5f; SetPos(mt, p);
+    return [NSString stringWithFormat:@"Teleported to %@", PlayerLabel(pb)];
+}
 
 // ===================== THEME SYSTEM (6 named themes + custom hex) =====================
 // 0 = Dark (default), 1 = Light, 2 = Navy, 3 = Red, 4 = Purple, 5 = Green, 6 = Custom (typed hex code)
@@ -2329,6 +2775,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
+    UIView *_plView, *_poiView; CGFloat _plTop, _poiH; NSArray *_plData;   // v20.2: player list + POI block on the Edit tab
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
     NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels, *_themeChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
@@ -2411,13 +2858,12 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
         gEScale = v; EnemyScaleTick();
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
-    [self check:@"Telekill (pulls mission enemies inside the radius in front of you)" pg:0 on:NO act:^(BOOL on) {
-        gTelekill = on; gTkN = 0; if (on) TelekillScan();
-        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - radius %.3g m, pulled %.3g m in front of you", gTkDist, gTkFront] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (they go back to their own positions)"]; }];
-    [self slider:@"Telekill radius (metres - who gets pulled; slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
-        gTkDist = v; [me setInfo:[NSString stringWithFormat:@"Telekill radius = %.3g m (%d pulled right now)", v, gTkN]]; }];
+    // v20.2: Telekill grabs EVERY other player in the match automatically (the radius slider is gone).
+    [self check:@"Telekill (pulls EVERY other player in the match in front of you and holds them there)" pg:0 on:NO act:^(BOOL on) {
+        gTelekill = on; gTkN = 0; gTkScanAt = 0; if (on) TelekillScan();
+        [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - %d player(s) held %.3g m in front of you", gTkN, gTkFront] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (they go back to where they really are)"]; }];
     [self slider:@"Telekill distance in front of you (metres)" pg:0 min:1.f max:40.f def:6.f tmax:100.f act:^(float v) {
-        gTkFront = v; [me setInfo:[NSString stringWithFormat:@"Telekill distance = %.3g m in front of you", v]]; }];
+        gTkFront = v; [me setInfo:[NSString stringWithFormat:@"Telekill distance = %.3g m in front of you (%d player(s) held)", v, gTkN]]; }];
     [self check:@"Fly (floats you in the air where you are now - walk around smoothly)" pg:0 on:NO act:^(BOOL on) {
         gFly = on; if (on) FlyCapture();
         [me setInfo:on ? (MyPlayer() ? @"Fly ON - gravity off, height kept (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
@@ -2426,6 +2872,14 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         gAutoShoot = on;
         if (on) [me setInfo:AutoShootProbe()];
         else { AutoShootObjs(0); [me setInfo:@"Auto shoot OFF"]; } }];
+    // v20.2: Akimbo - replica of the weapon in your hand placed in your empty hand.
+    [self check:@"Akimbo (copies the weapon in your hand into your empty hand)" pg:0 on:NO act:^(BOOL on) {
+        gAkimbo = on; gAkAt = 0; gAkMsg = @"";
+        if (!on) { AkimboClear(); [me setInfo:@"Akimbo OFF"]; return; }
+        if (gVer != 656) { [me setInfo:@"Akimbo is 6.5.6 only"]; return; }
+        if (!MyPlayer()) { [me setInfo:@"Akimbo ON - starts once a mission is running"]; return; }
+        AkimboTick(); [me setInfo:gAkMsg.length ? gAkMsg : @"Akimbo ON - hold a weapon"]; }];
+    [self action:@"Akimbo diagnostics (hold a weapon first - writes to the Log tab)" pg:0 act:^{ [me logStr:AkimboDiag()]; [me setInfo:@"Akimbo diagnostics done - see Log tab"]; }];
     [self check:@"Silent aim (auto-kills every mission enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
         gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
         if (!on) { [me setInfo:@"Silent aim OFF"]; return; }
@@ -2535,6 +2989,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     }]; [self endRow:2];
     [self gbtn:@"Tp to enemy" pg:2 col:0 span:2 act:^{ [me tpEnemy]; }];
     [self gbtn:@"Tp to selected" pg:2 col:2 span:2 act:^{ [me tpSel]; }]; [self endRow:2];
+    [self teleportSectionPg:2];   // v20.2: players in this match + POI teleports
     // ==== Hitbox tab (pg:3) ====
     for (int g = 0; g < 2; g++) {
         NSMutableArray *rows = [NSMutableArray array];
@@ -2638,6 +3093,10 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     CGFloat over = sv.contentSize.height - sv.bounds.size.height;
     if (over > 0) [sv setContentOffset:CGPointMake(0, over) animated:NO];
     [self updBar:6];
+}
+// v20.2: writes a long string into the Log tab in 60-character lines.
+- (void)logStr:(NSString *)s {
+    for (NSUInteger i = 0; i < s.length; i += 60) [self addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES];
 }
 // Moves the sky code's step-by-step diagnostics (SkyD in oe_sky.h) into the Log tab.
 - (void)flushSkyLog {
@@ -2761,6 +3220,80 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     }
     _cy[pg] = y + 38; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
+
+// ===== v20.2: Edit tab - players in this match + POI teleports =====
+- (OEBtn *)miniBtn:(NSString *)t frame:(CGRect)fr in:(UIView *)host act:(void (^)(void))a {
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = fr; b.layer.cornerRadius = 8;
+    [b setTitle:t forState:UIControlStateNormal]; b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES; b.titleLabel.minimumScaleFactor = 0.7;
+    b.backgroundColor = cBox(); [b setTitleColor:cTxt() forState:UIControlStateNormal]; b.act = a;
+    [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [host addSubview:b];
+    return b;
+}
+- (void)teleportSectionPg:(int)pg {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg] + 4;
+    __unsafe_unretained OEPanel *me = self;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 96, 30)]; l.text = @"Players in this match - tap Teleport to go to one";
+    l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.7; [sv addSubview:l]; [_texts addObject:l];
+    OEBtn *rb = [self miniBtn:@"Refresh" frame:CGRectMake(_cw - 90, y, 90, 30) in:sv act:^{ [me refreshPlayers]; }];
+    [_boxes addObject:rb]; [_stepBtns addObject:rb];
+    _plTop = y + 36;
+    _plView = [[UIView alloc] initWithFrame:CGRectMake(0, _plTop, _cw, 10)]; [sv addSubview:_plView];
+    _poiView = [[UIView alloc] initWithFrame:CGRectMake(0, _plTop + 10, _cw, 10)]; [sv addSubview:_poiView];
+    CGFloat py = 0, gap = 6, w = (_cw - gap) / 2;
+    UILabel *pl = [[UILabel alloc] initWithFrame:CGRectMake(4, py, _cw - 4, 20)]; pl.text = @"Teleport to a spawn point at...";
+    pl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [_poiView addSubview:pl]; [_texts addObject:pl]; py += 24;
+    for (int i = 0; i < NPOI; i++) {
+        int col = i % 2, row = i / 2;
+        OEBtn *b = [self miniBtn:[NSString stringWithUTF8String:kPOI[i].label] frame:CGRectMake(col * (w + gap), py + row * 38, w, 34) in:_poiView act:^{ [me tpPOI:i]; }];
+        [_boxes addObject:b]; [_stepBtns addObject:b];
+    }
+    py += (NPOI / 2) * 38 + 4;
+    OEBtn *dg = [self miniBtn:@"POI diagnostics (writes to the Log tab)" frame:CGRectMake(0, py, _cw, 34) in:_poiView act:^{ [me logStr:POIDiag()]; [me setInfo:@"POI diagnostics done - see Log tab"]; }];
+    [_boxes addObject:dg]; [_stepBtns addObject:dg]; py += 40;
+    _poiH = py;
+    [self layoutPlayerRows];
+}
+- (void)layoutPlayerRows {
+    for (UIView *v in [_plView.subviews copy]) [v removeFromSuperview];
+    __unsafe_unretained OEPanel *me = self; CGFloat y = 0;
+    if (!_plData.count) {
+        UILabel *e = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 30)]; e.text = @"No other players found - join a match, then tap Refresh";
+        e.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; e.textColor = cTxt(); e.numberOfLines = 2; [_plView addSubview:e]; y += 34;
+    } else for (NSUInteger i = 0; i < _plData.count && i < 24; i++) {
+        NSDictionary *d = _plData[i];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(0, y, _cw - 98, 34)];
+        l.text = [NSString stringWithFormat:@"  %@  (%.0f m)", d[@"n"], [d[@"d"] floatValue]];
+        l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; l.textColor = cTxt(); l.backgroundColor = cBox();
+        l.layer.cornerRadius = 8; l.clipsToBounds = YES; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.7; [_plView addSubview:l];
+        [self miniBtn:@"Teleport" frame:CGRectMake(_cw - 92, y, 92, 34) in:_plView act:^{ [me tpToPlayerAt:i]; }];
+        y += 38;
+    }
+    _plView.frame = CGRectMake(0, _plTop, _cw, y);
+    _poiView.frame = CGRectMake(0, _plTop + y + 8, _cw, _poiH);
+    UIScrollView *sv = _scrolls[2]; _cy[2] = _plTop + y + 8 + _poiH; sv.contentSize = CGSizeMake(_cw, _cy[2] + 8); [self updBar:2];
+}
+- (void)refreshPlayers {
+    NSMutableArray *a = [NSMutableArray array];
+    void *mine = (gVer == 656 && IL2Ready()) ? MyPlayer() : NULL;
+    if (mine) {
+        void *live[TK_MAX]; int n = LivePlayers(live, TK_MAX); V3 mp = GetPos(GetTransform(mine));
+        for (int i = 0; i < n; i++) {
+            V3 p = GetPos(GetTransform(live[i])); float dx = p.x - mp.x, dy = p.y - mp.y, dz = p.z - mp.z; void *k = NULL; SafeRead(live[i], &k, 8);
+            [a addObject:@{ @"n": PlayerLabel(live[i]), @"p": [NSValue valueWithPointer:live[i]], @"k": [NSValue valueWithPointer:k], @"d": @(sqrtf(dx*dx + dy*dy + dz*dz)) }];
+        }
+        [a sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"d"] compare:y[@"d"]]; }];
+    }
+    _plData = a; [self layoutPlayerRows];
+    [self setInfo:mine ? [NSString stringWithFormat:@"%lu other player(s) in this match", (unsigned long)a.count] : @"No player yet - join a match first"];
+}
+- (void)tpToPlayerAt:(NSUInteger)i {
+    if (i >= _plData.count) return;
+    NSDictionary *d = _plData[i];
+    [self setInfo:TeleportToPlayer([d[@"p"] pointerValue], [d[@"k"] pointerValue])];
+}
+- (void)tpPOI:(int)i { [self setInfo:POITeleport(i)]; }
+
 - (void)styleCheck:(OEBtn *)b { b.box.backgroundColor = b.selected ? cAccent() : cBox(); b.mark.hidden = !b.selected; }
 - (void)applyTheme {
     self.backgroundColor = cBg(); _side.backgroundColor = cSide();
@@ -2773,6 +3306,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     for (UITextField *t in _typed) { t.backgroundColor = cBox(); t.textColor = cTxt(); }
     for (UIView *t in _tracks) t.backgroundColor = cBox();
     for (UIView *t in _thumbs) t.backgroundColor = cThumb();
+    if (_plView) [self layoutPlayerRows];   // v20.2: rebuild the player rows in the new theme colours
     [self styleTabs]; [self setupAnim];
 }
 - (void)setupAnim {
@@ -2817,6 +3351,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     for (int i = 0; i < NPAGES; i++) { ((UIView *)_scrolls[i]).hidden = (i != pg); ((UIView *)_tracks[i]).hidden = (i != pg); }
     [self updBar:pg];
     if (pg == 7) [self phRefresh];
+    if (pg == 2 && _plView) [self refreshPlayers];   // v20.2: re-read the players whenever the Edit tab opens
 }
 - (void)setInfo:(NSString *)s { _ttl.text = s; _editInfo.text = s; }
 - (void)closeMenu { [self endEditing:YES]; [self removeFromSuperview]; }
@@ -3093,6 +3628,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     OEPanel *p = [OEPanel shared];
     if (p.superview) [p removeFromSuperview]; else [self.w addSubview:p];
 }
+- (void)frame { TelekillMove(); }   // v20.2: Telekill is re-applied every display frame as well as every 20 ms
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
 static OEOpener *gOpener;
@@ -3157,6 +3693,8 @@ static void StartMod(void) {
     [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) { if (gAuto) { int c[2]; ApplyBoxes(c); } }];
     [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { Enforce(); }];
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];
+    CADisplayLink *tk = [CADisplayLink displayLinkWithTarget:gOpener selector:@selector(frame)];   // v20.2: per-frame Telekill hold
+    [tk addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
 // ---- Small reusable "toast" popup shown after a successful login ----
@@ -3261,7 +3799,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_card addSubview:_main];
 
-    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v20.1"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v20.2"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

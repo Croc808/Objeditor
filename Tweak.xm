@@ -1,5 +1,9 @@
-// ObjEditor v20.2 (v20.1 + Telekill rewrite, Akimbo, player teleports, POI teleports) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v20.3 (v20.2 + Akimbo fix + Weapon size slider; v20.2 = Telekill rewrite, Akimbo, player teleports, POI teleports) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
+// v20.3: (1) AKIMBO FIX. Your Akimbo diagnostics showed WeaponManager has no usable current-weapon field (so nothing could be cloned) and that the clone was being mirrored across your body, which lands on top of the
+//   original (it only looked bigger). Now: the held weapon is found as the ACTIVE BaseWeapon under your player (fallbacks: currentWeapon* fields, active slot weapon); the game's own weaponHolderLeft / weaponHolderRight
+//   transforms are used (found by field name, else by transform name): the clone is parented to the OTHER holder and gets the original's local position/rotation/scale, so it sits in your empty hand.
+//   (2) WEAPON SIZE slider (General tab): scales every weapon under your player (and the Akimbo copy) x0.1 - x20, re-applied every 20 ms; 1.0 puts the original size back.
 // v20.2: (1) TELEKILL now grabs EVERY other player in the match automatically (no radius slider). Players are found as live PlayerBehavior objects (not yours), held in a stable grid in front of
 //   you (base = your position + the camera's yaw, slots never swap), every 20 ms AND every display frame. The game's own position-sync fields on each remote player (Vector3 fields named
 //   correct/network/sync/target/... pos) are written too, and net-interpolation scripts (class names with TransformView/Interpolat/...) are switched off while Telekill is on, so they can't snap back.
@@ -955,7 +959,8 @@ static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
 static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
 static void CooldownTick(void);
-static void FastTick(void) { WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
+static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
+static void FastTick(void) { WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1995,8 +2000,8 @@ static void AmmoAllTick(void) {
 }
 
 // ---- AKIMBO (v20.2). Reads the weapon in your hand (WeaponManager current weapon -> BaseWeapon component -> its GameObject) and builds a replica in your empty hand:
-//   1. Which hand holds it: walk up the weapon's parents until a transform whose name says left/right (Bip001 R Hand, hand_L, RightHand, ...). The target is the transform with the OPPOSITE
-//      side and the same name once the side is removed (fallback: any other-side "hand" transform).
+//   1. v20.3: the held weapon = the ACTIVE BaseWeapon under your player. The game's own weaponHolderLeft / weaponHolderRight transforms are looked up (field name first, then transform name); the clone goes to the
+//      OTHER holder with the original's local position/rotation/scale. Fallback when the holders can't be found: the opposite left/right hand bone (Hand_L / Hand_R).
 //   2. The weapon's GameObject is switched off for an instant, Object.Instantiate'd (so the clone is born INACTIVE - no Awake/OnEnable runs on its scripts), switched back on.
 //   3. While the clone is still inactive every MonoBehaviour, Collider and Rigidbody on it is DestroyImmediate'd (so it can't register as a second weapon, shoot, collide or sync over the network).
 //   4. The clone's pose is the original's pose mirrored across your body (your own left/right axis), then it is parented to the target hand bone (world pose kept) and switched on.
@@ -2038,6 +2043,57 @@ static BOOL IsHandName(NSString *lo) {
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if ([lo containsString:bad[i]]) return NO;
     return YES;
 }
+static BOOL GOActiveH(void *go) {
+    unsigned char b = 0; void *r = Inv(MethodOn("UnityEngine", "UnityEngine", "GameObject", "get_activeInHierarchy", 0), go, NULL);
+    return r && SafeRead((char *)r + 0x10, &b, 1) && b;
+}
+// The weapon in your hand: the ACTIVE BaseWeapon component under your player (v20.3 - WeaponManager has no usable "current weapon" field on this build).
+static void *HeldWeapon(void) {
+    void *p = MyPlayer(); if (!p || !IL2Ready()) return NULL;
+    void *all[16]; int n; void *cw = CurWeapon(all, &n);
+    void *arr = NULL; long long cn = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "BaseWeapon", &arr); void *first = NULL;
+    for (long long i = 0; i < cn && arr; i++) {
+        void *w = ArrAt(arr, i); if (!SafeObj(w)) continue;
+        void *go = GOOf(w); if (!go || !GOActiveH(go)) continue;
+        if (w == cw) return w;
+        if (!first) first = w;
+    }
+    if (first) return first;
+    if (cw) return cw;
+    for (int i = 0; i < n; i++) { void *go = GOOf(all[i]); if (go && GOActiveH(go)) return all[i]; }
+    void *wm = NULL;
+    if (SafeRead((char *)p + L.pWM, &wm, 8) && wm && SafeObj(wm)) for (NSArray *f in FieldList(wm)) {
+        if ([f[1] intValue] != 18) continue;
+        const char *fn = [f[0] UTF8String]; if (!strcasestr(fn, "currentweapon") && !strcasestr(fn, "curweapon")) continue;
+        void *o = NULL; if (SafeRead((char *)wm + [f[2] intValue], &o, 8) && SafeObj(o) && KindOf(o, "BaseWeapon")) return o;
+    }
+    return NULL;
+}
+// weaponHolderLeft / weaponHolderRight: a class-typed field with that name on your player or any script under it (Transform or GameObject), else a transform under you named like a holder with that side.
+static void *HolderT(void *p, int side) {
+    const char *fname = side < 0 ? "weaponHolderLeft" : "weaponHolderRight";
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "MonoBehaviour", &arr);
+    for (long long i = -1; i < n && i < 80; i++) {
+        void *o = i < 0 ? p : ArrAt(arr, i); if (!SafeObj(o)) continue;
+        for (NSArray *f in FieldList(o)) {
+            if ([f[1] intValue] != 18 || strcasecmp([f[0] UTF8String], fname)) continue;
+            void *v = NULL; if (!SafeRead((char *)o + [f[2] intValue], &v, 8) || !SafeObj(v)) continue;
+            if (KindOf(v, "Transform")) return v;
+            if (KindOf(v, "GameObject")) { void *t = GOTransform(v); if (t) return t; }
+        }
+    }
+    void *tarr = NULL; long long tn = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Transform", &tarr);
+    for (long long i = 0; i < tn && tarr; i++) {
+        void *x = ArrAt(tarr, i); if (!x) continue; NSString *lo = NameOf(GOOf(x)).lowercaseString;
+        if ([lo containsString:@"holder"] && HandSide(lo) == side) return x;
+    }
+    return NULL;
+}
+static BOOL RtGet(void *obj, const char *cls, const char *mn, void *out, size_t sz) {
+    void *r = Inv(MethodOn("UnityEngine", "UnityEngine", cls, mn, 0), obj, NULL);
+    return r && SafeRead((char *)r + 0x10, out, sz);
+}
+static void RtSet(void *obj, const char *cls, const char *mn, void *val) { void *args[1] = { val }; Inv(MethodOn("UnityEngine", "UnityEngine", cls, mn, 1), obj, args); }
 static void AkimboClear(void) {
     if (gAkClone && gAkPlayer && gAkPlayer == MyPlayer()) {   // same scene: destroy the clone (after a scene change it is already gone)
         void *k = NULL; if (SafeRead(gAkClone, &k, 8) && k == gAkCloneK) ObjDestroy(gAkClone);
@@ -2049,32 +2105,35 @@ static NSString *AkimboBuild(void *p, void *w) {
     if (!wt || !wgo || !pt) return @"Akimbo: couldn't read your weapon";
     NSString *wn = NameOf(wgo), *wl = wn.lowercaseString;
     if ([wl containsString:@"dual"] || [wl containsString:@"akimbo"]) return [NSString stringWithFormat:@"Akimbo: %@ is already a dual weapon", wn];
-    int side = 0; void *hand = NULL; void *t = TParent(wt);
-    for (int d = 0; t && d < 8; d++, t = TParent(t)) {
-        int s = HandSide(NameOf(GOOf(t)).lowercaseString);
-        if (s) { side = s; hand = t; break; }
+    void *hl = HolderT(p, -1), *hr = HolderT(p, 1);
+    void *target = NULL; NSString *how = nil;
+    if (hl && hr) {   // which holder is the weapon under? the empty hand is the other one (weapon under neither: assume right hand, so copy goes left)
+        int side = 0; void *t = TParent(wt);
+        for (int d = 0; t && d < 12; d++, t = TParent(t)) { if (t == hr) { side = 1; break; } if (t == hl) { side = -1; break; } }
+        target = side < 0 ? hr : hl; how = side < 0 ? @"right holder" : @"left holder";
+    } else {   // fallback: opposite hand bone (Hand_L / Hand_R)
+        int side = 0; void *hand = NULL; void *t = TParent(wt);
+        for (int d = 0; t && d < 10; d++, t = TParent(t)) { int s = HandSide(NameOf(GOOf(t)).lowercaseString); if (s) { side = s; hand = t; break; } }
+        if (!side) side = 1;
+        NSString *key = hand ? HandKey(NameOf(GOOf(hand)).lowercaseString) : @"hand";
+        void *tarr = NULL; long long tn = CompsInChildren(pt, "UnityEngine", "UnityEngine", "Transform", &tarr); void *fb = NULL;
+        for (long long i = 0; i < tn && tarr; i++) {
+            void *x = ArrAt(tarr, i); if (!x) continue; NSString *lo = NameOf(GOOf(x)).lowercaseString;
+            if (HandSide(lo) != -side) continue;
+            if ([HandKey(lo) isEqualToString:key]) { target = x; break; }
+            if (!fb && IsHandName(lo)) fb = x;
+        }
+        if (!target) target = fb;
+        how = side > 0 ? @"left hand bone" : @"right hand bone";
     }
-    if (!side) return @"Akimbo: can't tell which hand holds the weapon - run Akimbo diagnostics";
-    NSString *key = HandKey(NameOf(GOOf(hand)).lowercaseString);
-    void *tarr = NULL; long long tn = CompsInChildren(pt, "UnityEngine", "UnityEngine", "Transform", &tarr);
-    void *target = NULL, *fb = NULL;
-    for (long long i = 0; i < tn && tarr; i++) {
-        void *x = ArrAt(tarr, i); if (!x) continue;
-        NSString *lo = NameOf(GOOf(x)).lowercaseString;
-        if (HandSide(lo) != -side) continue;
-        if ([HandKey(lo) isEqualToString:key]) { target = x; break; }
-        if (!fb && IsHandName(lo)) fb = x;
-    }
-    if (!target) target = fb;
+    if (!target) return @"Akimbo: couldn't find the empty hand/holder - run Akimbo diagnostics";
     ICALL(sa, "UnityEngine.GameObject::SetActive"); ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle");
     if (!sa || !inst) return @"Akimbo: needed icalls missing";
-    // mirror the weapon's pose across your body (your own local X axis)
-    V3 wp = GetPos(wt), pp = GetPos(pt); Q4 wq = GetRot(wt), pq = GetRot(pt);
-    V3 rel = QRotV(QConj(pq), (V3){ wp.x - pp.x, wp.y - pp.y, wp.z - pp.z }); rel.x = -rel.x;
-    V3 mr = QRotV(pq, rel); V3 np = { pp.x + mr.x, pp.y + mr.y, pp.z + mr.z };
-    Q4 rr = QMul(QConj(pq), wq); rr.y = -rr.y; rr.z = -rr.z; Q4 nq = QMul(pq, rr);
-    ((void (*)(void *, BOOL))sa)(wgo, NO);   // original off for an instant so the clone is created inactive
-    void *clone = ((void *(*)(void *, V3 *, Q4 *))inst)(wgo, &np, &nq);
+    V3 lp = {0}, ls = {1, 1, 1}; Q4 lr = {0, 0, 0, 1};   // the original's local pose inside its own parent
+    RtGet(wt, "Transform", "get_localPosition", &lp, sizeof lp); RtGet(wt, "Transform", "get_localRotation", &lr, sizeof lr); RtGet(wt, "Transform", "get_localScale", &ls, sizeof ls);
+    V3 wp = GetPos(wt); Q4 wq = GetRot(wt);
+    ((void (*)(void *, BOOL))sa)(wgo, NO);   // original off for an instant so the clone is created inactive (no Awake/OnEnable on its scripts)
+    void *clone = ((void *(*)(void *, V3 *, Q4 *))inst)(wgo, &wp, &wq);
     ((void (*)(void *, BOOL))sa)(wgo, YES);
     if (!clone || !SafeObj(clone)) return @"Akimbo: clone failed";
     void *cgt = GOTransform(clone);
@@ -2083,10 +2142,13 @@ static NSString *AkimboBuild(void *p, void *w) {
         void *arr = NULL; long long n = CompsInChildren(cgt, "UnityEngine", strip[s][0], strip[s][1], &arr);
         for (long long i = 0; i < n && arr; i++) { void *c = ArrAt(arr, i); if (c) ObjDestroyNow(c); }
     }
-    if (cgt) { SetPos(cgt, np); SetRot(cgt, nq); TSetParent(cgt, target ?: pt, YES); }
+    if (cgt) {
+        TSetParent(cgt, target, NO);
+        RtSet(cgt, "Transform", "set_localPosition", &lp); RtSet(cgt, "Transform", "set_localRotation", &lr); RtSet(cgt, "Transform", "set_localScale", &ls);
+    }
     ((void (*)(void *, BOOL))sa)(clone, YES);
     gAkClone = clone; SafeRead(clone, &gAkCloneK, 8); gAkSrc = w; SafeRead(w, &gAkSrcK, 8); gAkPlayer = p;
-    return [NSString stringWithFormat:@"Akimbo ON - copied %@ into your %@ hand%@", wn, side > 0 ? @"left" : @"right", target ? @"" : @" (no hand bone found, attached to your body)"];
+    return [NSString stringWithFormat:@"Akimbo ON - copied %@ into your %@", wn, how];
 }
 static void AkimboTick(void) {   // 0.1 s tick from Enforce
     if (!gAkimbo) { if (gAkClone) AkimboClear(); return; }
@@ -2094,8 +2156,8 @@ static void AkimboTick(void) {   // 0.1 s tick from Enforce
     void *p = MyPlayer(); if (!p) { gAkClone = gAkCloneK = gAkSrc = gAkSrcK = gAkPlayer = NULL; return; }
     if (gAkPlayer && gAkPlayer != p) gAkClone = gAkCloneK = gAkSrc = gAkSrcK = gAkPlayer = NULL;   // new scene / respawn: old clone is gone
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gAkAt < 0.3) return; gAkAt = now;
-    void *all[16]; int n; void *w = CurWeapon(all, &n);
-    if (!w) return;
+    void *w = HeldWeapon();
+    if (!w) { gAkMsg = @"Akimbo: no active weapon found under your player"; return; }
     void *wk = NULL; SafeRead(w, &wk, 8);
     if (gAkClone) {
         void *ck = NULL; BOOL alive = SafeRead(gAkClone, &ck, 8) && ck == gAkCloneK;
@@ -2107,25 +2169,54 @@ static void AkimboTick(void) {   // 0.1 s tick from Enforce
 static NSString *AkimboDiag(void) {
     if (gVer != 656 || !IL2Ready()) return @"Akimbo needs the 6.5.6 build (il2cpp reflection)";
     void *p = MyPlayer(); if (!p) return @"No player yet - start a mission first";
-    void *all[16]; int n; void *w = CurWeapon(all, &n);
-    NSMutableString *s = [NSMutableString stringWithFormat:@"slot weapons: %d | ", n];
-    if (!w) { [s appendString:@"current weapon: NOT FOUND (WeaponManager has no cur/act/sel/hold/equip field pointing at a slot weapon) | "]; }
+    void *w = HeldWeapon(); NSMutableString *s = [NSMutableString string];
+    void *hl = HolderT(p, -1), *hr = HolderT(p, 1);
+    [s appendFormat:@"holders: left=%@ right=%@ | ", hl ? NameOf(GOOf(hl)) : @"NOT FOUND", hr ? NameOf(GOOf(hr)) : @"NOT FOUND"];
+    if (!w) [s appendString:@"held weapon: NOT FOUND | "];
     else {
-        void *wgo = GOOf(w); [s appendFormat:@"weapon %@ (%@) | chain: ", NameOf(wgo), ObjClassName(w)];
+        [s appendFormat:@"held weapon %@ (%@) | chain: ", NameOf(GOOf(w)), ObjClassName(w)];
         void *t = TParent(GetTransform(w));
-        for (int d = 0; t && d < 8; d++, t = TParent(t)) { NSString *nm = NameOf(GOOf(t)); [s appendFormat:@"%@[%d] > ", nm, HandSide(nm.lowercaseString)]; }
+        for (int d = 0; t && d < 10; d++, t = TParent(t)) { NSString *nm = NameOf(GOOf(t)); [s appendFormat:@"%@%@ > ", nm, t == hl ? @"[LH]" : (t == hr ? @"[RH]" : @"")]; }
         [s appendString:@"| "];
     }
-    void *tarr = NULL; long long tn = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Transform", &tarr); int c = 0;
-    [s appendFormat:@"player transforms: %lld | hand candidates: ", tn];
-    for (long long i = 0; i < tn && tarr && c < 14; i++) {
-        void *x = ArrAt(tarr, i); if (!x) continue; NSString *nm = NameOf(GOOf(x));
-        if (IsHandName(nm.lowercaseString)) { [s appendFormat:@"%@[%d], ", nm, HandSide(nm.lowercaseString)]; c++; }
-    }
-    [s appendFormat:@"| clone: %s | last: %@", gAkClone ? "present" : "none", gAkMsg];
+    [s appendFormat:@"clone: %s | last: %@", gAkClone ? "present" : "none", gAkMsg];
     return s;
 }
 
+// ---- WEAPON SIZE (v20.3): scales every BaseWeapon under your player (and the Akimbo copy) by gWScale, re-applied every 20 ms; the original size is restored at 1.0. 6.5.6 only. ----
+static float gWScale = 1.f; static NSMutableDictionary *gWScOrig; static BOOL gWScApplied; static NSMutableArray *gWScList; static CFAbsoluteTime gWScAt;
+static void WeaponScaleTick(void) {
+    if (gVer != 656 || !IL2Ready()) return;
+    BOOL on = gWScale != 1.f; if (!on && !gWScApplied) return;
+    void *p = MyPlayer(); if (!p) { gWScList = nil; return; }
+    if (!gWScOrig) gWScOrig = [NSMutableDictionary dictionary];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gWScList || now - gWScAt > 0.4) {
+        gWScAt = now; NSMutableArray *a = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+        void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "BaseWeapon", &arr);
+        for (long long i = 0; i < n && arr; i++) { void *w = ArrAt(arr, i); void *k = NULL; if (!w || !SafeRead(w, &k, 8)) continue;
+            NSValue *key = [NSValue valueWithPointer:w]; if ([seen containsObject:key]) continue; [seen addObject:key]; [a addObject:@[key, [NSValue valueWithPointer:k]]]; }
+        void *all[16]; int na; CurWeapon(all, &na);
+        for (int i = 0; i < na; i++) { void *k = NULL; NSValue *key = [NSValue valueWithPointer:all[i]];
+            if ([seen containsObject:key] || !SafeRead(all[i], &k, 8)) continue; [seen addObject:key]; [a addObject:@[key, [NSValue valueWithPointer:k]]]; }
+        gWScList = a;
+    }
+    for (NSArray *e in gWScList) {
+        void *w = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
+        if (!SafeRead(w, &k2, 8) || k2 != k) continue;
+        void *t = GetTransform(w); if (!t) continue;
+        NSData *od = gWScOrig[e[0]]; V3 o;
+        if (od) [od getBytes:&o length:sizeof o]; else { o = GetScale(t); gWScOrig[e[0]] = [NSData dataWithBytes:&o length:sizeof o]; }
+        if (on) { V3 s = { o.x * gWScale, o.y * gWScale, o.z * gWScale }; SetScale(t, s); } else SetScale(t, o);
+    }
+    if (gAkClone && gAkSrc) {   // keep the Akimbo copy the same size as the original
+        void *ck = NULL, *sk = NULL;
+        if (SafeRead(gAkClone, &ck, 8) && ck == gAkCloneK && SafeRead(gAkSrc, &sk, 8) && sk == gAkSrcK) {
+            void *ct = GOTransform(gAkClone), *st = GetTransform(gAkSrc); if (ct && st) SetScale(ct, GetScale(st));
+        }
+    }
+    if (!on) { gWScApplied = NO; [gWScOrig removeAllObjects]; } else gWScApplied = YES;
+}
 // ---- Player / enemy size sliders (General tab). Scale = x the object's real size; 1.0 puts everything back.
 //   Player size now scales the actual mesh's own transform (via PlayerBehavior.playerMesh, the same field Invisibility uses),
 //   not the root PlayerBehavior transform. On a rigged character the mesh's local scale is usually reset to (1,1,1) by the
@@ -2880,6 +2971,9 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         if (!MyPlayer()) { [me setInfo:@"Akimbo ON - starts once a mission is running"]; return; }
         AkimboTick(); [me setInfo:gAkMsg.length ? gAkMsg : @"Akimbo ON - hold a weapon"]; }];
     [self action:@"Akimbo diagnostics (hold a weapon first - writes to the Log tab)" pg:0 act:^{ [me logStr:AkimboDiag()]; [me setInfo:@"Akimbo diagnostics done - see Log tab"]; }];
+    [self slider:@"Weapon size (x scale, 0.1 - 20 - your weapons + the Akimbo copy)" pg:0 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
+        gWScale = v; WeaponScaleTick();
+        [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Weapon size x%.3g", v] : @"Weapon size set - applies once a mission is running"]; }];
     [self check:@"Silent aim (auto-kills every mission enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
         gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
         if (!on) { [me setInfo:@"Silent aim OFF"]; return; }
@@ -3799,7 +3893,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_card addSubview:_main];
 
-    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v20.2"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v20.3"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

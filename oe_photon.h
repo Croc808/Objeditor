@@ -1,10 +1,20 @@
-// oe_photon.h - ObjEditor v20.2 "Photon Host" data layer.  READ-ONLY.
+// oe_photon.h - ObjEditor v20.6 "Photon Host" data layer.  READ-ONLY.
 // It only READS what every Photon client can already see: the lobby statistics, the room list, and the players of the room you are in.
 // It never writes game/Photon state and never sends a network operation.
-// Import this AFTER oe_skydiag.h (it uses SafeRead, ObjIs, KindOf, ClassName, IL2*, FieldList, ReadMStr, ArrAt, NameStripTags, MyPlayer, gIL2).
+// Import this AFTER oe_skydiag.h (it uses SafeRead, ObjIs, KindOf, ClassName, IL2*, FieldList, ReadMStr, ArrAt, NameStripTags, MyPlayer, gIL2,
+// LivePlayers, PlayerLabel, TK_MAX - all defined earlier in the main source).
 // oe_photon_host.h must be imported right AFTER this file in the main source (it already is: #import "oe_photon.h" then #import "oe_photon_host.h").
 // Photon's method names may be scrambled in this build, so every lookup tries several names (PUN 1 and PUN 2 spellings) and fails soft;
 // "Photon diagnostics" prints what it found so the lookups can be tuned.
+// v20.6: FIXED the "actor #0 ptr none" bug. Every PlayerBehavior on this build was searched for a field whose NAME contains
+// "photonplayer" - but the diagnostics dump showed PlayerBehavior only ever has "_photonView" / "ownerPhotonView" fields, never one
+// named like "photonplayer". So that search always found nothing, for every player including your own. The real PhotonPlayer
+// reference lives one level deeper, on the player's PhotonView component (a class Photon does NOT rename here - KindOf(o,
+// "PhotonView") already worked in diagnostics). The fix: find each player's PhotonView, then look at the view's OWN fields for one
+// that points to an object matching the PhotonPlayer SHAPE (an int field named exactly "actorID" - confirmed present by diagnostics) -
+// no field name guessing needed, since shape survives renaming the way names don't. If no such object exists (some PUN builds keep
+// the owner as a plain int on the view instead of an object), the owner's actor number is still read from an int field on the view
+// whose name suggests "owner"/"actor"/"controller", so the player is still listed (without a kickable object) instead of vanishing.
 #pragma once
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -237,6 +247,46 @@ static NSDictionary *PhPlayerFromObj(void *p, NSString *nickOverride, NSNumber *
     return @{ @"id": PhRecord(user, nm), @"name": nm.length ? nm : @"?", @"actor": @(actor), @"master": @(master), @"me": @(me), @"ptr": [NSValue valueWithPointer:p] };
 }
 
+// v20.6: PlayerBehavior does NOT hold a direct reference to a PhotonPlayer object on this build (diagnostics confirmed its only
+// "photon..."-named fields are _photonView / ownerPhotonView). The real owner reference lives on the player's PhotonView component,
+// which Photon does not rename here (KindOf(o, "PhotonView") already matches). PhViewOf walks a PlayerBehavior's OWN fields for a
+// class-typed field whose runtime value is itself a PhotonView (checked by KindOf, not by field name, since the field's name turned
+// out to be unreliable: "_photonView" worked, but relying on that exact spelling is fragile against further renaming/obfuscation).
+static void *PhViewOf(void *pb) {
+    for (NSArray *f in FieldList(pb)) {
+        if ([f[1] intValue] != 18) continue;
+        void *v = NULL; if (!SafeRead((char *)pb + [f[2] intValue], &v, 8) || !PhValid(v) || !KindOf(v, "PhotonView")) continue;
+        return v;
+    }
+    return NULL;
+}
+// A PhotonPlayer-shaped object: has an int field named exactly "actorID" (confirmed present by diagnostics). Checking the SHAPE
+// instead of a class or field name is what survives this build's renaming.
+static BOOL PhLooksLikePlayerObj(void *o) {
+    if (!PhValid(o)) return NO;
+    int off; return PhFieldOff(o, "actorID", 8, &off);
+}
+// The owner of a PhotonView: first tries every class-typed field on the view for one that is itself PhotonPlayer-shaped (this is
+// the normal PUN layout - a "<Owner>k__BackingField"-style auto-property, found here by shape rather than by that exact name).
+// If no such object exists (some PUN builds keep only a plain actor-number int on the view, with no object), *actorOut is filled
+// from an int field whose name suggests "owner"/"actor"/"controller", so the player can still be listed even without a kick target.
+static void *PhOwnerOfView(void *view, int *actorOut) {
+    *actorOut = 0;
+    for (NSArray *f in FieldList(view)) {
+        if ([f[1] intValue] != 18) continue;
+        void *o = NULL; if (!SafeRead((char *)view + [f[2] intValue], &o, 8) || !PhLooksLikePlayerObj(o)) continue;
+        PhIntExact(o, "actorID", actorOut);
+        return o;
+    }
+    for (NSArray *f in FieldList(view)) {
+        if ([f[1] intValue] != 8) continue;
+        const char *fn = [f[0] UTF8String];
+        if (!strcasestr(fn, "owner") && !strcasestr(fn, "actor") && !strcasestr(fn, "controller")) continue;
+        int v = 0; if (SafeRead((char *)view + [f[2] intValue], &v, 4) && v > 0 && v < 100000) { *actorOut = v; break; }
+    }
+    return NULL;
+}
+
 // In-game nickname of a live PlayerBehavior: a string field containing "nick", or the same inside a props/profile/info object.
 static NSString *PhNickOfBehaviour(void *pb) {
     NSString *s = PhStrField(pb, "nick"); if (s.length) return s;
@@ -251,9 +301,11 @@ static NSString *PhNickOfBehaviour(void *pb) {
 }
 
 // ---------- the players of the match you are in ----------
-// v20.4: identifies players the SAME reliable way the Edit tab's "players in this match" list does - LivePlayers() + PlayerLabel()
-// (defined in the main source). The Photon tab's own from-scratch scan was missing players the Edit tab found just fine; this
-// reuses that proven path instead of guessing at a second one, and is what the Kick button's target list is now built from too.
+// v20.6: goes through each live player's PhotonView (PhViewOf) to its owner (PhOwnerOfView) instead of searching PlayerBehavior
+// for a field literally named like "photonplayer" - that field never existed on this build, which is why every row showed
+// "actor #0 ptr none" before. A player whose view yields a real PhotonPlayer object gets a full row (actor ID + a kickable
+// pointer); one where only an actor NUMBER could be read (no object on the view) still gets listed with that actor number, just
+// without a kick target yet; one where neither could be read falls back to name-only, as before.
 static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     *roomOut = nil; *why = nil;
     NSMutableArray *out = [NSMutableArray array];
@@ -272,19 +324,21 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
 
     NSMutableDictionary *nickByPtr = [NSMutableDictionary dictionary]; NSMutableDictionary *meByPtr = [NSMutableDictionary dictionary];
     NSMutableDictionary *found = [NSMutableDictionary dictionary];   // pointer value -> the PhotonPlayer object pointer (dedup)
-    NSMutableArray *behOnly = [NSMutableArray array];                // players with no reachable PhotonPlayer object: name only
+    NSMutableArray *behOnly = [NSMutableArray array];                // players with no reachable PhotonPlayer object: name (+ maybe actor) only
     for (int i = 0; i < nAll; i++) {
         void *o = allPB[i]; if (!o || !SafeObj(o)) continue;
         BOOL isMe = (o == myp);
         NSString *nick = PlayerLabel(o);
-        void *ownPP = NULL;
-        for (NSArray *f in FieldList(o)) {
-            if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
-            void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || !p || !PhValid(p)) continue;
-            NSValue *k = [NSValue valueWithPointer:p];
-            nickByPtr[k] = nick ?: @""; meByPtr[k] = @(isMe); found[k] = k; ownPP = p; break;
+        void *view = PhViewOf(o);
+        int actorOnly = 0; void *ownPP = view ? PhOwnerOfView(view, &actorOnly) : NULL;
+        if (ownPP) {
+            NSValue *k = [NSValue valueWithPointer:ownPP];
+            nickByPtr[k] = nick ?: @""; meByPtr[k] = @(isMe); found[k] = k;
+        } else {
+            NSMutableDictionary *b = [@{ @"name": nick.length ? nick : @"?", @"me": @(isMe) } mutableCopy];
+            if (actorOnly > 0) b[@"actor"] = @(actorOnly);
+            [behOnly addObject:b];
         }
-        if (!ownPP) [behOnly addObject:@{ @"name": nick.length ? nick : @"?", @"me": @(isMe) }];
     }
 
     NSString *rname = room ? PhStrAny(room, kNm, "name") : nil;
@@ -302,10 +356,10 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
             void *p = k.pointerValue; if (!p || !PhValid(p)) continue;
             [out addObject:PhPlayerFromObj(p, nickByPtr[k], meByPtr[k])];
         }
-        if (out.count && !*why) *why = @"Photon player list not readable - using each player's own PhotonPlayer object";
+        if (out.count && !*why) *why = @"Photon player list not readable - using each player's own PhotonView/PhotonPlayer object";
     }
-    for (NSDictionary *b in behOnly)   // no PhotonPlayer object reachable for this one: still list it (no actor ID, no kick)
-        [out addObject:@{ @"id": PhRecord(nil, b[@"name"]), @"name": b[@"name"], @"actor": @0, @"master": @NO, @"me": b[@"me"] }];
+    for (NSDictionary *b in behOnly)   // no PhotonPlayer object reachable for this one: still list it (actor number if we have one, else none; no kick)
+        [out addObject:@{ @"id": PhRecord(nil, b[@"name"]), @"name": b[@"name"], @"actor": b[@"actor"] ?: @0, @"master": @NO, @"me": b[@"me"] }];
     return out;
 }
 static void PhPollRoom(void) {
@@ -460,24 +514,21 @@ static NSString *PhPlayerDump(void) {
     void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
     for (long long i = 0; i < n && arr; i++) {
         void *o = ArrAt(arr, i); if (!o || !KindOf(o, "PlayerBehavior")) continue;
-        for (NSArray *f in FieldList(o)) {
-            if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
-            void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || !PhValid(p)) continue;
-            NSMutableString *s = [NSMutableString stringWithFormat:@"PhotonPlayer object class=%@ fields: ", ObjClassName(p)];
-            for (NSArray *g in FieldList(p)) [s appendFormat:@"%@(t%@), ", g[0], g[1]];
-            [s appendString:@"| methods: "];
-            void *k = gIL2.object_get_class(p);
-            for (int d = 0; k && d < 4; d++, k = gIL2.class_get_parent(k)) { void *it = NULL, *m; int c = 0;
-                while ((m = gIL2.class_get_methods(k, &it)) && c < 70) { const char *mn = gIL2.method_get_name(m); if (mn) { [s appendFormat:@"%s/%u, ", mn, gIL2.method_get_param_count(m)]; c++; } } }
-            return s;
-        }
+        void *view = PhViewOf(o); int ao = 0; void *p = view ? PhOwnerOfView(view, &ao) : NULL;
+        if (!p) continue;
+        NSMutableString *s = [NSMutableString stringWithFormat:@"PhotonPlayer object class=%@ fields: ", ObjClassName(p)];
+        for (NSArray *g in FieldList(p)) [s appendFormat:@"%@(t%@), ", g[0], g[1]];
+        [s appendString:@"| methods: "];
+        void *k = gIL2.object_get_class(p);
+        for (int d = 0; k && d < 4; d++, k = gIL2.class_get_parent(k)) { void *it = NULL, *m; int c = 0;
+            while ((m = gIL2.class_get_methods(k, &it)) && c < 70) { const char *mn = gIL2.method_get_name(m); if (mn) { [s appendFormat:@"%s/%u, ", mn, gIL2.method_get_param_count(m)]; c++; } } }
+        return s;
     }
-    return @"PhotonPlayer object: none found (join a match first)";
+    return @"PhotonPlayer object: none found via any live player's PhotonView (join a match first)";
 }
-// v20.5: how many of each the player-list scan actually sees (activeOnly:NO, same scan PhPlayersNow uses), PLUS a raw field dump
-// of a live PhotonView - every field on it, not just ones already guessed about. A real PUN PhotonView normally keeps its OWNER
-// as a plain int (an actor number), not an object reference - if that is true here too, the fix is to read that int directly
-// instead of hunting for a nested PhotonPlayer object inside PhotonView, which is what v20.4 assumed and may be why it found nothing.
+// v20.5/v20.6: how many of each the player-list scan actually sees, PLUS a raw field dump of a live PhotonView (every field on it,
+// not just ones already guessed about) - this is what led to the v20.6 fix: the dump showed PhotonView's owner lives on a
+// class-typed field reachable by SHAPE (PhLooksLikePlayerObj), not by any field name containing "photonplayer".
 static NSString *PhCountsAndViewDump(void) {
     void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO);
     int nPB = 0, nPV = 0; void *samplePV = NULL;
@@ -490,6 +541,8 @@ static NSString *PhCountsAndViewDump(void) {
     if (!samplePV) { [s appendString:@"no live PhotonView to dump"]; return s; }
     [s appendString:@"PhotonView fields: "];
     for (NSArray *f in FieldList(samplePV)) [s appendFormat:@"%@(t%@), ", f[0], f[1]];
+    int ao = 0; void *owner = PhOwnerOfView(samplePV, &ao);
+    [s appendFormat:@" | owner via shape: %s actor(from view int, if no object)=%d", owner ? "FOUND" : "none", ao];
     return s;
 }
 // Everything the lookups found - paste this back when a number shows "-" so the names can be tuned.

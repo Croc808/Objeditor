@@ -218,19 +218,6 @@ static NSString *PhStrAny(void *obj, const char *const *names, const char *field
 }
 static BOOL PhBool(void *obj, const char *const *names) { int v = 0; return PhUnbox(PhCallO(obj, names), &v, 1) && v == 1; }
 
-// Does `o` look like a PhotonPlayer object (a plain C# class, so it never shows up in a MonoBehaviour scan on its own - it is only
-// reachable as a field on something else, such as a PlayerBehavior or a PhotonView)? Checked by shape: an int field that is or looks
-// like an actor number, plus a string field that is or looks like a name or a user id.
-static BOOL PhLooksLikePhotonPlayer(void *o) {
-    if (!PhValid(o)) return NO;
-    BOOL hasActor = NO, hasName = NO;
-    for (NSArray *f in FieldList(o)) {
-        const char *n = [f[0] UTF8String]; int t = [f[1] intValue];
-        if (t == 8 && (!strcmp(n, "actorID") || strcasestr(n, "actor"))) hasActor = YES;
-        if (t == 14 && (!strcmp(n, "nameField") || strcasestr(n, "name") || strcasestr(n, "userid"))) hasName = YES;
-    }
-    return hasActor && hasName;
-}
 // Builds one player row from a PhotonPlayer object, preferring exact field names, falling back to getters/heuristics.
 static NSDictionary *PhPlayerFromObj(void *p, NSString *nickOverride, NSNumber *meOverride) {
     int actor = 0;
@@ -264,6 +251,9 @@ static NSString *PhNickOfBehaviour(void *pb) {
 }
 
 // ---------- the players of the match you are in ----------
+// v20.4: identifies players the SAME reliable way the Edit tab's "players in this match" list does - LivePlayers() + PlayerLabel()
+// (defined in the main source). The Photon tab's own from-scratch scan was missing players the Edit tab found just fine; this
+// reuses that proven path instead of guessing at a second one, and is what the Kick button's target list is now built from too.
 static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     *roomOut = nil; *why = nil;
     NSMutableArray *out = [NSMutableArray array];
@@ -271,73 +261,51 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     void *room = pn ? PhCallAny(NULL, pn, kRoom) : NULL;
     BOOL roomGetter = pn && PhHasAny(pn, kRoom);
     if (pn && roomGetter && !room) return out;     // the getter exists and says: not in a match
-    if (!pn) *why = @"PhotonNetwork class not found - showing on-screen players only (no actor IDs, no kick)";
-    else if (!roomGetter) *why = @"Room getter not found (names scrambled) - showing on-screen players only";
-    // 1) every live PlayerBehavior (in-game nickname + "is this you") AND every live PhotonView (its owner's PhotonPlayer object).
-    //    v20.4: scanned with activeOnly:NO (FindObjectsOfTypeAll) so a remote player whose avatar happens to be inactive at the
-    //    moment of the poll is still found - the earlier activeOnly:YES scan only ever turned up the local player.
-    //    PhotonPlayer is a plain C# object, not a MonoBehaviour, so it can only be reached as a FIELD on something that IS one;
-    //    PlayerBehavior gives the in-game nickname, PhotonView (present on every networked player, even without a PlayerBehavior
-    //    match) gives a second, independent way to find the same object so no connected player is missed.
+    if (!pn) *why = @"PhotonNetwork class not found - names read directly from each player; kick needs each player's own PhotonPlayer object";
+    else if (!roomGetter) *why = @"Room getter not found (names scrambled) - names read directly from each player";
+
+    void *myp = (gVer == 656 && IL2Ready()) ? MyPlayer() : NULL;
+    void *live[TK_MAX]; int nl = myp ? LivePlayers(live, TK_MAX) : 0;
+    void *allPB[TK_MAX + 1]; int nAll = 0;
+    if (myp) allPB[nAll++] = myp;
+    for (int i = 0; i < nl && nAll < TK_MAX + 1; i++) allPB[nAll++] = live[i];
+
     NSMutableDictionary *nickByPtr = [NSMutableDictionary dictionary]; NSMutableDictionary *meByPtr = [NSMutableDictionary dictionary];
     NSMutableDictionary *found = [NSMutableDictionary dictionary];   // pointer value -> the PhotonPlayer object pointer (dedup)
-    void *myp = MyPlayer();
-    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO);
-    for (long long i = 0; i < n && arr; i++) {
-        void *o = ArrAt(arr, i); if (!o) continue;
-        if (KindOf(o, "PlayerBehavior")) {
-            NSString *nick = PhClean(PhNickOfBehaviour(o)); BOOL isMe = (o == myp);
-            for (NSArray *f in FieldList(o)) {
-                if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
-                void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || !p || !PhValid(p)) continue;
-                NSValue *k = [NSValue valueWithPointer:p];
-                nickByPtr[k] = nick ?: @""; meByPtr[k] = @(isMe); found[k] = k;
-            }
-        } else if (KindOf(o, "PhotonView")) {
-            for (NSArray *f in FieldList(o)) {
-                if ([f[1] intValue] != 18) continue;
-                void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || !p || !PhLooksLikePhotonPlayer(p)) continue;
-                found[[NSValue valueWithPointer:p]] = [NSValue valueWithPointer:p];
-            }
+    NSMutableArray *behOnly = [NSMutableArray array];                // players with no reachable PhotonPlayer object: name only
+    for (int i = 0; i < nAll; i++) {
+        void *o = allPB[i]; if (!o || !SafeObj(o)) continue;
+        BOOL isMe = (o == myp);
+        NSString *nick = PlayerLabel(o);
+        void *ownPP = NULL;
+        for (NSArray *f in FieldList(o)) {
+            if ([f[1] intValue] != 18 || !strcasestr([f[0] UTF8String], "photonplayer")) continue;
+            void *p = NULL; if (!SafeRead((char *)o + [f[2] intValue], &p, 8) || !p || !PhValid(p)) continue;
+            NSValue *k = [NSValue valueWithPointer:p];
+            nickByPtr[k] = nick ?: @""; meByPtr[k] = @(isMe); found[k] = k; ownPP = p; break;
         }
+        if (!ownPP) [behOnly addObject:@{ @"name": nick.length ? nick : @"?", @"me": @(isMe) }];
     }
+
     NSString *rname = room ? PhStrAny(room, kNm, "name") : nil;
-    *roomOut = rname.length ? rname : (room ? @"(room)" : nil);
-    // 2) Photon's own player list, when PhotonNetwork is resolvable by name
+    *roomOut = rname.length ? rname : ((room || nAll) ? @"(current match)" : nil);
+
+    // Photon's own player list, when PhotonNetwork is resolvable by name (gives a master-client flag the per-player objects alone can't)
     void *list = pn ? PhCallAny(NULL, pn, kPList) : NULL; long long len = PhArrLen(list);
     for (long long i = 0; i < len; i++) {
         void *p = ArrAt(list, i); if (!PhValid(p)) continue;
         NSValue *k = [NSValue valueWithPointer:p];
         [out addObject:PhPlayerFromObj(p, nickByPtr[k], meByPtr[k])];
     }
-    // 2b) v20.3/v20.4: PhotonNetwork can't be found by name in this build - every PhotonPlayer object reached above (via a
-    //     PlayerBehavior's own link, or a PhotonView's owner field) becomes one row. This finds every connected player, not
-    //     just the local one, as long as each has a live PlayerBehavior or PhotonView right now.
     if (!out.count && found.count) {
         for (NSValue *k in found.allValues) {
             void *p = k.pointerValue; if (!p || !PhValid(p)) continue;
             [out addObject:PhPlayerFromObj(p, nickByPtr[k], meByPtr[k])];
         }
-        if (out.count) {
-            if (!*roomOut) *roomOut = @"(on-screen players)";
-            *why = pn ? @"Photon player list not readable - using each player's own PhotonPlayer object" : @"PhotonNetwork class not found - actor IDs read from each player's own PhotonPlayer; kick needs the PhotonNetwork class";
-        }
+        if (out.count && !*why) *why = @"Photon player list not readable - using each player's own PhotonPlayer object";
     }
-    // 3) last resort: no PhotonPlayer object reachable at all - show the on-screen nicknames only (no actor IDs, no kick)
-    if (!out.count && nickByPtr.count == 0) {
-        NSMutableArray *behOnly = [NSMutableArray array];
-        for (long long i = 0; i < n && arr; i++) {
-            void *o = ArrAt(arr, i); if (!o || !KindOf(o, "PlayerBehavior")) continue;
-            NSString *nick = PhClean(PhNickOfBehaviour(o)); if (!nick.length) continue;
-            [behOnly addObject:@{ @"name": nick, @"me": @(o == myp) }];
-        }
-        if (behOnly.count) {
-            if (!*why) *why = @"Photon player list getter not found - showing on-screen players only";
-            if (!*roomOut) *roomOut = @"(on-screen players)";
-            for (NSDictionary *b in behOnly)
-                [out addObject:@{ @"id": PhRecord(nil, b[@"name"]), @"name": b[@"name"], @"actor": @0, @"master": @NO, @"me": b[@"me"] }];
-        }
-    }
+    for (NSDictionary *b in behOnly)   // no PhotonPlayer object reachable for this one: still list it (no actor ID, no kick)
+        [out addObject:@{ @"id": PhRecord(nil, b[@"name"]), @"name": b[@"name"], @"actor": @0, @"master": @NO, @"me": b[@"me"] }];
     return out;
 }
 static void PhPollRoom(void) {

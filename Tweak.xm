@@ -1614,7 +1614,8 @@ static NSArray *V3FieldList(void *obj) {
         while ((fi = gIL2.class_get_fields(k, &it))) {
             if (gIL2.field_get_flags(fi) & 0x10) continue;
             void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 17) continue;   // 17 = value type
-            if (cft) { void *kk = cft(ty); const char *cn = kk ? gIL2.class_get_name(kk) : NULL; if (!cn || strcmp(cn, "Vector3")) continue; }
+            if (!cft) continue;   // v20.4: can't confirm this is really a Vector3 - skip it rather than risk writing through a mismatched field (Telekill WRITES through this list)
+            void *kk = cft(ty); const char *cn = kk ? gIL2.class_get_name(kk) : NULL; if (!cn || strcmp(cn, "Vector3")) continue;
             const char *fn = gIL2.field_get_name(fi); size_t off = gIL2.field_get_offset(fi);
             if (!fn || !off || off > 8192) continue;
             [a addObject:@[[NSString stringWithUTF8String:fn], @(off)]];
@@ -1747,7 +1748,10 @@ static void TkScanOne(TkV *v) {
         for (NSArray *f in V3FieldList(c)) {
             if (v->nf >= 12) break;
             if (!TkPosField([f[0] UTF8String])) continue;
-            v->fo[v->nf] = c; v->fk[v->nf] = ck; v->foff[v->nf] = [f[1] intValue]; v->nf++;
+            int off = [f[1] intValue]; V3 cur;
+            if (!SafeRead((char *)c + off, &cur, sizeof cur)) continue;
+            if (!(cur.x == cur.x && cur.y == cur.y && cur.z == cur.z && fabsf(cur.x) < 1e5f && fabsf(cur.y) < 1e5f && fabsf(cur.z) < 1e5f)) continue;
+            v->fo[v->nf] = c; v->fk[v->nf] = ck; v->foff[v->nf] = off; v->nf++;
         }
     }
 }
@@ -2132,6 +2136,7 @@ static NSString *AkimboBuild(void *p, void *w) {
     V3 lp = {0}, ls = {1, 1, 1}; Q4 lr = {0, 0, 0, 1};   // the original's local pose inside its own parent
     RtGet(wt, "Transform", "get_localPosition", &lp, sizeof lp); RtGet(wt, "Transform", "get_localRotation", &lr, sizeof lr); RtGet(wt, "Transform", "get_localScale", &ls, sizeof ls);
     V3 wp = GetPos(wt); Q4 wq = GetRot(wt);
+    V3 worldScale = ls; RtGet(wt, "Transform", "get_lossyScale", &worldScale, sizeof worldScale);   // v20.4 scale fix - see below
     ((void (*)(void *, BOOL))sa)(wgo, NO);   // original off for an instant so the clone is created inactive (no Awake/OnEnable on its scripts)
     void *clone = ((void *(*)(void *, V3 *, Q4 *))inst)(wgo, &wp, &wq);
     ((void (*)(void *, BOOL))sa)(wgo, YES);
@@ -2144,7 +2149,16 @@ static NSString *AkimboBuild(void *p, void *w) {
     }
     if (cgt) {
         TSetParent(cgt, target, NO);
-        RtSet(cgt, "Transform", "set_localPosition", &lp); RtSet(cgt, "Transform", "set_localRotation", &lr); RtSet(cgt, "Transform", "set_localScale", &ls);
+        RtSet(cgt, "Transform", "set_localPosition", &lp); RtSet(cgt, "Transform", "set_localRotation", &lr);
+        // v20.4: copying the ORIGINAL's local scale broke when the empty hand's bone chain has a different cumulative scale than
+        // the weapon's own holder chain. Instead, work out the local scale that gives the clone the SAME WORLD size under its NEW parent.
+        V3 targetScale = {1, 1, 1}; RtGet(target, "Transform", "get_lossyScale", &targetScale, sizeof targetScale);
+        V3 fixScale = {
+            fabsf(targetScale.x) > 0.0001f ? worldScale.x / targetScale.x : ls.x,
+            fabsf(targetScale.y) > 0.0001f ? worldScale.y / targetScale.y : ls.y,
+            fabsf(targetScale.z) > 0.0001f ? worldScale.z / targetScale.z : ls.z,
+        };
+        RtSet(cgt, "Transform", "set_localScale", &fixScale);
     }
     ((void (*)(void *, BOOL))sa)(clone, YES);
     gAkClone = clone; SafeRead(clone, &gAkCloneK, 8); gAkSrc = w; SafeRead(w, &gAkSrcK, 8); gAkPlayer = p;
@@ -2165,22 +2179,6 @@ static void AkimboTick(void) {   // 0.1 s tick from Enforce
         AkimboClear();
     }
     gAkMsg = AkimboBuild(p, w);
-}
-static NSString *AkimboDiag(void) {
-    if (gVer != 656 || !IL2Ready()) return @"Akimbo needs the 6.5.6 build (il2cpp reflection)";
-    void *p = MyPlayer(); if (!p) return @"No player yet - start a mission first";
-    void *w = HeldWeapon(); NSMutableString *s = [NSMutableString string];
-    void *hl = HolderT(p, -1), *hr = HolderT(p, 1);
-    [s appendFormat:@"holders: left=%@ right=%@ | ", hl ? NameOf(GOOf(hl)) : @"NOT FOUND", hr ? NameOf(GOOf(hr)) : @"NOT FOUND"];
-    if (!w) [s appendString:@"held weapon: NOT FOUND | "];
-    else {
-        [s appendFormat:@"held weapon %@ (%@) | chain: ", NameOf(GOOf(w)), ObjClassName(w)];
-        void *t = TParent(GetTransform(w));
-        for (int d = 0; t && d < 10; d++, t = TParent(t)) { NSString *nm = NameOf(GOOf(t)); [s appendFormat:@"%@%@ > ", nm, t == hl ? @"[LH]" : (t == hr ? @"[RH]" : @"")]; }
-        [s appendString:@"| "];
-    }
-    [s appendFormat:@"clone: %s | last: %@", gAkClone ? "present" : "none", gAkMsg];
-    return s;
 }
 
 // ---- WEAPON SIZE (v20.3): scales every BaseWeapon under your player (and the Akimbo copy) by gWScale, re-applied every 20 ms; the original size is restored at 1.0. 6.5.6 only. ----
@@ -2209,10 +2207,20 @@ static void WeaponScaleTick(void) {
         if (od) [od getBytes:&o length:sizeof o]; else { o = GetScale(t); gWScOrig[e[0]] = [NSData dataWithBytes:&o length:sizeof o]; }
         if (on) { V3 s = { o.x * gWScale, o.y * gWScale, o.z * gWScale }; SetScale(t, s); } else SetScale(t, o);
     }
-    if (gAkClone && gAkSrc) {   // keep the Akimbo copy the same size as the original
+    if (gAkClone && gAkSrc) {   // keep the Akimbo copy the same WORLD size as the original (v20.4 - see AkimboBuild for why)
         void *ck = NULL, *sk = NULL;
         if (SafeRead(gAkClone, &ck, 8) && ck == gAkCloneK && SafeRead(gAkSrc, &sk, 8) && sk == gAkSrcK) {
-            void *ct = GOTransform(gAkClone), *st = GetTransform(gAkSrc); if (ct && st) SetScale(ct, GetScale(st));
+            void *ct = GOTransform(gAkClone), *st = GetTransform(gAkSrc);
+            if (ct && st) {
+                V3 srcWorld = GetScale(st); RtGet(st, "Transform", "get_lossyScale", &srcWorld, sizeof srcWorld);
+                void *parentT = TParent(ct); V3 parentWorld = {1, 1, 1}; if (parentT) RtGet(parentT, "Transform", "get_lossyScale", &parentWorld, sizeof parentWorld);
+                V3 want = {
+                    fabsf(parentWorld.x) > 0.0001f ? srcWorld.x / parentWorld.x : srcWorld.x,
+                    fabsf(parentWorld.y) > 0.0001f ? srcWorld.y / parentWorld.y : srcWorld.y,
+                    fabsf(parentWorld.z) > 0.0001f ? srcWorld.z / parentWorld.z : srcWorld.z,
+                };
+                SetScale(ct, want);
+            }
         }
     }
     if (!on) { gWScApplied = NO; [gWScOrig removeAllObjects]; } else gWScApplied = YES;
@@ -2486,23 +2494,16 @@ static NSString *POITeleport(int poi) {
     NSMutableArray *anchors = [NSMutableArray array]; GatherAnchors(anchors, tarr, tn);
     NSArray *an = anchors[poi]; const char *label = kPOI[poi].label;
     if (!an.count) return [NSString stringWithFormat:@"%s: no object with that name in the loaded map - are you in the right map? (POI diagnostics)", label];
-    NSMutableArray *sp = [NSMutableArray array]; GatherSpawns(sp, tarr, tn);
-    float best = 1e30f; NSArray *bs = nil;
-    for (NSArray *s in sp) for (NSArray *a in an) {
-        float dx = [s[1] floatValue] - [a[1] floatValue], dy = [s[2] floatValue] - [a[2] floatValue], dz = [s[3] floatValue] - [a[3] floatValue], d = dx*dx + dy*dy + dz*dz;
-        if (d < best) { best = d; bs = s; }
+    // v20.4: teleport to the landmark NEAREST TO YOU. The old "nearest generic spawn point" match was unreliable - this map only
+    // has 2-3 generic test spawn markers scene-wide (see POI diagnostics), not one per landmark.
+    V3 mp = GetPos(mt); float best = 1e30f; NSArray *ba = nil;
+    for (NSArray *a in an) {
+        float dx = [a[1] floatValue] - mp.x, dy = [a[2] floatValue] - mp.y, dz = [a[3] floatValue] - mp.z, d = dx*dx + dy*dy + dz*dz;
+        if (d < best) { best = d; ba = a; }
     }
-    V3 dest; NSString *msg;
-    if (bs) {
-        dest = (V3){ [bs[1] floatValue], [bs[2] floatValue] + 1.f, [bs[3] floatValue] };
-        msg = [NSString stringWithFormat:@"Teleported to %s - spawn point '%@' (%.0f m from the landmark, %lu landmark object(s))", label, bs[0], sqrtf(best), (unsigned long)an.count];
-    } else {
-        float cx = 0, cy = 0, cz = 0; for (NSArray *a in an) { cx += [a[1] floatValue]; cy += [a[2] floatValue]; cz += [a[3] floatValue]; }
-        float k = 1.f / an.count; dest = (V3){ cx * k, cy * k + 3.f, cz * k };
-        msg = [NSString stringWithFormat:@"Teleported to %s landmark (no spawn points found in this map, %lu landmark object(s))", label, (unsigned long)an.count];
-    }
+    V3 dest = { [ba[1] floatValue], [ba[2] floatValue] + 2.f, [ba[3] floatValue] };
     Push(mt); SetPos(mt, dest);
-    return msg;
+    return [NSString stringWithFormat:@"Teleported to %s (%lu landmark object(s) found - nearest one picked)", label, (unsigned long)an.count];
 }
 static NSString *POIDiag(void) {
     if (gVer != 656 || !IL2Ready()) return @"POI diagnostics: 6.5.6 only";
@@ -2970,7 +2971,6 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         if (gVer != 656) { [me setInfo:@"Akimbo is 6.5.6 only"]; return; }
         if (!MyPlayer()) { [me setInfo:@"Akimbo ON - starts once a mission is running"]; return; }
         AkimboTick(); [me setInfo:gAkMsg.length ? gAkMsg : @"Akimbo ON - hold a weapon"]; }];
-    [self action:@"Akimbo diagnostics (hold a weapon first - writes to the Log tab)" pg:0 act:^{ [me logStr:AkimboDiag()]; [me setInfo:@"Akimbo diagnostics done - see Log tab"]; }];
     [self slider:@"Weapon size (x scale, 0.1 - 20 - your weapons + the Akimbo copy)" pg:0 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
         gWScale = v; WeaponScaleTick();
         [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Weapon size x%.3g", v] : @"Weapon size set - applies once a mission is running"]; }];

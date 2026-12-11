@@ -1,4 +1,4 @@
-// ObjEditor v20.3 (v20.2 + Akimbo fix + Weapon size slider; v20.2 = Telekill rewrite, Akimbo, player teleports, POI teleports) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Offline single-player only.
+// ObjEditor v20.3 (v20.2 + Akimbo fix + Weapon size slider; v20.2 = Telekill rewrite, Akimbo, player teleports, POI teleports) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Online multi-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v20.3: (1) AKIMBO FIX. Your Akimbo diagnostics showed WeaponManager has no usable current-weapon field (so nothing could be cloned) and that the clone was being mirrored across your body, which lands on top of the
 //   original (it only looked bigger). Now: the held weapon is found as the ACTIVE BaseWeapon under your player (fallbacks: currentWeapon* fields, active slot weapon); the game's own weaponHolderLeft / weaponHolderRight

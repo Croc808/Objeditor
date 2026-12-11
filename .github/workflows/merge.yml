@@ -1,0 +1,26 @@
+name: Merge emotes into ObjEditor
+on:
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "Path of your menu source"
+        default: "Tweak.xm"
+        required: true
+permissions:
+  contents: write
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch and commit
+        env:
+          FILE: ${{ inputs.file }}
+        run: |
+          python3 patch_objeditor.py "$FILE"
+          EXT="${FILE##*.}"
+          mv "${FILE%.*}.patched.$EXT" "$FILE"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git commit -am "Add effects and emotes, remove skyboxes"
+          git push

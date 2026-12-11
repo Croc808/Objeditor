@@ -960,7 +960,8 @@ static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defi
 static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
-static void FastTick(void) { WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
+static void OEMoveTick(void);
+static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -2254,14 +2255,10 @@ static void PlayerScaleTick(void) {
 }
 
 // ---- Real sky pictures (oe_sky.h): the sky dome material's picture is swapped. SkyTick() is called from Enforce() below. ----
-#import "oe_sky.h"
-#import "oe_skydiag.h"
 #import "oe_photon.h"
 #import "oe_photon_host.h"
 
-// v19.6: persistent sky + fog (defined further down, next to SkySet)
-static void SkyPersistTick(void);
-
+static void OEEmoteTick(void);
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -2273,8 +2270,6 @@ static void Enforce(void) {
     InvisTick();
     FOVTick();
     StealTick();
-    SkyTick();
-    SkyPersistTick();   // v19.6: keeps the chosen sky's fog color on EVERY scene and re-swaps the sky picture when a new scene loads
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
     if (tick % 2 == 0) SilentAimTick();
@@ -2284,6 +2279,7 @@ static void Enforce(void) {
     if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
     PhotonHostTick();
+    OEEmoteTick();
 }
 
 static NSString *NewMsg(NSString *n, BOOL on) {
@@ -2302,71 +2298,6 @@ static NSString *NewMsg(NSString *n, BOOL on) {
     if (!MyPlayer()) return [n stringByAppendingString:@" ON - no player yet, start a mission"];
     if (gImmunBad && ([n hasPrefix:@"Anti-freeze"] || [n hasPrefix:@"Anti-snow"])) return [n stringByAppendingString:@" ON - but the watcher layout check failed"];
     return [n stringByAppendingString:@" ON"];
-}
-
-// Sky options. Day / Morning / Route 66 / Night swap the real sky picture on 6.5.6 (see oe_sky.h) and also set the matching flat color + fog.
-// v19.6: .c is the BOTTOM color of that sky picture. It is used as the fog color of EVERY scene while the option is on.
-static const struct { const char *n; Col c; } kSky[5] = {
-    { "Day  (your sky image)",      { 0.129f, 0.624f, 0.988f, 1 } },
-    { "Morning  (croc morning sky)",  { 0.498f, 0.580f, 0.631f, 1 } },
-    { "Route 66  (croc route 66 sky)", { 0.616f, 0.475f, 0.471f, 1 } },
-    { "Night  (croc v13 skybox)",   { 0.098f, 0.176f, 0.345f, 1 } },
-    { "Night horizon  (flat color)", { 0.145f, 0.235f, 0.439f, 1 } },
-};
-static const int kSkyKind[5] = { 0, 0, 0, 1, -1 };   // sky option -> picture kind used by SkyApply (-1 = flat color only)
-static BOOL gSkySaved; static int gOrigClear; static Col gOrigBg, gOrigFog;
-static void SkySave(void) {
-    if (gSkySaved) return; void *cam = MainCam(); if (!cam) return;
-    ICALL(gcf, "UnityEngine.Camera::get_clearFlags"); ICALL(gbg, "UnityEngine.Camera::INTERNAL_get_backgroundColor"); ICALL(gfog, "UnityEngine.RenderSettings::INTERNAL_get_fogColor");
-    if (gcf) gOrigClear = ((int (*)(void *))gcf)(cam);
-    if (gbg) ((void (*)(void *, Col *))gbg)(cam, &gOrigBg);
-    if (gfog) ((void (*)(Col *))gfog)(&gOrigFog);
-    gSkySaved = YES;
-}
-static void SkySet(int clear, Col bg, Col fog) {
-    void *cam = MainCam(); if (!cam) return;
-    ICALL(scf, "UnityEngine.Camera::set_clearFlags"); ICALL(sbg, "UnityEngine.Camera::INTERNAL_set_backgroundColor"); ICALL(sfog, "UnityEngine.RenderSettings::INTERNAL_set_fogColor");
-    if (scf) ((void (*)(void *, int))scf)(cam, clear);
-    if (sbg) ((void (*)(void *, Col *))sbg)(cam, &bg);
-    if (sfog) ((void (*)(Col *))sfog)(&fog);
-}
-
-// ---- v19.6: PERSISTENT sky + fog. gSkyOpt = the active option (0..4) or -1 for the game's own look.
-//   * every tick (0.1 s) the fog color is forced to the sky's bottom color, so ALL scenes (each level file has its own fog settings that
-//     the game loads on scene start) end up with the same fog color, not just the scene you were in when you tapped the option;
-//   * when MainCam() changes (= a new scene loaded) the scene's OWN camera clear-flags / background / fog are captured first (so
-//     "Default" can restore the real look of whichever scene you are in), then the flat color is set and the sky picture is swapped again
-//     (retried every 0.8 s, up to 6 times, while the new scene finishes building its sky dome). ----
-static int gSkyOpt = -1; static void *gSkyCamSeen; static CFAbsoluteTime gSkyCamAt; static int gSkyTries;
-static void SkyFogNow(void) {
-    if (gSkyOpt < 0) return;
-    ICALL(sfog, "UnityEngine.RenderSettings::INTERNAL_set_fogColor"); if (!sfog) return;
-    Col c = kSky[gSkyOpt].c; ((void (*)(Col *))sfog)(&c);
-}
-static void SkyPersistTick(void) {
-    if (gSkyOpt < 0) return;
-    void *cam = MainCam(); if (!cam) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (cam != gSkyCamSeen) {   // new scene / new camera
-        gSkyCamSeen = cam; gSkyCamAt = now; gSkyTries = 6;
-        ICALL(gcf, "UnityEngine.Camera::get_clearFlags"); ICALL(gbg, "UnityEngine.Camera::INTERNAL_get_backgroundColor"); ICALL(gfog, "UnityEngine.RenderSettings::INTERNAL_get_fogColor");
-        if (gcf) gOrigClear = ((int (*)(void *))gcf)(cam);
-        if (gbg) ((void (*)(void *, Col *))gbg)(cam, &gOrigBg);
-        Col f = {0};
-        if (gfog) {
-            ((void (*)(Col *))gfog)(&f);
-            Col m = kSky[gSkyOpt].c;   // don't "capture" our own color as the scene's original
-            if (fabsf(f.r - m.r) + fabsf(f.g - m.g) + fabsf(f.b - m.b) > 0.01f) gOrigFog = f;
-        }
-        gSkySaved = YES;
-        SkySet(2, kSky[gSkyOpt].c, kSky[gSkyOpt].c);
-    }
-    SkyFogNow();
-    if (gSkyTries > 0 && kSkyKind[gSkyOpt] >= 0 && now - gSkyCamAt > 0.8) {
-        gSkyCamAt = now; gSkyTries--;
-        NSString *why = nil; gSkyVerbose = NO; gSkyKind = kSkyKind[gSkyOpt];
-        if (SkyApply(gSkyKind, &why)) gSkyTries = 0;
-    }
 }
 
 static void *gCollider; static BOOL gColOn = YES;
@@ -2863,13 +2794,194 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     if (which == 2 && !gDriftBtn) gDriftBtn = MakeFloat(kImgDrift, BTN_DRIFT_FX, BTN_DRIFT_FY, BTN_DRIFT_FR, @selector(driftDown), @selector(driftUp));
 }
 
+// oe_emotes.h - emotes (local) + fire / toxic / ice on YOUR player (others see them through the game's AddWeaponEffectRPC). 6.5.6 only.
+static const char *kEmotes[] = { "Pushups","Sleep","Aggro","Knock","wave","praise","HeadBang","Floating","Lay","Dead_Lay",
+  "Dead","Death","death_Burn","dead_Burn","death_Choke","dead_Choke","death_Freeze","dead_Freeze","death_Headshot","dead_Headshot",
+  "downed","downedDead","downedDeath","standUp","Wake_Up","dropRoll","dropDown","Respawn","Falling","Jumping","Landing",
+  "Hit_By_Car_Big","Hit_By_Car_Little","Idle","Walk","Slow_Walk","walkcasual","run","strafe","StrafeL","StrafeR","Backwards",
+  "ladderUp","ladderIdle","ladderDown","swimIdle","swimRun","moto_idle","moto_lift","explore_demo","female_explore_demo",
+  "female_walk","female_run","bodyidle","bodywalk" };
+#define NEMOTE ((int)(sizeof kEmotes / sizeof *kEmotes))
+static int gEmote = -1;
+static void *AnimM(const char *cls, const char *m, int n) { return MethodOn("UnityEngine", "UnityEngine", cls, m, n); }
+static void *FindClip(const char *name) {
+    void *ty = TypeObj("UnityEngine", "UnityEngine", "AnimationClip"), *a[1] = { ty };
+    void *arr = ty ? Inv(AnimM("Resources", "FindObjectsOfTypeAll", 1), NULL, a) : NULL; long long n = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n > 20000) return NULL;
+    for (long long i = 0; i < n; i++) { void *c = ArrAt(arr, i); if (c && [NameOf(c) isEqualToString:@(name)]) return c; }
+    return NULL;
+}
+// play = YES starts the clip on layer 10 (above the game's own walk/idle), NO stops it. Returns how many Animation components took it.
+static int EmoteApplyTo(void *p, int e, BOOL play) {
+    if (!p || !IL2Ready() || e < 0) return 0;
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Animation", &arr);
+    void *str = gIL2.string_new(kEmotes[e]), *a1[1] = { str }; int done = 0;
+    for (long long i = 0; i < n && arr; i++) {
+        void *an = ArrAt(arr, i); if (!SafeObj(an)) continue;
+        if (!play) { Inv(AnimM("Animation", "Stop", 1), an, a1); continue; }
+        void *st = Inv(AnimM("Animation", "get_Item", 1), an, a1);
+        if (!st) { void *clip = FindClip(kEmotes[e]); if (!clip) continue; void *a2[2] = { clip, str };
+            Inv(AnimM("Animation", "AddClip", 2), an, a2); st = Inv(AnimM("Animation", "get_Item", 1), an, a1); }
+        if (!st) continue;
+        int layer = 10, loop = 2; void *l[1] = { &layer }, *w[1] = { &loop };
+        Inv(AnimM("AnimationState", "set_layer", 1), st, l); Inv(AnimM("AnimationState", "set_wrapMode", 1), st, w);
+        Inv(AnimM("Animation", "CrossFade", 1), an, a1); done++;
+    }
+    return done;
+}
+
+static int EmoteApply(int e, BOOL play) { return EmoteApplyTo(MyPlayer(), e, play); }
+
+// ---- Effects. EffectType: Freeze 1, Fire 3, Toxic 5 ----
+static const struct { const char *label, *field; int type; } kFx[3] = {
+  { "On fire", "fireEffectPrefab", 3 }, { "Green toxic", "toxicEffectPrefab", 5 }, { "Frozen in ice", "freezeEffectPrefab", 1 } };
+static BOOL gFx[3]; static void *gFxGO[3], *gFxK[3], *gFxOwner; static CFAbsoluteTime gFxSent[3];
+static int gRpcPick; static NSString *gRpcMsg = @"not sent yet";
+
+static void *BoxNum(const char *cls, const char *txt) {   // Int32.Parse / Single.Parse return an already boxed value
+    void *k = gIL2.class_from_name(gX.get_corlib(), "System", cls), *a[1] = { gIL2.string_new(txt) };
+    return k ? Inv(IL2FindMethod(k, "Parse", 1), NULL, a) : NULL;
+}
+// Sends AddWeaponEffectRPC(type, damageType 0, duration 3 s, POWER 0 = no damage, killer -1) to OTHERS only.
+static void FxSend(int type) {
+    if (!IL2XReady()) { gRpcMsg = @"reflection exports missing"; return; }
+    void *p = MyPlayer(); if (!p) return;
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "PhotonView", &arr);
+    if (!n) n = CompsInChildren(GetTransform(p), "Assembly-CSharp-firstpass", "", "PhotonView", &arr);
+    if (!n) { gRpcMsg = @"no PhotonView on your player"; return; }
+    void *pv = ArrAt(arr, 0), *it = NULL, *m, *found[8]; int c = 0;
+    void *k = gIL2.object_get_class(pv);
+    while ((m = gIL2.class_get_methods(k, &it)) && c < 8) {   // RPC's name is scrambled: match (string, enum, object[])
+        if (gIL2.method_get_param_count(m) != 3) continue;
+        if (gIL2.type_get_type(gX.method_get_param(m, 0)) == 14 && gIL2.type_get_type(gX.method_get_param(m, 1)) == 17 &&
+            gIL2.type_get_type(gX.method_get_param(m, 2)) == 29) found[c++] = m;
+    }
+    if (!c) { gRpcMsg = @"RPC method not found"; return; }
+    void *objK = gIL2.class_from_name(gX.get_corlib(), "System", "Object");
+    void *args = gX.array_new(objK, 5); if (!args) return;
+    char t[8]; snprintf(t, sizeof t, "%d", type);
+    void **el = (void **)((char *)args + 0x20);
+    el[0] = BoxNum("Int32", t); el[1] = BoxNum("Int32", "0"); el[2] = BoxNum("Single", "3");
+    el[3] = BoxNum("Single", "0"); el[4] = BoxNum("Int32", "-1");
+    int others = 1; void *a[3] = { gIL2.string_new("AddWeaponEffectRPC"), &others, args }, *exc = NULL;
+    gIL2.runtime_invoke(found[gRpcPick % c], pv, a, &exc);
+    gRpcMsg = [NSString stringWithFormat:@"method %d of %d %@", gRpcPick % c + 1, c, exc ? @"threw an error" : @"called"];
+}
+static void FxClear(int i) {
+    void *k = NULL;
+    if (gFxGO[i] && gFxOwner == MyPlayer() && SafeRead(gFxGO[i], &k, 8) && k == gFxK[i]) ObjDestroy(gFxGO[i]);
+    gFxGO[i] = NULL;
+}
+// Your own screen: spawn only the particle prefab and strip its scripts, so no damage and no control lock.
+static void FxSpawn(int i, void *p) {
+    void *arr = NULL, *w = NULL, *prefab = NULL;
+    if (CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "WeaponEffectWatcher", &arr)) w = ArrAt(arr, 0);
+    if (!w) w = FindWatcher(p);
+    if (!w) return;
+    for (NSArray *f in FieldList(w)) if (!strcmp([f[0] UTF8String], kFx[i].field)) SafeRead((char *)w + [f[2] intValue], &prefab, 8);
+    ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle");
+    if (!prefab || !inst) return;
+    void *pt = GetTransform(p); V3 pos = GetPos(pt); Q4 q = GetRot(pt);
+    void *go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &q); if (!go) return;
+    void *t = GOTransform(go), *sc = NULL;
+    long long n = CompsInChildren(t, "UnityEngine", "UnityEngine", "MonoBehaviour", &sc);
+    for (long long j = 0; j < n && sc; j++) ObjDestroyNow(ArrAt(sc, j));
+    TSetParent(t, pt, YES);
+    gFxGO[i] = go; SafeRead(go, &gFxK[i], 8);
+}
+// ---- Keep prison clips loaded after you leave the prison map (until the game restarts) ----
+static void KeepClips(void) {
+    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - last < 10) return; last = now;
+    for (int i = 0; i < 4; i++) {   // Pushups, Sleep, Aggro, Knock
+        void *c = FindClip(kEmotes[i]); int keep = 32; void *a[1] = { &keep };   // DontUnloadUnusedAsset
+        if (c) Inv(AnimM("Object", "set_hideFlags", 1), c, a);
+    }
+}
+// ---- Friends with this mod: the emote number travels in your name as an invisible tag [FE00nn][-] ----
+static BOOL gShare;
+// Every nickname string on a player: on the player, its PlayerNick, and its props object.
+static void EachNick(void *pb, void (^fn)(void **slot, NSString *val)) {
+    if (!SafeObj(pb)) return;
+    NSMutableArray *objs = [NSMutableArray arrayWithObject:[NSValue valueWithPointer:pb]];
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(pb), "Assembly-CSharp", "", "PlayerNick", &arr);
+    for (long long i = 0; i < n && arr; i++) [objs addObject:[NSValue valueWithPointer:ArrAt(arr, i)]];
+    for (NSArray *f in FieldList(pb)) {
+        void *o = NULL;
+        if (strcasestr([f[0] UTF8String], "props") && SafeRead((char *)pb + [f[2] intValue], &o, 8) && SafeObj(o)) [objs addObject:[NSValue valueWithPointer:o]];
+    }
+    for (NSValue *v in objs) {
+        void *o = v.pointerValue; if (!SafeObj(o)) continue;
+        for (NSArray *f in FieldList(o)) {
+            if ([f[1] intValue] != 14 || !strcasestr([f[0] UTF8String], "nick")) continue;
+            void **slot = (void **)((char *)o + [f[2] intValue]), *s = NULL;
+            if (!SafeRead(slot, &s, 8)) continue;
+            NSString *val = ReadMStr(s); if (val.length) fn(slot, val);
+        }
+    }
+}
+static NSRegularExpression *TagRe(void) {
+    return [NSRegularExpression regularExpressionWithPattern:@"\\[FE00([0-9A-F]{2})\\]\\[-\\]" options:0 error:nil];
+}
+static void SendTag(int e) {
+    EachNick(MyPlayer(), ^(void **slot, NSString *val) {
+        NSString *base = [TagRe() stringByReplacingMatchesInString:val options:0 range:NSMakeRange(0, val.length) withTemplate:@""];
+        NSString *want = e >= 0 ? [base stringByAppendingFormat:@"[FE00%02X][-]", e] : base;
+        if (![want isEqualToString:val]) *slot = gIL2.string_new(want.UTF8String);
+    });
+    IL2BroadcastName();
+}
+static void WatchFriends(void) {
+    static NSMutableDictionary *playing; if (!playing) playing = [NSMutableDictionary dictionary];
+    void *live[TK_MAX]; int n = gShare ? LivePlayers(live, TK_MAX) : 0;
+    for (int i = 0; i < n; i++) {
+        __block int e = -1;
+        EachNick(live[i], ^(void **slot, NSString *val) {
+            NSTextCheckingResult *m = [TagRe() firstMatchInString:val options:0 range:NSMakeRange(0, val.length)];
+            unsigned x = 0;
+            if (m && [[NSScanner scannerWithString:[val substringWithRange:[m rangeAtIndex:1]]] scanHexInt:&x] && (int)x < NEMOTE) e = (int)x;
+        });
+        NSValue *key = [NSValue valueWithPointer:live[i]]; NSNumber *old = playing[key];
+        if (old && old.intValue != e) { EmoteApplyTo(live[i], old.intValue, NO); [playing removeObjectForKey:key]; }
+        if (e >= 0) { EmoteApplyTo(live[i], e, YES); playing[key] = @(e); }
+    }
+}
+// ---- Movement emotes: everyone sees these, because position and rotation sync ----
+static const char *kMoves[] = { "Spin", "Hop", "Dance" };
+static int gMove = -1; static float gMoveT, gMoveY; static Q4 gMoveQ; static void *gMoveP;
+static void OEMoveTick(void) {   // 20 ms
+    if (gMove < 0) { gMoveP = NULL; return; }
+    void *p = MyPlayer(); void *t = p ? GetTransform(p) : NULL; if (!t) return;
+    if (p != gMoveP) { gMoveP = p; gMoveT = 0; gMoveY = GetPos(t).y; gMoveQ = GetRot(t); }
+    gMoveT += 0.02f;
+    if (gMove != 1) SetRot(t, QMul(QAxis(1, gMove == 0 ? gMoveT * 540.f : 60.f * sinf(gMoveT * 6.f)), gMoveQ));
+    if (gMove != 0) { V3 v = GetPos(t); v.y = gMoveY + 0.6f * fabsf(sinf(gMoveT * 6.f)); SetPos(t, v); }
+}
+
+static void OEEmoteTick(void) {   // 0.1 s
+    if (gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) return;
+    if (p != gFxOwner) { memset(gFxGO, 0, sizeof gFxGO); gFxOwner = p; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    for (int i = 0; i < 3; i++) {
+        if (!gFx[i]) { if (gFxGO[i]) FxClear(i); continue; }
+        if (!gFxGO[i]) FxSpawn(i, p);
+        if (now - gFxSent[i] > 3.1) { gFxSent[i] = now; FxSend(kFx[i].type); }
+    }
+    static CFAbsoluteTime last;
+    KeepClips();
+    static CFAbsoluteTime sent;
+    if (gShare && gEmote >= 0 && now - sent > 3) { sent = now; SendTag(gEmote); }
+    if (now - last > 0.5) { last = now; if (gEmote >= 0) EmoteApply(gEmote, YES); WatchFriends(); }
+}
+
 #define NPAGES 8
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
     UIView *_plView, *_poiView; CGFloat _plTop, _poiH; NSArray *_plData;   // v20.2: player list + POI block on the Edit tab
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
-    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_skyChecks, *_logLabels, *_themeChecks;
+    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, **_logLabels, *_themeChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;
@@ -2900,7 +3012,7 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
     _step = 0.5f; _scrolls = [NSMutableArray array]; _tracks = [NSMutableArray array]; _thumbs = [NSMutableArray array]; _tabs = [NSMutableArray array];
     _boxes = [NSMutableArray array]; _texts = [NSMutableArray array]; _checks = [NSMutableArray array]; _sliders = [NSMutableArray array];
     _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _hTf = [NSMutableArray array];
-    _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _skyChecks = [NSMutableArray array]; _logLabels = [NSMutableArray array];
+    _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _logLabels = [NSMutableArray array];
     _themeChecks = [NSMutableArray array];
     self.layer.cornerRadius = 12; self.clipsToBounds = YES;
     CGFloat W = f.size.width, H = f.size.height, th = 26, sw = MIN(54, MAX(42, W * 0.1));
@@ -3103,21 +3215,33 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
         OESldRow *r = [self slider:cn[i] pg:3 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:100.f act:^(float v) { [me colChanged]; }];
         [_colRows addObject:r];
     }
-    // ==== World tab (pg:4) ====
-    [self note:@"SKY + FOG: pick one option. The sky picture is swapped in and the fog color of EVERY scene (all levels) is set to that sky's bottom color. It stays on when a new map loads. Tap 'Default' to go back to each scene's own sky and fog." pg:4];
-    {
-        OEBtn *b0 = [self check:@"Default sky + fog (the game's own, every scene)" pg:4 on:YES act:^(BOOL on) {
-            for (int j = 1; j < 6; j++) { OEBtn *o = me->_skyChecks[j]; o.selected = NO; [me styleCheck:o]; }
-            OEBtn *d = me->_skyChecks[0]; d.selected = YES; [me styleCheck:d]; [me skyReset]; }];
-        [_skyChecks addObject:b0];
+    // ==== World tab (pg:4): effects + emotes ====
+    [self note:@"EFFECTS: shown on you, and sent to other players with 0 damage. MOVES: everyone sees them. EMOTES: you, plus friends with this mod if sharing is on. For prison emotes, visit the prison map once per game launch." pg:4];
+    for (int i = 0; i < 3; i++)
+        [self check:@(kFx[i].label) pg:4 on:NO act:^(BOOL on) {
+            gFx[i] = on; gFxSent[i] = 0; if (!on) FxClear(i);
+            [me setInfo:[NSString stringWithFormat:@"%s %@", kFx[i].label, on ? @"ON" : @"OFF (gone for others within 3 s)"]]; }];
+    [self action:@"Others can't see effects? Try next RPC method" pg:4 act:^{
+        gRpcPick++; memset(gFxSent, 0, sizeof gFxSent); [me setInfo:[NSString stringWithFormat:@"Now using RPC choice %d (last: %@)", gRpcPick + 1, gRpcMsg]]; }];
+    [self action:@"Effect send status" pg:4 act:^{ [me logStr:gRpcMsg]; [me setInfo:gRpcMsg]; }];
+    [self check:@"Share emotes with mod friends (adds a hidden tag to your name)" pg:4 on:NO act:^(BOOL on) {
+        gShare = on; SendTag(on ? gEmote : -1); [me setInfo:on ? @"Sharing ON (friends need it on too)" : @"Sharing OFF"]; }];
+    NSMutableArray *moveBtns = [NSMutableArray array];
+    for (int i = 0; i < 3; i++)
+        [moveBtns addObject:[self check:[@"Move (everyone sees): " stringByAppendingString:@(kMoves[i])] pg:4 on:NO act:^(BOOL on) {
+            for (int j = 0; j < 3; j++) if (j != i) { OEBtn *o = moveBtns[j]; o.selected = NO; [me styleCheck:o]; }
+            gMove = on ? i : -1; gMoveP = NULL; }]];
+    NSMutableArray *emoteBtns = [NSMutableArray array];
+    for (int i = 0; i < NEMOTE; i++) {
+        OEBtn *b = [self check:[@"Emote: " stringByAppendingString:@(kEmotes[i])] pg:4 on:NO act:^(BOOL on) {
+            if (gEmote >= 0) EmoteApply(gEmote, NO);
+            for (int j = 0; j < (int)emoteBtns.count; j++) if (j != i) { OEBtn *o = emoteBtns[j]; o.selected = NO; [me styleCheck:o]; }
+            gEmote = on ? i : -1;
+            if (gShare) SendTag(gEmote);
+            int n = on ? EmoteApply(i, YES) : 0;
+            [me setInfo:!on ? @"Emote OFF" : (n ? [NSString stringWithFormat:@"Playing %s", kEmotes[i]] : @"Clip not loaded here or not compatible with your model")]; }];
+        [emoteBtns addObject:b];
     }
-    for (int i = 0; i < 5; i++) {
-        OEBtn *b = [self check:[NSString stringWithFormat:@"%s + fog on all scenes", kSky[i].n] pg:4 on:NO act:^(BOOL on) {
-            for (int j = 0; j < 6; j++) if (j != i + 1) { OEBtn *o = me->_skyChecks[j]; o.selected = NO; [me styleCheck:o]; }
-            if (on) [me sky:i]; else { OEBtn *d = me->_skyChecks[0]; d.selected = YES; [me styleCheck:d]; [me skyReset]; } }];
-        [_skyChecks addObject:b];
-    }
-    [self action:@"Sky diagnostics (writes every step to the Log tab)" pg:4 act:^{ SkyDiagnose(); [me flushSkyLog]; [me setInfo:@"Sky diagnostics done - see Log tab"]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:4 act:^{ [me saveSlot:i]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:4 act:^{ [me loadSlot:i]; }];
     // ==== Settings (pg:5): theme picker + custom hex + close ====
@@ -3191,12 +3315,6 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
 // v20.2: writes a long string into the Log tab in 60-character lines.
 - (void)logStr:(NSString *)s {
     for (NSUInteger i = 0; i < s.length; i += 60) [self addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES];
-}
-// Moves the sky code's step-by-step diagnostics (SkyD in oe_sky.h) into the Log tab.
-- (void)flushSkyLog {
-    NSArray *lines = [gSkyLog copy]; [gSkyLog removeAllObjects]; gSkyVerbose = NO;
-    for (NSString *s in lines) for (NSUInteger i = 0; i < s.length; i += 60)
-        [self addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES];
 }
 - (void)clearLog {
     for (UILabel *l in _logLabels) [l removeFromSuperview];
@@ -3534,33 +3652,6 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
 - (void)setUnlock:(BOOL)on {
     gUnlock = on; if (on) UnlockTick();
     [self setInfo:on ? (gVer == 441 ? @"Unlock all ON (experimental) - reopen the shop/arsenal to check" : @"Unlock all is 4.4.1 only") : @"Unlock all OFF"];
-}
-// v19.6: i: 0 Day, 1 Morning, 2 Route 66, 3 Night (these four swap the real sky picture), 4 Night horizon (flat color + fog only).
-// The option becomes PERSISTENT (gSkyOpt): fog color of every scene = this sky's bottom color, picture re-swapped on every new scene.
-- (void)sky:(int)i {
-    if (!MainCam()) { [self setInfo:@"No camera yet - load into a map first"]; return; }
-    if (gSkyOpt < 0) gSkySaved = NO;   // coming from the game's own look: capture THIS scene's original sky/fog first
-    SkySave(); if (!gSkySaved) { [self setInfo:@"No camera yet - load into a map first"]; return; }
-    gSkyOpt = i; gSkyCamSeen = MainCam(); gSkyCamAt = CFAbsoluteTimeGetCurrent(); gSkyTries = 0;
-    SkySet(2, kSky[i].c, kSky[i].c); SkyFogNow();
-    gSkyVerbose = YES;
-    if (kSkyKind[i] >= 0) {
-        NSString *why = nil; gSkyKind = kSkyKind[i];
-        BOOL ok = SkyApply(gSkyKind, &why);
-        [self flushSkyLog];
-        if (!ok) gSkyTries = 6;   // keep retrying in the background
-        [self setInfo:ok ? [NSString stringWithFormat:@"Sky: %s - picture swapped in, fog of ALL scenes = its bottom color", kSky[i].n]
-                         : [NSString stringWithFormat:@"Sky: %s - fog set on all scenes, picture not swapped yet (retrying): %@", kSky[i].n, why ?: @"unknown"]];
-        return;
-    }
-    SkyRestore(); [self flushSkyLog];
-    [self setInfo:[NSString stringWithFormat:@"Sky: %s (flat color + fog on all scenes)", kSky[i].n]];
-}
-- (void)skyReset {
-    gSkyOpt = -1; gSkyTries = 0; gSkyCamSeen = NULL;
-    gSkyVerbose = YES; SkyRestore(); [self flushSkyLog];
-    if (!gSkySaved) { [self setInfo:@"Sky restored to the game's own picture"]; return; }
-    SkySet(gOrigClear, gOrigBg, gOrigFog); [self setInfo:@"Sky and fog restored to this scene's own look (other scenes use their own again)"];
 }
 - (void)tpEnemy {
     void *me = MyPlayer(); if (!me) { [self setInfo:@"No player found (start a mission first)"]; return; }

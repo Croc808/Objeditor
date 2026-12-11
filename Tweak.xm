@@ -2981,7 +2981,7 @@ static void OEEmoteTick(void) {   // 0.1 s
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
     UIView *_plView, *_poiView; CGFloat _plTop, _poiH; NSArray *_plData;   // v20.2: player list + POI block on the Edit tab
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
-    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, **_logLabels, *_themeChecks;
+    NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_logLabels, *_themeChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
 }
 + (instancetype)shared;

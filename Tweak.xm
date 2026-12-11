@@ -1,3 +1,7 @@
+// v21.1 UI REDESIGN: (1) whole menu restyled - glowing header + accent line, gradient tab pill, card rows with an accent edge, glow switches, thicker glow sliders with detent ticks,
+//   section headers, spring/flash press feel, page reveal animation. All 14 themes + custom hex still drive every colour (accent / box / text / bg are read live, animated themes included).
+//   (2) SAVED SETTINGS: every toggle, slider value, the last open tab and the panel position are saved and re-applied automatically a moment after the mod starts (no need to open the menu).
+//   (3) The Hitbox tab is now the Voxel tab.
 // ObjEditor v20.3 (v20.2 + Akimbo fix + Weapon size slider; v20.2 = Telekill rewrite, Akimbo, player teleports, POI teleports) - in-game editor for Unity 5.3 IL2CPP, BCW 4.4.1 ("qwe.qwe.sdd") and TWO 6.5.6 "standard" builds, arm64. Online multi-player only.
 // Open/close the menu by tapping the screen with THREE fingers at once.
 // v20.3: (1) AKIMBO FIX. Your Akimbo diagnostics showed WeaponManager has no usable current-weapon field (so nothing could be cloned) and that the clone was being mirrored across your body, which lands on top of the
@@ -2659,6 +2663,12 @@ static UIColor *cAccent(void) {
     }
 }
 static __attribute__((unused)) UIColor *cTitle(void) { UIColor *e = ThemeExt(7); return e ?: cAccent(); }
+// v21.1: blend two real (non-pattern) colours; falls back to `a`.
+static UIColor *OEMix(UIColor *a, UIColor *b, CGFloat t) {
+    CGFloat r1 = 0, g1 = 0, b1 = 0, a1 = 0, r2 = 0, g2 = 0, b2 = 0, a2 = 0;
+    if (![a getRed:&r1 green:&g1 blue:&b1 alpha:&a1] || ![b getRed:&r2 green:&g2 blue:&b2 alpha:&a2]) return a;
+    return [UIColor colorWithRed:r1 + (r2 - r1) * t green:g1 + (g2 - g1) * t blue:b1 + (b2 - b1) * t alpha:1];
+}
 static UIImage *ThumbImg(void) {
     static UIImage *im;
     if (!im) {
@@ -2726,63 +2736,94 @@ static NSString *OEClean(NSString *t) {
 - (BOOL)touchesShouldCancelInContentView:(UIView *)v { return YES; }   // buttons react instantly but scrolling still wins when you drag
 @end
 
+// ===== v21.1 UI PRIMITIVES (redesign) =====
+// Gradient-backed view (the selected-tab pill uses it).
+@interface OEGrad : UIView @end
+@implementation OEGrad
++ (Class)layerClass { return CAGradientLayer.class; }
+@end
+
+// Button used for every row / tab / small button. Press = spring squish + accent flash overlay (no alpha dip).
 @interface OEBtn : UIButton
 @property (nonatomic, copy) void (^act)(void);
-@property (nonatomic, strong) UIView *box, *knob;
+@property (nonatomic, copy) void (^onSet)(BOOL);        // v21.1: re-applies a saved toggle state at launch
+@property (nonatomic, strong) UIView *box, *knob, *bar, *hl;
 @property (nonatomic, strong) UILabel *mark, *lab;
+@property (nonatomic, copy) NSString *pkey;             // v21.1: persistence key (nil = not saved)
 @property (nonatomic) int kind;   // 0 = switch row, 1 = action row
 @end
 @implementation OEBtn
 - (void)fire { OETap(); if (self.act) self.act(); }
+- (UIView *)hlv {
+    if (!_hl) { _hl = [UIView new]; _hl.userInteractionEnabled = NO; _hl.alpha = 0; [self insertSubview:_hl atIndex:0]; [self setNeedsLayout]; }
+    return _hl;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (_hl) { _hl.frame = self.bounds; _hl.layer.cornerRadius = self.layer.cornerRadius; }
+}
 - (void)setHighlighted:(BOOL)h {
     [super setHighlighted:h];
-    [UIView animateWithDuration:h ? 0.1 : 0.35 delay:0 usingSpringWithDamping:h ? 1.0 : 0.55 initialSpringVelocity:0
+    UIView *v = [self hlv]; v.backgroundColor = [cAccent() colorWithAlphaComponent:0.22];
+    [UIView animateWithDuration:h ? 0.12 : 0.45 delay:0 usingSpringWithDamping:h ? 1.0 : 0.55 initialSpringVelocity:0
         options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.transform = h ? CGAffineTransformMakeScale(0.965, 0.965) : CGAffineTransformIdentity;
-        self.alpha = h ? 0.88 : 1; } completion:nil];
+        self.transform = h ? CGAffineTransformMakeScale(0.97, 0.97) : CGAffineTransformIdentity;
+        v.alpha = h ? 1 : 0; } completion:nil];
 }
 @end
 
-// Slider track: tap anywhere to jump, drag to scrub, knob grows while held. Locks the parent scroll views while touched.
+// Slider track: tap anywhere to jump, drag to scrub, knob grows while held, soft detent ticks while dragging. Locks the parent scroll views while touched.
+#define TRK_K 22.0
 @interface OETrack : UIView
 @property (nonatomic) CGFloat pos;
 @property (nonatomic, copy) void (^onChange)(CGFloat);
 @property (nonatomic, strong) UIView *rail, *fill, *knob;
 - (void)setPos:(CGFloat)p animated:(BOOL)a;
 - (void)restyle;
+- (void)tint:(UIColor *)c;
 @end
-@implementation OETrack
+@implementation OETrack { int _lastStep; }
 - (instancetype)initWithFrame:(CGRect)f {
     if (!(self = [super initWithFrame:f])) return nil;
-    _rail = [UIView new]; _fill = [UIView new]; _knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 18, 18)];
-    _rail.layer.cornerRadius = 2; _fill.layer.cornerRadius = 2; _knob.layer.cornerRadius = 9; _knob.backgroundColor = UIColor.whiteColor;
-    _knob.layer.shadowColor = UIColor.blackColor.CGColor; _knob.layer.shadowOpacity = 0.35; _knob.layer.shadowRadius = 3; _knob.layer.shadowOffset = CGSizeMake(0, 1);
+    _rail = [UIView new]; _fill = [UIView new]; _knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, TRK_K, TRK_K)];
+    _rail.layer.cornerRadius = 3; _fill.layer.cornerRadius = 3;
+    _fill.layer.shadowOpacity = 0.55; _fill.layer.shadowRadius = 5; _fill.layer.shadowOffset = CGSizeZero;
+    _knob.layer.cornerRadius = TRK_K / 2; _knob.backgroundColor = UIColor.whiteColor; _knob.layer.borderWidth = 3.5;
+    _knob.layer.shadowColor = UIColor.blackColor.CGColor; _knob.layer.shadowOpacity = 0.4; _knob.layer.shadowRadius = 4; _knob.layer.shadowOffset = CGSizeMake(0, 2);
+    _knob.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_knob.bounds].CGPath;
     [self addSubview:_rail]; [self addSubview:_fill]; [self addSubview:_knob];
     return self;
 }
 - (void)place {
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, x = _pos * MAX(w - 18, 0);
-    _knob.center = CGPointMake(9 + x, h / 2); _fill.frame = CGRectMake(0, h / 2 - 2, 9 + x, 4);
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, x = _pos * MAX(w - TRK_K, 0);
+    _knob.center = CGPointMake(TRK_K / 2 + x, h / 2); _fill.frame = CGRectMake(0, h / 2 - 3, TRK_K / 2 + x, 6);
+    _fill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_fill.bounds cornerRadius:3].CGPath;
 }
-- (void)layoutSubviews { [super layoutSubviews]; _rail.frame = CGRectMake(0, self.bounds.size.height / 2 - 2, self.bounds.size.width, 4); [self place]; }
+- (void)layoutSubviews { [super layoutSubviews]; _rail.frame = CGRectMake(0, self.bounds.size.height / 2 - 3, self.bounds.size.width, 6); [self place]; }
 - (void)setPos:(CGFloat)p animated:(BOOL)a {
     _pos = MIN(MAX(p, 0), 1);
-    if (a) [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{ [self place]; } completion:nil];
+    if (a) [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{ [self place]; } completion:nil];
     else [self place];
 }
-- (void)restyle { _rail.backgroundColor = cThumb(); _fill.backgroundColor = cAccent(); }
-- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e { return CGRectContainsPoint(CGRectInset(self.bounds, -6, -8), p); }
-- (CGFloat)posFor:(UITouch *)t { CGFloat w = self.bounds.size.width - 18; return w > 0 ? MIN(MAX(([t locationInView:self].x - 9) / w, 0), 1) : 0; }
+- (void)tint:(UIColor *)c { _fill.backgroundColor = c; _fill.layer.shadowColor = c.CGColor; _knob.layer.borderColor = c.CGColor; }
+- (void)restyle { _rail.backgroundColor = cThumb(); [self tint:cAccent()]; }
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e { return CGRectContainsPoint(CGRectInset(self.bounds, -6, -10), p); }
+- (CGFloat)posFor:(UITouch *)t { CGFloat w = self.bounds.size.width - TRK_K; return w > 0 ? MIN(MAX(([t locationInView:self].x - TRK_K / 2) / w, 0), 1) : 0; }
 - (void)lock:(BOOL)l { for (UIView *v = self.superview; v; v = v.superview) if ([v isKindOfClass:UIScrollView.class]) ((UIScrollView *)v).scrollEnabled = !l; }
 - (void)grow:(BOOL)g {
-    [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.6 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-        animations:^{ self->_knob.transform = g ? CGAffineTransformMakeScale(1.3, 1.3) : CGAffineTransformIdentity; } completion:nil];
+    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.55 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+        animations:^{ self->_knob.transform = g ? CGAffineTransformMakeScale(1.28, 1.28) : CGAffineTransformIdentity; } completion:nil];
 }
 - (void)touchesBegan:(NSSet *)ts withEvent:(UIEvent *)e {
     [self lock:YES]; OETick(); [self grow:YES];
-    [self setPos:[self posFor:ts.anyObject] animated:YES]; if (self.onChange) self.onChange(_pos);
+    CGFloat p = [self posFor:ts.anyObject]; _lastStep = (int)(p * 24);
+    [self setPos:p animated:YES]; if (self.onChange) self.onChange(_pos);
 }
-- (void)touchesMoved:(NSSet *)ts withEvent:(UIEvent *)e { [self setPos:[self posFor:ts.anyObject] animated:NO]; if (self.onChange) self.onChange(_pos); }
+- (void)touchesMoved:(NSSet *)ts withEvent:(UIEvent *)e {
+    [self setPos:[self posFor:ts.anyObject] animated:NO];
+    int st = (int)(_pos * 24); if (st != _lastStep) { _lastStep = st; OETick(); }
+    if (self.onChange) self.onChange(_pos);
+}
 - (void)touchesEnded:(NSSet *)ts withEvent:(UIEvent *)e { [self lock:NO]; [self grow:NO]; }
 - (void)touchesCancelled:(NSSet *)ts withEvent:(UIEvent *)e { [self lock:NO]; [self grow:NO]; }
 @end
@@ -2793,6 +2834,7 @@ static NSString *OEClean(NSString *t) {
 @property (nonatomic, strong) UILabel *titleLab;
 @property (nonatomic, strong) UITextField *tf; @property (nonatomic, strong) OEBtn *rs;
 @property (nonatomic) float def, tmax, lo, hi, cur; @property (nonatomic) BOOL logm; @property (nonatomic, copy) void (^act)(float);
+@property (nonatomic, copy) void (^persist)(float);   // v21.1: saves the value for next launch
 - (void)setV:(float)v fire:(BOOL)f;
 - (void)restyle;
 @end
@@ -2805,34 +2847,37 @@ static NSString *OEClean(NSString *t) {
 }
 - (instancetype)initWithFrame:(CGRect)f min:(float)mn max:(float)mx def:(float)d tmax:(float)tm log:(BOOL)lg act:(void (^)(float))a {
     if (!(self = [super initWithFrame:f])) return nil;
-    self.def = d; self.tmax = tm; self.act = a; self.lo = mn; self.hi = mx; self.logm = lg; self.layer.cornerRadius = 12;
+    self.def = d; self.tmax = tm; self.act = a; self.lo = mn; self.hi = mx; self.logm = lg;
+    self.layer.cornerRadius = 14; self.layer.cornerCurve = kCACornerCurveContinuous; self.layer.borderWidth = 1;
     CGFloat w = f.size.width;
     self.s = [UISlider new]; [self.s setThumbImage:ThumbImg() forState:UIControlStateNormal];
-    self.titleLab = [[UILabel alloc] initWithFrame:CGRectMake(14, 6, w - 112, 18)];
-    self.titleLab.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; self.titleLab.adjustsFontSizeToFitWidth = YES; self.titleLab.minimumScaleFactor = 0.7;
-    self.tf = [[UITextField alloc] initWithFrame:CGRectMake(w - 96, 5, 56, 22)];
-    self.tf.textAlignment = NSTextAlignmentCenter; self.tf.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
-    self.tf.layer.cornerRadius = 8; self.tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; self.tf.returnKeyType = UIReturnKeyDone; self.tf.delegate = self;
-    self.rs = [OEBtn buttonWithType:UIButtonTypeCustom]; self.rs.frame = CGRectMake(w - 34, 5, 22, 22); self.rs.layer.cornerRadius = 11;
-    [self.rs setTitle:@"\u21BA" forState:UIControlStateNormal]; self.rs.titleLabel.font = [UIFont systemFontOfSize:13];
+    self.titleLab = [[UILabel alloc] initWithFrame:CGRectMake(18, 9, w - 130, 18)];
+    self.titleLab.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold]; self.titleLab.adjustsFontSizeToFitWidth = YES; self.titleLab.minimumScaleFactor = 0.7;
+    self.tf = [[UITextField alloc] initWithFrame:CGRectMake(w - 106, 7, 60, 24)];
+    self.tf.textAlignment = NSTextAlignmentCenter; self.tf.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    self.tf.layer.cornerRadius = 9; self.tf.layer.borderWidth = 1; self.tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; self.tf.returnKeyType = UIReturnKeyDone; self.tf.delegate = self;
+    self.rs = [OEBtn buttonWithType:UIButtonTypeCustom]; self.rs.frame = CGRectMake(w - 38, 8, 22, 22); self.rs.layer.cornerRadius = 11;
+    [self.rs setTitle:@"↺" forState:UIControlStateNormal]; self.rs.titleLabel.font = [UIFont systemFontOfSize:13];
     __unsafe_unretained OESldRow *me = self;
     self.rs.act = ^{ [me setV:me.def fire:YES]; };
     [self.rs addTarget:self.rs action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-    self.trk = [[OETrack alloc] initWithFrame:CGRectMake(14, 30, w - 28, 22)];
-    self.trk.onChange = ^(CGFloat pos) { float v = [me valOf:pos]; me.cur = v; me.tf.text = [NSString stringWithFormat:@"%.3g", v]; if (me.act) me.act(v); };
+    self.trk = [[OETrack alloc] initWithFrame:CGRectMake(16, 36, w - 32, 24)];
+    self.trk.onChange = ^(CGFloat pos) { float v = [me valOf:pos]; me.cur = v; me.tf.text = [NSString stringWithFormat:@"%.3g", v]; if (me.act) me.act(v); if (me.persist) me.persist(v); };
     [self addSubview:self.titleLab]; [self addSubview:self.tf]; [self addSubview:self.rs]; [self addSubview:self.trk];
     [self setV:d fire:NO]; [self restyle];
     return self;
 }
 - (void)restyle {
     self.backgroundColor = cBox(); self.titleLab.textColor = cTxt();
-    self.tf.backgroundColor = cSide(); self.tf.textColor = cTxt();
+    self.layer.borderColor = [cTxt() colorWithAlphaComponent:0.10].CGColor;
+    self.tf.backgroundColor = cSide(); self.tf.textColor = cTxt(); self.tf.layer.borderColor = [cAccent() colorWithAlphaComponent:0.35].CGColor;
     self.rs.backgroundColor = cSide(); [self.rs setTitleColor:cTxt() forState:UIControlStateNormal];
     [self.trk restyle];
 }
 - (void)setV:(float)v fire:(BOOL)f {
     self.cur = v; [self.trk setPos:[self posOf:v] animated:f]; self.tf.text = [NSString stringWithFormat:@"%.3g", v];
     if (f && self.act) self.act(v);
+    if (self.persist) self.persist(v);
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)t {
     float v = [t.text floatValue]; v = MIN(MAX(v, self.lo), self.tmax);
@@ -3113,6 +3158,10 @@ static void OEEmoteTick(void) {   // 0.1 s
 }
 
 #define NPAGES 8
+#define HDR_H 42
+#define TAB_H 46
+#define PILL_Y 7
+#define PILL_H 32
 static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 5, 6 };   // tab slot -> page
 static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab slot
 @interface OEPickLayer : UIView @end
@@ -3124,10 +3173,14 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
     // v21
     OEScroll *_pager, *_tabStrip; UIView *_ind; UILabel *_brand; CGFloat _pw, _tx[NPAGES], _tw[NPAGES];
+    // v21.1
+    NSMutableArray *_heads, *_lines, *_pending, *_pendingS; NSMutableDictionary *_pt, *_ps; BOOL _saveQueued;
+    UIView *_dot; CAGradientLayer *_sheen, *_glow;
 }
 + (instancetype)shared;
 - (void)selectTransform:(void *)t;
 - (void)dismiss;
+- (void)restoreSaved;
 @end
 
 @implementation OEPickLayer
@@ -3144,8 +3197,10 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     dispatch_once(&o, ^{
         CGRect b = UIApplication.sharedApplication.windows.firstObject.bounds;
         CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height);
-        CGFloat pw = MAX(MIN(W * 0.46, 400), 330), ph = MIN(H * 0.8, 360);   // smaller than before (was 66% x 92%)
+        CGFloat pw = MAX(MIN(W * 0.46, 430), 340), ph = MIN(H * 0.84, 380);
         m = [[OEPanel alloc] initWithFrame:CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph)];
+        NSArray *pp = [NSUserDefaults.standardUserDefaults arrayForKey:@"oe_pos"];   // v21.1: remembered panel position
+        if (pp.count == 2) { CGFloat fx = [pp[0] doubleValue], fy = [pp[1] doubleValue]; if (fx > 0.05 && fx < 0.95 && fy > 0.05 && fy < 0.95) m.center = CGPointMake(fx * W, fy * H); }
     });
     return m;
 }
@@ -3156,34 +3211,51 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     _stepBtns = [NSMutableArray array]; _colRows = [NSMutableArray array]; _hRows = [NSMutableArray array]; _hTf = [NSMutableArray array];
     _typed = [NSMutableArray array]; _mRows = [NSMutableArray array]; _logLabels = [NSMutableArray array];
     _themeChecks = [NSMutableArray array];
-    self.layer.cornerRadius = 18; self.layer.borderWidth = 1; self.clipsToBounds = YES; self.layer.zPosition = 1000;
-    CGFloat W = f.size.width, H = f.size.height, hh = 34, th = 40, ch = H - hh - th - 4;
+    // v21.1: section headers + saved settings (toggles / slider values are re-applied by -restoreSaved once the mod has started)
+    _heads = [NSMutableArray array]; _lines = [NSMutableArray array]; _pending = [NSMutableArray array]; _pendingS = [NSMutableArray array];
+    {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        NSDictionary *da = [ud dictionaryForKey:@"oe_toggles"], *db = [ud dictionaryForKey:@"oe_sliders"];
+        _pt = da ? [da mutableCopy] : [NSMutableDictionary dictionary]; _ps = db ? [db mutableCopy] : [NSMutableDictionary dictionary];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(flushSave) name:UIApplicationWillResignActiveNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(flushSave) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    }
+    self.layer.cornerRadius = 22; self.layer.cornerCurve = kCACornerCurveContinuous; self.layer.borderWidth = 1; self.clipsToBounds = YES; self.layer.zPosition = 1000;
+    CGFloat W = f.size.width, H = f.size.height, hh = HDR_H, th = TAB_H, ch = H - hh - th - 4;
     _pw = W; _cw = W - 24;
     __unsafe_unretained OEPanel *me = self;
-    // ---- header (drag handle): brand, live status, close ----
+    // ---- header (drag handle): glowing dot + brand, live status, round close button, accent glow line ----
     _title = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, hh)]; [self addSubview:_title];
-    _brand = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 92, hh)]; _brand.text = @"SOFTWAREX";
-    _brand.font = [UIFont systemFontOfSize:11 weight:UIFontWeightHeavy]; [_title addSubview:_brand];
-    _ttl = [[UILabel alloc] initWithFrame:CGRectMake(108, 0, W - 108 - 44, hh)]; _ttl.text = @"Ready"; _ttl.textAlignment = NSTextAlignmentRight;
-    _ttl.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium]; _ttl.adjustsFontSizeToFitWidth = YES; _ttl.minimumScaleFactor = 0.6; [_title addSubview:_ttl];
-    _closeBtn = [UIButton buttonWithType:UIButtonTypeCustom]; _closeBtn.frame = CGRectMake(W - 42, 0, 42, hh);
-    UIImage *xi = [[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightBold]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    if (xi) [_closeBtn setImage:xi forState:UIControlStateNormal]; else [_closeBtn setTitle:@"\u00D7" forState:UIControlStateNormal];
+    _sheen = [CAGradientLayer layer]; _sheen.frame = _title.bounds; _sheen.startPoint = CGPointMake(0.5, 0); _sheen.endPoint = CGPointMake(0.5, 1); [_title.layer addSublayer:_sheen];
+    _glow = [CAGradientLayer layer]; _glow.frame = CGRectMake(0, hh - 1.5, W, 1.5); _glow.startPoint = CGPointMake(0, 0.5); _glow.endPoint = CGPointMake(1, 0.5); [_title.layer addSublayer:_glow];
+    _dot = [[UIView alloc] initWithFrame:CGRectMake(17, hh / 2 - 4, 8, 8)]; _dot.layer.cornerRadius = 4;
+    _dot.layer.shadowOpacity = 0.9; _dot.layer.shadowRadius = 5; _dot.layer.shadowOffset = CGSizeZero; [_title addSubview:_dot];
+    _brand = [[UILabel alloc] initWithFrame:CGRectMake(32, 0, 104, hh)];
+    _brand.attributedText = [[NSAttributedString alloc] initWithString:@"SOFTWAREX" attributes:@{ NSKernAttributeName: @1.8, NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightHeavy] }];
+    [_title addSubview:_brand];
+    _ttl = [[UILabel alloc] initWithFrame:CGRectMake(138, 0, W - 138 - 50, hh)]; _ttl.text = @"Ready"; _ttl.textAlignment = NSTextAlignmentRight;
+    _ttl.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium]; _ttl.adjustsFontSizeToFitWidth = YES; _ttl.minimumScaleFactor = 0.6; [_title addSubview:_ttl];
+    _closeBtn = [UIButton buttonWithType:UIButtonTypeCustom]; _closeBtn.frame = CGRectMake(W - 40, (hh - 28) / 2, 28, 28); _closeBtn.layer.cornerRadius = 14;
+    UIImage *xi = [[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:10.5 weight:UIImageSymbolWeightBold]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    if (xi) [_closeBtn setImage:xi forState:UIControlStateNormal]; else [_closeBtn setTitle:@"×" forState:UIControlStateNormal];
     [_closeBtn addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside]; [_title addSubview:_closeBtn];
     [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    // ---- tab slider: swipe it, tap a tab, or swipe the pages below; the pill glides between tabs ----
+    // ---- tab slider: swipe it, tap a tab, or swipe the pages below; the gradient pill glides between tabs ----
     _tabStrip = [[OEScroll alloc] initWithFrame:CGRectMake(0, hh, W, th)];
     _tabStrip.showsHorizontalScrollIndicator = NO; _tabStrip.alwaysBounceHorizontal = YES; _tabStrip.delaysContentTouches = NO; [self addSubview:_tabStrip];
-    _ind = [[UIView alloc] initWithFrame:CGRectMake(10, 5, 80, 30)]; _ind.layer.cornerRadius = 15; [_tabStrip addSubview:_ind];
+    OEGrad *pill = [[OEGrad alloc] initWithFrame:CGRectMake(10, PILL_Y, 80, PILL_H)]; pill.layer.cornerRadius = PILL_H / 2; pill.layer.cornerCurve = kCACornerCurveContinuous;
+    ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
+    pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
+    _ind = pill; [_tabStrip addSubview:_ind];
     NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"tray.full.fill", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Hitbox", @"World", @"Settings", @"Log", @"Photon"];
-    UIFont *tfont = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"World", @"Settings", @"Log", @"Photon"];
+    UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
     for (int s = 0; s < NPAGES; s++) {
         int i = kOrd[s];
-        CGFloat tw = ceil([names[i] sizeWithAttributes:@{NSFontAttributeName: tfont}].width), bw = tw + 14 + 30;
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, 5, bw, 30); t.layer.cornerRadius = 15;
+        CGFloat tw = ceil([names[i] sizeWithAttributes:@{NSFontAttributeName: tfont}].width), bw = tw + 14 + 32;
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, PILL_Y, bw, PILL_H); t.layer.cornerRadius = PILL_H / 2;
         UIImage *im = [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal];
         [t setTitle:names[i] forState:UIControlStateNormal]; t.titleLabel.font = tfont;
@@ -3197,7 +3269,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     UIView *clip = [[UIView alloc] initWithFrame:CGRectMake(0, hh + th, W, ch)]; [self addSubview:clip];
     CAGradientLayer *mk = [CAGradientLayer layer]; mk.frame = clip.bounds;
     mk.colors = @[(id)UIColor.clearColor.CGColor, (id)UIColor.blackColor.CGColor, (id)UIColor.blackColor.CGColor, (id)UIColor.clearColor.CGColor];
-    mk.locations = @[@0, @(6.0 / ch), @(1 - 8.0 / ch), @1]; clip.layer.mask = mk;
+    mk.locations = @[@0, @(8.0 / ch), @(1 - 14.0 / ch), @1]; clip.layer.mask = mk;
     _pager = [[OEScroll alloc] initWithFrame:clip.bounds]; _pager.pagingEnabled = YES; _pager.showsHorizontalScrollIndicator = NO; _pager.showsVerticalScrollIndicator = NO;
     _pager.directionalLockEnabled = YES; _pager.delaysContentTouches = NO; _pager.delegate = self; _pager.contentSize = CGSizeMake(W * NPAGES, ch); [clip addSubview:_pager];
     for (int i = 0; i < NPAGES; i++) {
@@ -3209,6 +3281,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     }
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
+    [self header:@"DISPLAY" pg:0];
     [self check:@"Motion blur" pg:0 on:NO act:^(BOOL on) { [OEMotion setOn:on]; [me setInfo:on ? @"Motion blur ON" : @"Motion blur OFF"]; }];
     [self slider:@"Motion blur strength" pg:0 min:0.1f max:1.f def:0.5f tmax:1.f act:^(float v) { gMotionAmt = v; }];
     [self check:@"Smooth frames (120 FPS)" pg:0 on:NO act:^(BOOL on) { [OEMotion setSmooth:on]; [me setInfo:on ? @"Smooth frames ON" : @"Smooth frames OFF"]; }];
@@ -3218,6 +3291,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self check:@"Broadcast name to others (repeats every 5 s in a match)" pg:0 on:NO act:^(BOOL on) {
         gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
         [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
+    [self header:@"PLAYER" pg:0];
     [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
     [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
     [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
@@ -3229,6 +3303,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         gEScale = v; EnemyScaleTick();
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
     // v20.2: Telekill grabs EVERY other player in the match automatically (the radius slider is gone).
+    [self header:@"ABILITIES" pg:0];
     [self check:@"Telekill (pulls EVERY other player in the match in front of you and holds them there)" pg:0 on:NO act:^(BOOL on) {
         gTelekill = on; gTkN = 0; gTkScanAt = 0; if (on) TelekillScan();
         [me setInfo:on ? (MyPlayer() ? [NSString stringWithFormat:@"Telekill ON - %d player(s) held %.3g m in front of you", gTkN, gTkFront] : @"Telekill ON - starts once a mission is running") : @"Telekill OFF (they go back to where they really are)"]; }];
@@ -3252,6 +3327,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self slider:@"Weapon size (x scale, 0.1 - 20 - your weapons + the Akimbo copy)" pg:0 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
         gWScale = v; WeaponScaleTick();
         [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Weapon size x%.3g", v] : @"Weapon size set - applies once a mission is running"]; }];
+    [self header:@"COMBAT" pg:0];
     [self check:@"Silent aim (auto-kills every mission enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
         gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
         if (!on) { [me setInfo:@"Silent aim OFF"]; return; }
@@ -3266,11 +3342,13 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
+    [self header:@"IMMUNITY" pg:0];
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
     [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
     [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
     [self check:@"Anti-water (water effects can't slow you)" pg:0 on:NO act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
     [self check:@"Invisibility (hide your own model - local only)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
+    [self header:@"WORLD" pg:0];
     [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
     [self check:@"Lock respawn position (saves where you stand now)" pg:0 on:NO act:^(BOOL on) {
         gLockRespawn = on; if (on) LockRespawnCapture();
@@ -3278,14 +3356,17 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
     [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
+    [self header:@"ECONOMY" pg:0];
     [self check:@"Infinite currency (cash + gold)" pg:0 on:NO act:^(BOOL on) { [me setCash:on]; }];
     [self check:@"Unlock all weapons (experimental)" pg:0 on:NO act:^(BOOL on) { [me setUnlock:on]; }];
+    [self header:@"ENVIRONMENT" pg:0];
     [self slider:@"Time Scale (0.1x - 10x)" pg:0 min:0.1f max:10.f def:1.f tmax:10.f log:YES act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
         ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1}; if (f) ((void (*)(Col *))f)(&c); }];
     [self check:@"FPS / position overlay" pg:0 on:NO act:^(BOOL on) { [me setHud:on]; }];
     // ==== Photon / match administration discovery ====
+    [self header:@"ROOM TOOLS" pg:0];
     [self note:@"ROOM / MATCH TOOLS: these scans inspect the live 6.5.6 runtime without calling network methods. A Photon Master Client can coordinate its room, but cannot shut down Photon Cloud. 'End my room session' must be wired only after the exact game/Photon signatures and callbacks are verified." pg:0];
     [self action:@"Scan Photon room / Master Client API" pg:0 act:^{
         NSString *r = OERoomAPIScan(NO);
@@ -3303,13 +3384,16 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         [me addLog:@"NOT RUN: exact room close/leave signatures and callback flow are not yet verified." on:NO];
         [me setInfo:@"Not wired - run both API scans and share the Log output"];
     }];
+    [self header:@"MISC" pg:0];
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     [self action:@"Reset free camera (X/Y/Z back to 0)" pg:0 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];
     // ==== Vehicles tab (pg:1) ====
+    [self header:@"SAFETY" pg:1];
     [self note:@"Car and Titan mods (6.5.6). Nitro power works with the game's own boost button (CarBoostButton). Speed push and the nitro slider need the NEWER 6.5.6 build. Steal cars + cooldown are by-name best effort: if one does nothing, run its diagnostics button and read the Log tab." pg:1];
     [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
+    [self header:@"CAR TOOLS" pg:1];
     [self check:@"Steal cars (door button targets the nearest car within 12 m, even other players')" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
     [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
     void (^dumpLog)(NSString *) = ^(NSString *s) { for (NSUInteger i = 0; i < s.length; i += 60) [me addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES]; };
@@ -3321,6 +3405,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self action:@"CHECK ALL car-tab mods (sit in a car first)" pg:1 act:^{ dumpLog(CarVerify()); [me setInfo:@"Check done - see Log tab"]; }];
     [self action:@"Dump RCC float fields" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
     [self action:@"Dump car float fields" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
+    [self header:@"DRIVING" pg:1];
     [self slider:@"Car jump height (x multiplier - game's own jump button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
         gCarJumpMult = v; gCarJumpOn = (v != 1.f); [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
     [self slider:@"Nitro boost power (x multiplier, CarBoostButton - up to 1000)" pg:1 min:0.1f max:1000.f def:1.f tmax:1000.f log:YES act:^(float v) {
@@ -3329,6 +3414,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         gInfNitro = on; [me setInfo:on ? (CurCar() ? @"Infinite nitro ON" : @"Infinite nitro ON - applies while you are driving a car") : @"Infinite nitro OFF"]; }];
     [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
     [self slider:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
+    [self header:@"TITAN" pg:1];
     [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
     [self check:@"Titan: rapid fire (reload + repeat-shot times x0.1)" pg:1 on:NO act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
     [self slider:@"Titan speed (x multiplier, while driving a Titan)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
@@ -3382,6 +3468,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         [_colRows addObject:r];
     }
     // ==== World tab (pg:4): effects + emotes ====
+    [self header:@"EFFECTS" pg:4];
     [self note:@"EFFECTS: shown on you, and sent to other players with 0 damage. MOVES: everyone sees them. EMOTES: you, plus friends with this mod if sharing is on. For prison emotes, visit the prison map once per game launch." pg:4];
     for (int i = 0; i < 3; i++)
         [self check:@(kFx[i].label) pg:4 on:NO act:^(BOOL on) {
@@ -3390,6 +3477,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self action:@"Others can't see effects? Try next RPC method" pg:4 act:^{
         gRpcPick++; memset(gFxSent, 0, sizeof gFxSent); [me setInfo:[NSString stringWithFormat:@"Now using RPC choice %d (last: %@)", gRpcPick + 1, gRpcMsg]]; }];
     [self action:@"Effect send status" pg:4 act:^{ [me logStr:gRpcMsg]; [me setInfo:gRpcMsg]; }];
+    [self header:@"EMOTES & MOVES" pg:4];
     [self check:@"Share emotes with mod friends (adds a hidden tag to your name)" pg:4 on:NO act:^(BOOL on) {
         gShare = on; SendTag(on ? gEmote : -1); [me setInfo:on ? @"Sharing ON (friends need it on too)" : @"Sharing OFF"]; }];
     NSMutableArray *moveBtns = [NSMutableArray array];
@@ -3408,16 +3496,23 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
             [me setInfo:!on ? @"Emote OFF" : (n ? [NSString stringWithFormat:@"Playing %s", kEmotes[i]] : @"Clip not loaded here or not compatible with your model")]; }];
         [emoteBtns addObject:b];
     }
+    [self header:@"SAVE SLOTS" pg:4];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:4 act:^{ [me saveSlot:i]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:4 act:^{ [me loadSlot:i]; }];
     // ==== Settings (pg:5): theme picker + custom hex + close ====
-    [self note:@"Menu theme" pg:5];
+    [self header:@"THEME" pg:5];
     for (int i = 0; i < NTHEMES; i++) {
         int idx = i;
         OEBtn *b = [self check:kThemeNames[i] pg:5 on:(i == gTheme) act:^(BOOL on) {
             if (on) [me setThemeIndex:idx]; else { [(OEBtn *)me->_themeChecks[idx] setSelected:YES]; [me styleCheck:me->_themeChecks[idx]]; }
         }];
         [_themeChecks addObject:b];
+        {   // v21.1: little preview swatch (this theme's background + accent) next to each theme switch
+            int savedTh = gTheme; gTheme = i; UIColor *swA = cAccent(), *swB = cBg(); gTheme = savedTh;
+            UIView *sw = [[UIView alloc] initWithFrame:CGRectMake(_cw - 14 - 46 - 36, 11, 24, 24)]; sw.layer.cornerRadius = 12; sw.backgroundColor = swB;
+            sw.layer.borderWidth = 2; sw.layer.borderColor = swA.CGColor; sw.userInteractionEnabled = NO;
+            UIView *dotv = [[UIView alloc] initWithFrame:CGRectMake(6, 6, 12, 12)]; dotv.layer.cornerRadius = 6; dotv.backgroundColor = swA; [sw addSubview:dotv]; [b addSubview:sw];
+        }
     }
     {
         UIScrollView *sv5 = _scrolls[5]; CGFloat y = _cy[5];
@@ -3435,12 +3530,14 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         [sv5 addSubview:applyHexBtn]; [_boxes addObject:applyHexBtn]; [_stepBtns addObject:applyHexBtn];
         _cy[5] = y + 40; sv5.contentSize = CGSizeMake(_cw, _cy[5] + 8);
     }
+    [self header:@"MENU" pg:5];
     [self action:@"Close menu" pg:5 act:^{ [me closeMenu]; }];
     // ==== Log (pg:6) ====
     [self action:@"Clear log" pg:6 act:^{ [me clearLog]; }];
     _logStart = _cy[6];
     [self buildPhotonPage];
-    [self applyTheme]; [self showPage:0];
+    [self applyTheme];
+    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6) ? sp : 0]; }
     return self;
 }
 #import "oe_photon_ui.inc"
@@ -3470,7 +3567,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     UIScrollView *sv = _scrolls[6];
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, _cy[6], _cw - 4, 18)];
     l.text = [NSString stringWithFormat:@"[%@]  %@  %@", [df stringFromDate:[NSDate date]], on ? @"ENABLED" : @"DISABLED", t];
-    l.textColor = on ? RGB(0x2F6BFF) : RGB(0xE03434);
+    l.textColor = on ? cAccent() : RGB(0xE03434);
     l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6;
     [sv addSubview:l]; [_logLabels addObject:l];
     _cy[6] += 20; sv.contentSize = CGSizeMake(_cw, _cy[6] + 8);
@@ -3490,33 +3587,39 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 // kind 0 = toggle row (animated switch), kind 1 = action row (button with a chevron that lights up when pressed)
 - (OEBtn *)rowWithTitle:(NSString *)t pg:(int)pg on:(BOOL)on kind:(int)kind {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(0, y, _cw, 42); b.layer.cornerRadius = 12; b.kind = kind;
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, _cw - 14 - 66, 42)]; l.text = OEClean(t);
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(0, y, _cw, 46); b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous; b.kind = kind; b.layer.borderWidth = 1;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(20, 0, _cw - 20 - 72, 46)]; l.text = OEClean(t);
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]; l.userInteractionEnabled = NO; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.7;
     b.lab = l;
+    b.bar = [[UIView alloc] initWithFrame:CGRectMake(7, 12, 3, 22)]; b.bar.layer.cornerRadius = 1.5; b.bar.userInteractionEnabled = NO; b.bar.alpha = on ? 1 : 0;
     if (kind == 0) {
-        b.box = [[UIView alloc] initWithFrame:CGRectMake(_cw - 14 - 44, 9, 44, 24)]; b.box.layer.cornerRadius = 12;
-        b.knob = [[UIView alloc] initWithFrame:CGRectMake(on ? 22 : 2, 2, 20, 20)]; b.knob.layer.cornerRadius = 10; b.knob.backgroundColor = UIColor.whiteColor;
+        b.box = [[UIView alloc] initWithFrame:CGRectMake(_cw - 14 - 46, 10, 46, 26)]; b.box.layer.cornerRadius = 13;
+        b.box.layer.shadowOffset = CGSizeZero; b.box.layer.shadowRadius = 7; b.box.layer.shadowOpacity = 0;
+        b.box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:b.box.bounds cornerRadius:13].CGPath;
+        b.knob = [[UIView alloc] initWithFrame:CGRectMake(on ? 22 : 2, 2, 22, 22)]; b.knob.layer.cornerRadius = 11; b.knob.backgroundColor = UIColor.whiteColor;
         b.knob.layer.shadowColor = UIColor.blackColor.CGColor; b.knob.layer.shadowOpacity = 0.3; b.knob.layer.shadowRadius = 2.5; b.knob.layer.shadowOffset = CGSizeMake(0, 1);
         [b.box addSubview:b.knob]; b.mark = [UILabel new];
     } else {
-        b.box = [[UIView alloc] initWithFrame:CGRectMake(_cw - 14 - 26, 8, 26, 26)]; b.box.layer.cornerRadius = 13;
-        b.mark = [[UILabel alloc] initWithFrame:b.box.bounds]; b.mark.text = @"\u203A"; b.mark.textAlignment = NSTextAlignmentCenter;
-        b.mark.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold]; [b.box addSubview:b.mark];
+        b.box = [[UIView alloc] initWithFrame:CGRectMake(_cw - 14 - 28, 9, 28, 28)]; b.box.layer.cornerRadius = 14;
+        b.mark = [[UILabel alloc] initWithFrame:b.box.bounds]; b.mark.text = @"›"; b.mark.textAlignment = NSTextAlignmentCenter;
+        b.mark.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold]; [b.box addSubview:b.mark];
     }
     b.box.userInteractionEnabled = NO;
-    [b addSubview:b.box]; [b addSubview:l]; b.selected = on;
+    [b addSubview:b.bar]; [b addSubview:b.box]; [b addSubview:l]; b.selected = on;
     [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
     [sv addSubview:b]; [_checks addObject:b]; [_texts addObject:l]; [_boxes addObject:b];
-    _cy[pg] = y + 48; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    _cy[pg] = y + 52; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
     return b;
 }
 - (OEBtn *)rowWithTitle:(NSString *)t pg:(int)pg on:(BOOL)on { return [self rowWithTitle:t pg:pg on:on kind:0]; }
 - (OEBtn *)check:(NSString *)t pg:(int)pg on:(BOOL)on act:(void (^)(BOOL))a {
-    OEBtn *b = [self rowWithTitle:t pg:pg on:on kind:0];
+    // v21.1: every toggle (except the theme picker, which has its own saving) remembers its state; a saved state different from the default is re-applied by -restoreSaved
+    BOOL persist = (pg != 5); NSNumber *saved = persist ? _pt[t] : nil; BOOL start = saved ? saved.boolValue : on;
+    OEBtn *b = [self rowWithTitle:t pg:pg on:start kind:0];
     __unsafe_unretained OEBtn *wb = b; __unsafe_unretained OEPanel *me = self;
     NSString *title = OEClean(t);
-    b.act = ^{ wb.selected = !wb.selected; [me styleCheck:wb]; if (a) a(wb.selected); [me addLog:title on:wb.selected]; };
+    if (persist) { b.pkey = t; b.onSet = a; if (start != on) [_pending addObject:b]; }
+    b.act = ^{ wb.selected = !wb.selected; [me styleCheck:wb]; if (a) a(wb.selected); [me addLog:title on:wb.selected]; if (wb.pkey) [me sweepToggles]; };
     return b;
 }
 - (OEBtn *)action:(NSString *)t pg:(int)pg act:(void (^)(void))a {
@@ -3541,9 +3644,15 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 }
 - (OESldRow *)slider:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm log:(BOOL)lg act:(void (^)(float))a {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    OESldRow *r = [[OESldRow alloc] initWithFrame:CGRectMake(0, y, _cw, 56) min:mn max:mx def:d tmax:tm log:lg act:a];
+    OESldRow *r = [[OESldRow alloc] initWithFrame:CGRectMake(0, y, _cw, 62) min:mn max:mx def:d tmax:tm log:lg act:a];
     r.titleLab.text = OEClean(t); [sv addSubview:r]; [_sliders addObject:r]; [_texts addObject:r.titleLab];
-    _cy[pg] = y + 62; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    // v21.1: slider values are remembered too (the picked-collider sliders on the Voxel tab depend on a live object, so they are not)
+    if (![t hasPrefix:@"Box "]) {
+        __unsafe_unretained OEPanel *me = self; NSString *key = t; NSNumber *saved = _ps[t];
+        if (saved) { float v = saved.floatValue; if (v == v && fabsf(v - d) > 1e-6f) { [r setV:v fire:NO]; [_pendingS addObject:r]; } }
+        r.persist = ^(float v) { me->_ps[key] = @(v); [me queueSave]; };
+    }
+    _cy[pg] = y + 68; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
     return r;
 }
 - (UILabel *)sectionLabel:(NSString *)t frame:(CGRect)fr in:(UIView *)host {
@@ -3592,17 +3701,17 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 }
 - (void)stepper:(NSString *)t pg:(int)pg minus:(void (^)(void))m plus:(void (^)(void))p {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg];
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 42)]; card.layer.cornerRadius = 12; [sv addSubview:card]; [_boxes addObject:card];
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, _cw - 110, 42)]; l.text = OEClean(t);
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 46)]; card.layer.cornerRadius = 14; card.layer.cornerCurve = kCACornerCurveContinuous; card.layer.borderWidth = 1; [sv addSubview:card]; [_boxes addObject:card];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(20, 0, _cw - 120, 46)]; l.text = OEClean(t);
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.7; [card addSubview:l]; [_texts addObject:l];
-    NSArray *tt = @[@"\u2212", @"+"]; void (^acts[2])(void) = { m, p };
+    NSArray *tt = @[@"−", @"+"]; void (^acts[2])(void) = { m, p };
     for (int i = 0; i < 2; i++) {
-        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(_cw - 90 + i * 44, 6, 40, 30); b.layer.cornerRadius = 10; b.tag = 77;
-        [b setTitle:tt[i] forState:UIControlStateNormal]; b.titleLabel.font = [UIFont boldSystemFontOfSize:17]; b.act = acts[i];
+        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(_cw - 98 + i * 46, 8, 42, 30); b.layer.cornerRadius = 11; b.tag = 77;
+        [b setTitle:tt[i] forState:UIControlStateNormal]; b.titleLabel.font = [UIFont boldSystemFontOfSize:18]; b.act = acts[i];
         [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:b]; [_boxes addObject:b]; [_stepBtns addObject:b];
     }
-    _cy[pg] = y + 48; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    _cy[pg] = y + 52; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
 
 // ---------- Edit tab: players + locations ----------
@@ -3676,12 +3785,89 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 }
 - (void)tpPOI:(int)i { [self setInfo:POITeleport(i)]; }
 
+// ---------- v21.1: section headers, saved settings, page reveal ----------
+- (void)header:(NSString *)t pg:(int)pg {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg] + (_cy[pg] > 12 ? 8 : 0);
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:t attributes:@{ NSKernAttributeName: @1.5, NSFontAttributeName: [UIFont systemFontOfSize:10.5 weight:UIFontWeightHeavy] }];
+    CGFloat tw = ceil([as size].width);
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(6, y, tw + 6, 18)]; l.attributedText = as;
+    UIView *ln = [[UIView alloc] initWithFrame:CGRectMake(6 + tw + 12, y + 9, MAX(0, _cw - (6 + tw + 12)), 1)];
+    [sv addSubview:l]; [sv addSubview:ln]; [_heads addObject:l]; [_lines addObject:ln];
+    _cy[pg] = y + 26; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+}
+- (void)sweepToggles {
+    for (OEBtn *b in _checks) if (b.pkey && b.kind == 0) _pt[b.pkey] = @(b.selected);
+    [self queueSave];
+}
+- (void)queueSave {
+    if (_saveQueued) return; _saveQueued = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self flushSave]; });
+}
+- (void)flushSave {
+    _saveQueued = NO; NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setObject:[_pt copy] forKey:@"oe_toggles"]; [d setObject:[_ps copy] forKey:@"oe_sliders"]; [d synchronize];
+}
+- (void)rememberPage { [NSUserDefaults.standardUserDefaults setInteger:_page forKey:@"oe_page"]; }
+// Called once, a moment after the mod starts: puts every saved toggle / slider back into the game exactly as you left it.
+- (void)restoreSaved {
+    NSArray *pb = [_pending copy]; [_pending removeAllObjects]; int n = 0;
+    for (OEBtn *b in pb) if (b.onSet) { b.onSet(b.selected); [self addLog:OEClean(b.pkey) on:b.selected]; n++; }
+    NSArray *ps = [_pendingS copy]; [_pendingS removeAllObjects];
+    for (OESldRow *r in ps) if (r.act) { r.act(r.cur); n++; }
+    [self startModRetry];
+    if (n) [self setInfo:[NSString stringWithFormat:@"Restored %d saved setting%@", n, n == 1 ? @"" : @"s"]];
+}
+// Speed / jump / jetpack-speed need a live player to read the game's original values, so a saved value is retried every 2 s until it sticks.
+- (void)startModRetry {
+    __unsafe_unretained OEPanel *me = self; __block int tries = 0;
+    [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+        BOOL left = NO;
+        for (int m = 0; m < 3 && m < (int)me->_mRows.count; m++) {
+            OESldRow *r = me->_mRows[m]; FMod *f = &gMod[m];
+            if (fabsf(r.cur - 1.f) < 0.0005f || f->on) continue;
+            float cur[3] = {0, 0, 0};
+            if (FRead(f, cur)) { memcpy(f->orig, cur, sizeof cur); f->on = YES; f->val = r.cur; FApply(f, r.cur); }
+            else left = YES;
+        }
+        if (!left || ++tries > 90) [t invalidate];
+    }];
+}
+// Rows glide up and fade in one after another whenever a page is shown (first screenful only, so it stays smooth).
+- (void)revealRows:(int)pg {
+    if (!self.superview || pg < 0 || pg >= (int)_scrolls.count) return;
+    UIScrollView *sv = _scrolls[pg]; CGFloat top = sv.contentOffset.y, bot = top + sv.bounds.size.height; int n = 0;
+    for (UIView *v in sv.subviews) {
+        if (v.hidden || v.frame.size.width < 40 || v.frame.size.height < 8) continue;
+        if (CGRectGetMaxY(v.frame) < top || v.frame.origin.y > bot) continue;
+        if (n > 9) break;
+        v.alpha = 0; v.transform = CGAffineTransformMakeTranslation(0, 12);
+        [UIView animateWithDuration:0.5 delay:0.03 * n usingSpringWithDamping:0.82 initialSpringVelocity:0
+            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+            animations:^{ v.alpha = 1; v.transform = CGAffineTransformIdentity; } completion:nil];
+        n++;
+    }
+}
+- (void)tintAccents {
+    UIColor *ac = cAccent();
+    for (UILabel *l in _heads) l.textColor = ac;
+    _dot.backgroundColor = ac; _dot.layer.shadowColor = ac.CGColor;
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    _sheen.colors = @[(id)[ac colorWithAlphaComponent:0.22].CGColor, (id)[ac colorWithAlphaComponent:0].CGColor];
+    _glow.colors = @[(id)[ac colorWithAlphaComponent:0].CGColor, (id)ac.CGColor, (id)[ac colorWithAlphaComponent:0].CGColor];
+    [CATransaction commit];
+}
+
 // ---------- styling / theming (all 14 themes + custom hex) ----------
 - (void)styleCheck:(OEBtn *)b {
-    BOOL on = b.selected; UIColor *hi = ContrastOn(cBg());
+    BOOL on = b.selected; UIColor *hi = ContrastOn(cBg()), *ac = cAccent();
+    b.lab.textColor = on ? hi : cTxt();
+    b.box.backgroundColor = on ? ac : cThumb();
+    if (b.bar) {
+        b.bar.backgroundColor = ac; CGFloat want = on ? 1 : 0;
+        if (fabs(b.bar.alpha - want) > 0.01) { if (b.window) [UIView animateWithDuration:0.25 animations:^{ b.bar.alpha = want; }]; else b.bar.alpha = want; }
+    }
     if (b.kind == 0) {
-        b.lab.textColor = on ? hi : cTxt();
-        b.box.backgroundColor = on ? cAccent() : cThumb();
+        b.box.layer.shadowColor = ac.CGColor; b.box.layer.shadowOpacity = on ? 0.55 : 0;
         CGFloat tx = on ? 22 : 2; CGRect fr = b.knob.frame;
         if (fabs(fr.origin.x - tx) > 0.5) {
             fr.origin.x = tx;
@@ -3690,23 +3876,27 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
             else b.knob.frame = fr;
         }
     } else {
-        b.lab.textColor = on ? hi : cTxt();
-        b.box.backgroundColor = on ? cAccent() : cThumb();
-        b.mark.textColor = on ? ContrastOn(cAccent()) : cTxt();
+        b.mark.textColor = on ? ContrastOn(ac) : cTxt();
     }
 }
 - (void)applyTheme {
     self.backgroundColor = cBg(); self.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor;
     _title.backgroundColor = cSide(); _tabStrip.backgroundColor = cSide();
     _brand.textColor = ContrastOn(cBg()); _ttl.textColor = cTxt(); _closeBtn.tintColor = cTxt(); [_closeBtn setTitleColor:cTxt() forState:UIControlStateNormal];
-    for (UIView *v in _boxes) v.backgroundColor = (v.tag == 77) ? cThumb() : cBox();
+    _closeBtn.backgroundColor = [cTxt() colorWithAlphaComponent:0.12];
+    for (UIView *v in _boxes) {
+        BOOL mini = (v.tag == 77);
+        v.backgroundColor = mini ? cThumb() : cBox();
+        v.layer.borderWidth = mini ? 0 : 1; v.layer.borderColor = [cTxt() colorWithAlphaComponent:0.10].CGColor;
+    }
+    for (UIView *v in _lines) v.backgroundColor = [cTxt() colorWithAlphaComponent:0.16];
     for (UILabel *l in _texts) l.textColor = cTxt();
     for (OEBtn *b in _stepBtns) [b setTitleColor:cTxt() forState:UIControlStateNormal];
     for (OEBtn *b in _checks) [self styleCheck:b];
     for (OESldRow *r in _sliders) [r restyle];
-    for (UITextField *t in _typed) { t.backgroundColor = cBox(); t.textColor = cTxt(); t.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor; }
+    for (UITextField *t in _typed) { t.backgroundColor = cBox(); t.textColor = cTxt(); t.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor; t.layer.cornerRadius = 12; }
     if (_plView) [self layoutPlayerRows];
-    [self styleTabs]; [self setupAnim];
+    [self tintAccents]; [self styleTabs]; [self setupAnim];
 }
 - (void)setupAnim {
     BOOL border = ThemeHasBorder(gTheme), anim = ThemeIsAnimated(gTheme);
@@ -3725,29 +3915,34 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 - (void)didMoveToSuperview {
     gAnim.paused = !self.superview || !ThemeIsAnimated(gTheme);
     if (!self.superview) return;
-    self.alpha = 0; self.transform = CGAffineTransformMakeScale(0.9, 0.9);   // spring-in when opened
-    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.5 options:UIViewAnimationOptionAllowUserInteraction
+    self.alpha = 0; self.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.93, 0.93), CGAffineTransformMakeTranslation(0, 14));   // spring-in when opened
+    [UIView animateWithDuration:0.55 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.6 options:UIViewAnimationOptionAllowUserInteraction
         animations:^{ self.alpha = 1; self.transform = CGAffineTransformIdentity; } completion:nil];
+    [self revealRows:_page];
 }
 - (void)dismiss {
     if (!self.superview) return; [self endEditing:YES];
-    [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionAllowUserInteraction
-        animations:^{ self.alpha = 0; self.transform = CGAffineTransformMakeScale(0.92, 0.92); }
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionAllowUserInteraction
+        animations:^{ self.alpha = 0; self.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.94, 0.94), CGAffineTransformMakeTranslation(0, 10)); }
         completion:^(BOOL d) { [self removeFromSuperview]; self.alpha = 1; self.transform = CGAffineTransformIdentity; }];
 }
 - (void)animTick:(CADisplayLink *)dl {
     gPhase = fmod(gPhase + dl.duration * 0.2, 1.0);
     if (gBd.superview) [gBd updatePhase:gPhase];
     UIColor *ac = cAccent();
-    for (OESldRow *r in _sliders) r.trk.fill.backgroundColor = ac;
+    for (OESldRow *r in _sliders) [r.trk tint:ac];
     for (OEBtn *b in _checks) if (b.selected) [self styleCheck:b];
-    [self styleTabs];
+    [self tintAccents]; [self styleTabs];
 }
 - (void)styleTabs {
-    _ind.backgroundColor = cAccent();
+    UIColor *ac = cAccent();
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    ((CAGradientLayer *)_ind.layer).colors = @[(id)ac.CGColor, (id)OEMix(ac, UIColor.whiteColor, 0.30).CGColor];
+    _ind.layer.shadowColor = ac.CGColor;
+    [CATransaction commit];
     for (int i = 0; i < NPAGES; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
-        UIColor *c = on ? ContrastOn(cAccent()) : cTxt();
+        UIColor *c = on ? ContrastOn(ac) : cTxt();
         t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
     }
 }
@@ -3759,7 +3954,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 - (void)placeIndicatorForOffset:(CGFloat)x {
     CGFloat f = MIN(MAX(x / _pw, 0), NPAGES - 1), a = floor(f), t = f - a; int s0 = (int)a, s1 = MIN(s0 + 1, NPAGES - 1);
     CGFloat ix = _tx[s0] + (_tx[s1] - _tx[s0]) * t, iw = _tw[s0] + (_tw[s1] - _tw[s0]) * t;
-    _ind.frame = CGRectMake(ix, 5, iw, 30);
+    _ind.frame = CGRectMake(ix, PILL_Y, iw, PILL_H);
     [self revealTabX:ix w:iw animated:NO];
 }
 - (void)updBar:(int)i {}   // v21: native scroll indicators are used instead of custom scrollbars
@@ -3770,19 +3965,20 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     if (sv != _pager) return;
     int slot = MIN(MAX((int)lround(sv.contentOffset.x / _pw), 0), NPAGES - 1), pg = kOrd[slot];
     if (pg == _page) return;
-    OETick(); _page = pg; [self styleTabs]; [self endEditing:YES];
+    OETick(); _page = pg; [self styleTabs]; [self endEditing:YES]; [self rememberPage]; [self revealRows:pg];
     [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{ [self placeIndicatorForOffset:self->_pager.contentOffset.x]; } completion:nil];
     if (pg == 7) [self phRefresh];
     if (pg == 2 && _plView) [self refreshPlayers];
 }
 - (void)showPage:(int)pg {
     [self endEditing:YES]; _page = pg; [self styleTabs];
-    int slot = kSlot[pg]; CGPoint off = CGPointMake(slot * _pw, 0); CGRect ir = CGRectMake(_tx[slot], 5, _tw[slot], 30);
+    int slot = kSlot[pg]; CGPoint off = CGPointMake(slot * _pw, 0); CGRect ir = CGRectMake(_tx[slot], PILL_Y, _tw[slot], PILL_H);
     if (!self.superview) { _pager.contentOffset = off; _ind.frame = ir; [self revealTabX:_tx[slot] w:_tw[slot] animated:NO]; }
     else {
         [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.2
             options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{ self->_pager.contentOffset = off; self->_ind.frame = ir; } completion:nil];
         [self revealTabX:_tx[slot] w:_tw[slot] animated:YES];
+        [self rememberPage]; [self revealRows:pg];
     }
     if (pg == 7) [self phRefresh];
     if (pg == 2 && _plView) [self refreshPlayers];
@@ -3793,9 +3989,22 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 }
 - (void)closeMenu { [self dismiss]; }
 - (void)drag:(UIPanGestureRecognizer *)g {
+    CGRect sb = self.superview.bounds;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        OETap();
+        [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+            animations:^{ self.transform = CGAffineTransformMakeScale(1.02, 1.02); self.alpha = 0.94; } completion:nil];
+    }
     CGPoint p = [g translationInView:self.superview];
-    self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
+    CGPoint c = CGPointMake(self.center.x + p.x, self.center.y + p.y);
+    if (!CGRectIsEmpty(sb)) { c.x = MIN(MAX(c.x, 40), sb.size.width - 40); c.y = MIN(MAX(c.y, 30), sb.size.height - 30); }
+    self.center = c;
     [g setTranslation:CGPointZero inView:self.superview];
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+            animations:^{ self.transform = CGAffineTransformIdentity; self.alpha = 1; } completion:nil];
+        if (!CGRectIsEmpty(sb)) [NSUserDefaults.standardUserDefaults setObject:@[@(c.x / sb.size.width), @(c.y / sb.size.height)] forKey:@"oe_pos"];
+    }
 }
 - (NSString *)builtName:(NSMutableAttributedString *)preview {
     unsigned a = 0, b = 0;
@@ -4105,6 +4314,9 @@ static void StartMod(void) {
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) { FastTick(); }];
     CADisplayLink *tk = [CADisplayLink displayLinkWithTarget:gOpener selector:@selector(frame)];   // v20.2: per-frame Telekill hold
     [tk addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    // v21.1: build the menu now (not on the first tap) and put every saved toggle / slider back after the game has settled
+    OEPanel *savedPanel = [OEPanel shared];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [savedPanel restoreSaved]; });
 }
 
 // ---- Small reusable "toast" popup shown after a successful login ----

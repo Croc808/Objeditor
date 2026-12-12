@@ -1,3 +1,6 @@
+// v21.2: (1) shared scene-scan cache (LiveActive / LiveAll, 0.5 s) used by every per-tick object scan; (2) Motion-blur fix: your own renderers are set to ForceNoMotion;
+//   (3) ANTI-GODMODE toggle (General tab); (4) World tab renamed Emotes (face.smiling icon); (5) Infinite currency = 2147413647 and Unlock all now work on the 6.5.6 build too (PlayerPrefs);
+//   (6) ammo lock is now 666/666.
 // v21.1 UI REDESIGN: (1) whole menu restyled - glowing header + accent line, gradient tab pill, card rows with an accent edge, glow switches, thicker glow sliders with detent ticks,
 //   section headers, spring/flash press feel, page reveal animation. All 14 themes + custom hex still drive every colour (accent / box / text / bg are read live, animated themes included).
 //   (2) SAVED SETTINGS: every toggle, slider value, the last open tab and the panel position are saved and re-applied automatically a moment after the mod starts (no need to open the menu).
@@ -348,8 +351,8 @@ static void FullHealthAndArmor(void *p) { ((void (*)(void *, void *))G(0x1003141
 static void SaveFloatSet(void *o, float v) { ((void (*)(void *, float, void *))G(0x1000e96cc))(o, v, NULL); }
 
 #define OFF_JBFUEL 48
-#define K_CASH_VALUE 999999999
-#define AMMO_LOCK 999
+#define K_CASH_VALUE 2147413647
+#define AMMO_LOCK 666
 #define RAPID_BULLETS 300
 
 static void *ModObj(int base) {
@@ -386,9 +389,18 @@ static void GodTick(void) {
 // Infinite jetpack: the real implementation (JetTick) lives further down, after the il2cpp reflection helpers it uses.
 static BOOL gJetOK;
 static void JetTick(void);
+static BOOL IL2Ready(void);   // defined further down with the il2cpp reflection helpers
+static void IL2PrefsSetInts(const char *const *keys, size_t n, int val);
 static void CashTick(void) {
-    if (gVer != 441 || !KlassAt(1)) return;
-    StorageSetInt("keyKolCoins", K_CASH_VALUE); StorageSetInt("keyKeychainKolCoins", K_CASH_VALUE); StorageSetInt("keyMonetBCount", K_CASH_VALUE);
+    if (gVer == 441) {
+        if (!KlassAt(1)) return;
+        StorageSetInt("keyKolCoins", K_CASH_VALUE); StorageSetInt("keyKeychainKolCoins", K_CASH_VALUE); StorageSetInt("keyMonetBCount", K_CASH_VALUE);
+        return;
+    }
+    if (gVer == 656 && IL2Ready()) {
+        static const char *const keys[] = { "keyKolCoins", "keyKeychainKolCoins", "keyMonetBCount" };
+        IL2PrefsSetInts(keys, sizeof keys / sizeof *keys, K_CASH_VALUE);
+    }
 }
 static const char *kUnlock[] = {
     "keyKeychainGun1", "keyKeychainGun2", "keyKeychainGun3", "keyKeychainGunBat", "keyKeychainGunSniper", "keyKeychainGunMinigun", "keyKeychainJetpack",
@@ -396,8 +408,8 @@ static const char *kUnlock[] = {
     "SMG", "shotgun", "ak47", "SniperRifle", "molotov", "molotovPatrick", "Revolver", "Knife", "easterGrenade", "easterGrenade_v2", "Chainsaw", "glock18", "SPAS12", "Brass_knuckles", "Electroshock", "flamethrower", "thompson", "rpg", "ICS_190_GLM", "molotovStolichnaya", "Gun_grenade_Matroshka", "Snowball", "Petard", "FrostGrenade", "PatricksDrink", "Cloverball", "Brass_knuckles_up1", "Brass_knuckles_up2", "Club", "Police_Baton_up1", "GunKnife_up1", "GunElectroshock_up1", "GunChainSaw_up1", "Golf_Club", "Golf_Club_up1", "Golf_Club_up2", "AxeFire", "GunBat_up1", "GunBat_up2", "AxeGolden", "katana", "katana_up1", "AxeFire_up1", "Candy", "Lightsaber", "CloverBat", "eaglGold", "eaglGold_up1", "eagl_Glushak", "eaglGlushak_up1", "Revolver_Pritcel", "Revolver_Pritcel_up1", "Beretta", "Beretta_Dual", "KelTec_Dual", "KelTec_Dual_up1", "EagleGolg_Dual", "EagleGolg_Dual_up1", "Eagle_Dual", "KelTec", "Revolvers_Dual", "Revolvers_Dual_up1", "Glock_Dual", "Glock_Dual_up1", "Beretta_Dual_up1", "KelTec_up1", "Unica", "Unica_UP1", "Flaregun", "RailRevolver", "RailRevolver_up1", "RailRevolver_up2", "Blaster", "Blaster_up1", "GunAk47_up1", "GunAk47_up2", "SPAS12_up1", "m16", "GunM16_up1", "Thompson_up1", "obrez", "mp5", "Beretta_ARX_160", "GunARX160_up1", "M2_tactikal", "KelTec_KSG15", "KelTec_KSG15_up1", "SMG_Dual", "ak74_Gold", "ak74_Gold_UP1", "ak74_Gold_UP2", "P90", "Famas_UP0", "Famas_UP1", "Famas_UP2", "obrez_up1", "obrez_up2", "SMG_Dual_up1", "SMG_up1", "SMG_up2", "Vector", "Vector_UP1", "Vector_UP2", "GunRemington_up0", "GunRemington_up1", "GunRemington_up2", "GunMinigun_up1", "SniperRifle_up1", "SniperBarrett", "SniperBarrett_up1", "ICS_190_GLM_up1", "GunRpg_up1", "m249", "M249_up1", "M249_up2", "M202", "ICS_190_easter", "ICS_190_easter_up1", "ICS_190_easter_up2", "M_14", "M_14_up1", "M_14_up2", "ToxicFlame", "LMG_249", "SVD", "SniperBarrett_Up2", "M202_up1", "Railgun", "SniperRifle_up2", "GunMinigun_up2", "Railgun_up2", "Railgun_up1", "Christmaszooka", "GunCrossbow", "GunBowLove"
 };
 static void UnlockTick(void) {
-    if (gVer != 441 || !KlassAt(1)) return;
-    for (size_t i = 0; i < sizeof kUnlock / sizeof kUnlock[0]; i++) StorageSetInt(kUnlock[i], 1);
+    if (gVer == 441) { if (!KlassAt(1)) return; for (size_t i = 0; i < sizeof kUnlock / sizeof kUnlock[0]; i++) StorageSetInt(kUnlock[i], 1); return; }
+    if (gVer == 656 && IL2Ready()) IL2PrefsSetInts(kUnlock, sizeof kUnlock / sizeof kUnlock[0], 1);
 }
 
 // ---- Anti-freeze / anti-snow: WeaponEffectWatcher immunity flags; No fall damage: ThirdPersonController.minHighForDamage ----
@@ -692,6 +704,7 @@ static NSString *DoCarJump(void) {
 //   v19.7: StealPrepCar() sets ownership/lock flags on the target car by name, ShowGetInCarButton() switches on the game's own get-in button. ----
 static BOOL KindOf(void *o, const char *nm);
 static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly);
+static long long LiveActive(void **arr);
 static BOOL IL2Ready(void);
 static void StealPrepCar(void *car);
 static void ShowGetInCarButton(void);
@@ -699,7 +712,7 @@ static void *FindNearestCar(void) {
     void *p = MyPlayer(); if (!p || !IL2Ready()) return NULL;
     void *pt = GetTransform(p); if (!pt) return NULL;
     V3 pp = GetPos(pt);
-    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+    void *arr = NULL; long long n = LiveActive(&arr);
     void *best = NULL; float bd = 12.f * 12.f;   // max grab distance: 12 m
     for (long long i = 0; i < n && arr; i++) {
         void *o = ArrAt(arr, i);
@@ -923,9 +936,9 @@ static void WeaponModsTick(void) {
         } else if (sv->applied & 4) { for (int k = 2; k < 6; k++) WPut(w, k, sv->o[k]); sv->applied &= ~4; }
         if (gRapid && L.wBul > 0 && sv->bo[0] > 0 && sv->bo[0] < 1000) { WPutI(w, L.wBul, RAPID_BULLETS); WPutI(w, L.wCBul, RAPID_BULLETS); sv->applied |= 8; }
         else if (sv->applied & 8) { WPutI(w, L.wBul, sv->bo[0]); WPutI(w, L.wCBul, sv->bo[1]); sv->applied &= ~8; }
-        if (gAmmo) {   // EVERY weapon in your slots, clip AND reserve, current AND max, always 999/999
-            WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);   // clip 999/999
-            WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);   // reserve 999/999
+        if (gAmmo) {   // EVERY weapon in your slots, clip AND reserve, current AND max, always 666/666
+            WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);   // clip 666/666
+            WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);   // reserve 666/666
             sv->applied |= 16;
         } else if (sv->applied & 16) {
             int c = 0;
@@ -960,12 +973,13 @@ static void PlayerScaleTick(void);   // defined further down with the size slide
 static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
+static void AntiGodTick(void);       // v21.2 anti-godmode (defined after AutoShootTick)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
 static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1065,7 +1079,31 @@ static long long IL2LiveBehavioursEx(void **arr, BOOL activeOnly) {
     if (!SafeRead((char *)ret + 0x18, &len, 8) || len <= 0 || len > 20000) return 0;
     *arr = ret; return len;
 }
-static long long IL2LiveBehaviours(void **arr) { return IL2LiveBehavioursEx(arr, NO); }
+__attribute__((unused)) static long long IL2LiveBehaviours(void **arr) { return IL2LiveBehavioursEx(arr, NO); }
+// v21.2: one shared scene scan per 0.5 s instead of every feature re-scanning the whole scene on its own timer.
+static void *gLCArrA; static long long gLCLenA; static CFAbsoluteTime gLCAtA;
+static void *gLCArrN; static long long gLCLenN; static CFAbsoluteTime gLCAtN;
+static long long LiveActive(void **arr) {   // shared cache for every "active objects" scan
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gLCAtA > 0.5) { gLCAtA = now; gLCArrA = NULL; gLCLenA = IL2LiveBehavioursEx(&gLCArrA, YES); }
+    *arr = gLCArrA; return gLCLenA;
+}
+static long long LiveAll(void **arr) {   // shared cache for every "all objects, inactive included" scan
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gLCAtN > 0.5) { gLCAtN = now; gLCArrN = NULL; gLCLenN = IL2LiveBehavioursEx(&gLCArrN, NO); }
+    *arr = gLCArrN; return gLCLenN;
+}
+// v21.2: sets PlayerPrefs ints through il2cpp (6.5.6 build) - used by Infinite currency and Unlock all.
+static void IL2PrefsSetInts(const char *const *keys, size_t n, int val) {
+    void *ue = IL2Image("UnityEngine"); if (!ue) ue = IL2Image("UnityEngine.CoreModule");
+    void *k = ue ? gIL2.class_from_name(ue, "UnityEngine", "PlayerPrefs") : NULL;
+    void *setI = k ? IL2FindMethod(k, "SetInt", 2) : NULL; if (!setI) return;
+    for (size_t i = 0; i < n; i++) {
+        void *sk = gIL2.string_new(keys[i]); int v = val; void *args[2] = { sk, &v }, *exc = NULL;
+        gIL2.runtime_invoke(setI, NULL, args, &exc);
+    }
+    void *sv = IL2FindMethod(k, "Save", 0); if (sv) { void *e = NULL; gIL2.runtime_invoke(sv, NULL, NULL, &e); }
+}
 typedef struct { unsigned long (*image_get_class_count)(void *); void *(*image_get_class)(void *, unsigned long);
     void (*field_static_get_value)(void *, void *); void (*field_static_set_value)(void *, void *);
     void *(*array_new)(void *, unsigned long); void *(*get_corlib)(void); void *(*method_get_param)(void *, unsigned);
@@ -1206,7 +1244,7 @@ static BOOL BoostButtonHeld(void) {
     if (gBB) { void *k = NULL; if (!SafeRead(gBB, &k, 8) || k != gBBk) gBB = NULL; }
     if (!gBB) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gBBt < 0.5) return NO; gBBt = now;
-        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+        void *arr = NULL; long long n = LiveActive(&arr);
         for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && KindOf(o, "CarBoostButton")) { gBB = o; SafeRead(o, &gBBk, 8); break; } }
         if (!gBB) return NO;
     }
@@ -1240,7 +1278,7 @@ static void ShowGetInCarButton(void) {
     if (holder) { void *k = NULL; if (!SafeRead(holder, &k, 8) || k != holderK) holder = NULL; }
     if (!holder) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - t < 2.0) return; t = now;
-        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO);
+        void *arr = NULL; long long n = LiveAll(&arr);
         for (long long i = 0; i < n && arr && !holder; i++) { void *o = ArrAt(arr, i); if (!o) continue;
             for (NSArray *f in FieldList(o)) if ([f[1] intValue] == 18 && !strcasecmp([f[0] UTF8String], "buttonGetInCar")) { holder = o; off = [f[2] intValue]; SafeRead(o, &holderK, 8); break; } }
         if (!holder) return;
@@ -1290,7 +1328,7 @@ static void CooldownTick(void) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (!gCDList || now - gCDT > 1.0) {
         gCDT = now; NSMutableArray *a = [NSMutableArray array];
-        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO);
+        void *arr = NULL; long long n = LiveAll(&arr);
         for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (!o) continue;
             NSArray *fl = CDFields(o); if (!fl.count) continue; void *k = NULL; SafeRead(o, &k, 8);
             for (NSArray *f in fl) [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], f[2]]]; }
@@ -1487,7 +1525,7 @@ static void *JetFind(void *p, void *tc) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (now - gJLive < 1.0) return NULL;
         gJLive = now;
-        void *arr = NULL; long long n = IL2LiveBehaviours(&arr);
+        void *arr = NULL; long long n = LiveAll(&arr);
         for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && ObjIs(o, "JetpackBehavior")) return o; }
     }
     return NULL;
@@ -1633,7 +1671,7 @@ static NSArray *V3FieldList(void *obj) {
 static int LivePlayers(void **out, int max) {
     if (gVer != 656 || !IL2Ready()) return 0;
     void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL;
-    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES); int c = 0;
+    void *arr = NULL; long long n = LiveActive(&arr); int c = 0;
     for (long long i = 0; i < n && arr && c < max; i++) {
         void *o = ArrAt(arr, i);
         if (!o || o == me || !SafeObj(o) || !KindOf(o, "PlayerBehavior")) continue;
@@ -1983,6 +2021,41 @@ static void AutoShootTick(void) {
     void *exc = NULL; gIL2.runtime_invoke(kM, w, NULL, &exc);
 }
 
+// ---- v21.2 ANTI-GODMODE: real spawn protection expires; a cheater holds isImmortal true forever. Hooks your own shot (clip count dropping) and checks whatever your crosshair hit. ----
+static BOOL gAntiGod; static int gAntiGodKills;
+static void *gAGWeapon; static int gAGLastClip = -1;
+static void AntiGodTick(void) {
+    if (!gAntiGod || gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    if (!w) { gAGWeapon = NULL; return; }
+    int clip = 0; SafeRead((char *)w + L.ch, &clip, 4);
+    if (w != gAGWeapon) { gAGWeapon = w; gAGLastClip = clip; return; }
+    BOOL shot = clip < gAGLastClip; gAGLastClip = clip;
+    if (!shot) return;
+    ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
+    ICALL(rc, "UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast");
+    ICALL(df, "UnityEngine.Object::Destroy");
+    void *cam = MainCam(); if (!s2r || !rc || !df || !cam) return;
+    CGSize sb = UIScreen.mainScreen.bounds.size;
+    float sx = (float)ScreenW() / sb.width, sy = (float)ScreenH() / sb.height;
+    V3 sp = { (float)(sb.width / 2 * sx), (float)(ScreenH() - sb.height / 2 * sy), 0 };
+    Ray ray; RaycastHit hit; memset(&hit, 0, sizeof hit);
+    ((void (*)(void *, V3 *, Ray *))s2r)(cam, &sp, &ray);
+    if (!((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -1, 2) || !hit.collider) return;
+    void *ct = GetTransform(hit.collider); void *root = ct ? TransformRoot(ct) : NULL;
+    void *pbArr = NULL; long long pn = root ? CompsInChildren(root, "Assembly-CSharp", "", "PlayerBehavior", &pbArr) : 0;
+    void *pb = (pn > 0 && pbArr) ? ArrAt(pbArr, 0) : NULL;
+    if (!pb || pb == p || !SafeObj(pb)) return;
+    unsigned char imm = 0;
+    if (!SafeRead((char *)pb + L.immortal, &imm, 1) || imm != 1) return;   // only a genuinely god-moded target
+    *(unsigned char *)((char *)pb + L.immortal) = 0;
+    if (L.hp > 0) *(int *)((char *)pb + L.hp) = 0;
+    void *targetGo = root ? GOOf(root) : GOOf(hit.collider);
+    if (targetGo) ((void (*)(void *, float))df)(targetGo, 0.f);
+    gAntiGodKills++;
+}
+
 // ---- Infinite ammo on EVERY live weapon (v18.4): besides the weapons in your slots (WeaponModsTick), every active BaseWeapon in the scene is
 //   found (rate-limited scan, class chain checked by name) and its clip + reserve, current AND max, is written to 999 every 20 ms, so the
 //   number never changes when you shoot. A cached weapon is only written while its class pointer still matches (guards freed objects). ----
@@ -1992,7 +2065,7 @@ static void AmmoAllTick(void) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (!gAW || now - gAWT > 0.5) {
         gAWT = now; NSMutableArray *a = [NSMutableArray array];
-        void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+        void *arr = NULL; long long n = LiveActive(&arr);
         for (long long i = 0; i < n && arr; i++) {
             void *o = ArrAt(arr, i); if (!o || !KindOf(o, "BaseWeapon")) continue;
             void *k = NULL; if (!SafeRead(o, &k, 8)) continue;
@@ -2262,6 +2335,19 @@ static void PlayerScaleTick(void) {
 #import "oe_photon.h"
 #import "oe_photon_host.h"
 
+// v21.2: Motion blur - don't blur your own model. Unity drives motion blur from each Renderer's motion-vector output; ForceNoMotion removes a renderer from that without touching anyone else's.
+static void MotionBlurFixTick(void) {
+    if (gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) return;
+    static void *lastP;
+    if (p == lastP) return;   // only needs doing once per player object
+    void *m = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_motionVectorGenerationMode", 1);
+    if (!m) return;
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Renderer", &arr);
+    int noMotion = 2; void *args[1] = { &noMotion };   // 2 = ForceNoMotion
+    for (long long i = 0; i < n && arr; i++) { void *r = ArrAt(arr, i); if (r) Inv(m, r, args); }
+    lastP = p;
+}
 static void OEEmoteTick(void);
 static void Enforce(void) {
     static int tick;
@@ -2279,6 +2365,7 @@ static void Enforce(void) {
     if (tick % 2 == 0) SilentAimTick();
     TelekillScan();
     AkimboTick();       // v20.2
+    MotionBlurFixTick();   // v21.2
     if (gCash && tick % 10 == 0) CashTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
@@ -2384,7 +2471,7 @@ static BOOL PosOK(V3 p) { return p.x == p.x && p.y == p.y && p.z == p.z && fabsf
 // spawn list entries: @[name, x, y, z]
 static NSArray *SpawnEntry(NSString *n, V3 p) { return @[n, @(p.x), @(p.y), @(p.z)]; }
 static void GatherSpawns(NSMutableArray *out, void *tarr, long long tn) {
-    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+    void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr; i++) {   // 1) live SpawnPoint* script objects
         void *o = ArrAt(arr, i); if (!o || !SafeObj(o) || !KindOfPrefix(o, "SpawnPoint")) continue;
         void *t = GetTransform(o); if (!t) continue; V3 p = GetPos(t); if (!PosOK(p)) continue;
@@ -3273,8 +3360,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"tray.full.fill", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"World", @"Settings", @"Log", @"Photon"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -3367,6 +3454,9 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
+    [self check:@"Anti-godmode (kills anyone stuck in permanent godmode when you shoot them)" pg:0 on:NO act:^(BOOL on) {
+        gAntiGod = on; gAGWeapon = NULL; gAGLastClip = -1;
+        [me setInfo:on ? @"Anti-godmode ON - shoot a god-moded player to kill them" : @"Anti-godmode OFF"]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
     [self header:@"IMMUNITY" pg:0];
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
@@ -3493,7 +3583,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         OESldRow *r = [self slider:cn[i] pg:3 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:100.f act:^(float v) { [me colChanged]; }];
         [_colRows addObject:r];
     }
-    // ==== World tab (pg:4): effects + emotes ====
+    // ==== Emotes tab (pg:4) ====
     [self header:@"EFFECTS" pg:4];
     [self note:@"EFFECTS: shown on you, and sent to other players with 0 damage. MOVES: everyone sees them. EMOTES: you, plus friends with this mod if sharing is on. For prison emotes, visit the prison map once per game launch." pg:4];
     for (int i = 0; i < 3; i++)
@@ -4075,7 +4165,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 }
 - (void)setAmmo:(BOOL)on {
     gAmmo = on; gAW = nil; WeaponModsTick(); AmmoAllTick();
-    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 999/999, even while shooting)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
+    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 666/666, even while shooting)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
 }
 - (void)setRapid:(BOOL)on {
     gRapid = on; WeaponModsTick();
@@ -4107,11 +4197,11 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 }
 - (void)setCash:(BOOL)on {
     gCash = on; if (on) CashTick();
-    [self setInfo:on ? (gVer == 441 ? @"Infinite currency ON (cash + gold set to 999,999,999)" : @"Infinite currency is 4.4.1 only") : @"Infinite currency OFF"];
+    [self setInfo:on ? @"Infinite currency ON (cash + gold set to 2,147,413,647)" : @"Infinite currency OFF"];
 }
 - (void)setUnlock:(BOOL)on {
     gUnlock = on; if (on) UnlockTick();
-    [self setInfo:on ? (gVer == 441 ? @"Unlock all ON (experimental) - reopen the shop/arsenal to check" : @"Unlock all is 4.4.1 only") : @"Unlock all OFF"];
+    [self setInfo:on ? @"Unlock all ON (experimental) - reopen the shop/arsenal to check" : @"Unlock all OFF"];
 }
 - (void)tpEnemy {
     void *me = MyPlayer(); if (!me) { [self setInfo:@"No player found (start a mission first)"]; return; }

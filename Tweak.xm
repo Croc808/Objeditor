@@ -2977,41 +2977,68 @@ static __attribute__((unused)) void FloatBtn(int which, BOOL on) {
 }
 
 // oe_emotes.h - emotes (local) + fire / toxic / ice on YOUR player (others see them through the game's AddWeaponEffectRPC). 6.5.6 only.
-static const char *kEmotes[] = { "Pushups","Sleep","Aggro","Knock","wave","praise","HeadBang","Floating","Lay","Dead_Lay",
-  "Dead","Death","death_Burn","dead_Burn","death_Choke","dead_Choke","death_Freeze","dead_Freeze","death_Headshot","dead_Headshot",
-  "downed","downedDead","downedDeath","standUp","Wake_Up","dropRoll","dropDown","Respawn","Falling","Jumping","Landing",
-  "Hit_By_Car_Big","Hit_By_Car_Little","Idle","Walk","Slow_Walk","walkcasual","run","strafe","StrafeL","StrafeR","Backwards",
-  "ladderUp","ladderIdle","ladderDown","swimIdle","swimRun","moto_idle","moto_lift","explore_demo","female_explore_demo",
-  "female_walk","female_run","bodyidle","bodywalk" };
+// ---- Emotes v2: the player is a Mecanim Animator ("player_mecanim"), not legacy Animation. Prison emotes borrow the prison's Inmate_Controller; the rest are states of the player's own controller. ----
+static const char *kEmotes[] = { "Pushups", "Sleep", "Aggro", "Knock", "Drop roll", "Drop down", "Hard drop", "Falling", "Jump", "Respawn", "Downed death", "Swim dead", "Death", "Swim", "Ladder", "Demo", "Pull" };
+static const char *kEmState[] = { "Pushups", "Sleep", "Aggro", "Knock", "DropRoll", "DropDown", "DropDownMajor", "Falling", "Jump", "Respawn", "Downed Death", "Swim Dead", "Death", "Swim", "Ladder", "Demo", "Pull" };
 #define NEMOTE ((int)(sizeof kEmotes / sizeof *kEmotes))
+#define EM_PRISON 4   // the first 4 emotes come from the prison's Inmate_Controller
 static int gEmote = -1;
 static void *AnimM(const char *cls, const char *m, int n) { return MethodOn("UnityEngine", "UnityEngine", cls, m, n); }
-static void *FindClip(const char *name) {
-    void *ty = TypeObj("UnityEngine", "UnityEngine", "AnimationClip"), *a[1] = { ty };
+static void *FindByName(const char *cls, const char *name) {
+    void *ty = TypeObj("UnityEngine", "UnityEngine", cls), *a[1] = { ty };
     void *arr = ty ? Inv(AnimM("Resources", "FindObjectsOfTypeAll", 1), NULL, a) : NULL; long long n = 0;
-    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n > 20000) return NULL;
+    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0 || n > 20000) return NULL;
     for (long long i = 0; i < n; i++) { void *c = ArrAt(arr, i); if (c && [NameOf(c) isEqualToString:@(name)]) return c; }
     return NULL;
 }
-// play = YES starts the clip on layer 10 (above the game's own walk/idle), NO stops it. Returns how many Animation components took it.
-static int EmoteApplyTo(void *p, int e, BOOL play) {
-    if (!p || !IL2Ready() || e < 0) return 0;
-    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Animation", &arr);
-    void *str = gIL2.string_new(kEmotes[e]), *a1[1] = { str }; int done = 0;
+static void *AnimatorOf(void *p) {
+    void *arr = NULL, *first = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Animator", &arr);
     for (long long i = 0; i < n && arr; i++) {
-        void *an = ArrAt(arr, i); if (!SafeObj(an)) continue;
-        if (!play) { Inv(AnimM("Animation", "Stop", 1), an, a1); continue; }
-        void *st = Inv(AnimM("Animation", "get_Item", 1), an, a1);
-        if (!st) { void *clip = FindClip(kEmotes[e]); if (!clip) continue; void *a2[2] = { clip, str };
-            Inv(AnimM("Animation", "AddClip", 2), an, a2); st = Inv(AnimM("Animation", "get_Item", 1), an, a1); }
-        if (!st) continue;
-        int layer = 10, loop = 2; void *l[1] = { &layer }, *w[1] = { &loop };
-        Inv(AnimM("AnimationState", "set_layer", 1), st, l); Inv(AnimM("AnimationState", "set_wrapMode", 1), st, w);
-        Inv(AnimM("Animation", "CrossFade", 1), an, a1); done++;
+        void *c = ArrAt(arr, i); if (!SafeObj(c)) continue;
+        if (!first) first = c;
+        if ([NameOf(GOOf(c)).lowercaseString containsString:@"mecanim"]) return c;
     }
-    return done;
+    return first;
 }
-
+static void *AnimPlayStr(void) {   // Animator.Play(string, int, float) - found by its parameter types because Play(int,int,float) also exists
+    static void *m; if (m) return m;
+    if (!IL2XReady()) return NULL;
+    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+    void *k = img ? gIL2.class_from_name(img, "UnityEngine", "Animator") : NULL, *it = NULL, *mm;
+    while (k && (mm = gIL2.class_get_methods(k, &it))) {
+        const char *n = gIL2.method_get_name(mm);
+        if (n && !strcmp(n, "Play") && gIL2.method_get_param_count(mm) == 3 && gIL2.type_get_type(gX.method_get_param(mm, 0)) == 14) { m = mm; break; }
+    }
+    return m;
+}
+// play = YES keeps the emote's state running (re-entered if the game's own controller leaves it); NO gives the player back to the game.
+static int EmoteApplyTo(void *p, int e, BOOL play) {
+    static NSMutableDictionary *swapped; if (!swapped) swapped = [NSMutableDictionary dictionary];
+    if (!p || !IL2Ready() || e < 0 || e >= NEMOTE) return 0;
+    void *an = AnimatorOf(p); if (!an) return 0;
+    NSValue *key = [NSValue valueWithPointer:an], *orig = swapped[key]; BOOL prison = e < EM_PRISON;
+    int layer = 0; float t0 = 0;
+    if ((!play || !prison) && orig) {   // put the player's own controller back
+        void *a1[1] = { orig.pointerValue }; Inv(AnimM("Animator", "set_runtimeAnimatorController", 1), an, a1);
+        [swapped removeObjectForKey:key]; orig = nil;
+    }
+    void *str = gIL2.string_new(kEmState[play ? e : 0]);
+    if (!play) {
+        if (!prison) { void *pa[3] = { gIL2.string_new("Idle"), &layer, &t0 }; Inv(AnimPlayStr(), an, pa); }
+        return 1;
+    }
+    if (prison && !orig) {   // needs the prison map loaded once (it is kept loaded afterwards)
+        void *ctl = FindByName("RuntimeAnimatorController", "Inmate_Controller"); if (!ctl) return 0;
+        void *cur = Inv(AnimM("Animator", "get_runtimeAnimatorController", 0), an, NULL); if (!cur) return 0;
+        void *a1[1] = { ctl }; Inv(AnimM("Animator", "set_runtimeAnimatorController", 1), an, a1);
+        swapped[key] = [NSValue valueWithPointer:cur];
+    }
+    void *ha[1] = { str }, *la[1] = { &layer };
+    void *hb = Inv(AnimM("Animator", "StringToHash", 1), NULL, ha), *info = Inv(AnimM("Animator", "GetCurrentAnimatorStateInfo", 1), an, la);
+    int hash = 0, cur = 0; if (hb) SafeRead((char *)hb + 0x10, &hash, 4); if (info) SafeRead((char *)info + 0x10, &cur, 4);
+    if (!(hb && info && cur == hash)) { void *pa[3] = { str, &layer, &t0 }; Inv(AnimPlayStr(), an, pa); }
+    return 1;
+}
 static int EmoteApply(int e, BOOL play) { return EmoteApplyTo(MyPlayer(), e, play); }
 
 // ---- Effects. EffectType: Freeze 1, Fire 3, Toxic 5 ----
@@ -3071,14 +3098,12 @@ static void FxSpawn(int i, void *p) {
     TSetParent(t, pt, YES);
     gFxGO[i] = go; SafeRead(go, &gFxK[i], 8);
 }
-// ---- Keep prison clips loaded after you leave the prison map (until the game restarts) ----
+// ---- Keep the prison's animator controller loaded after you leave the prison map (until the game restarts) ----
 static void KeepClips(void) {
     static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - last < 10) return; last = now;
-    for (int i = 0; i < 4; i++) {   // Pushups, Sleep, Aggro, Knock
-        void *c = FindClip(kEmotes[i]); int keep = 32; void *a[1] = { &keep };   // DontUnloadUnusedAsset
-        if (c) Inv(AnimM("Object", "set_hideFlags", 1), c, a);
-    }
+    void *c = FindByName("RuntimeAnimatorController", "Inmate_Controller"); int keep = 32; void *a[1] = { &keep };   // DontUnloadUnusedAsset
+    if (c) Inv(AnimM("Object", "set_hideFlags", 1), c, a);
 }
 // ---- Friends with this mod: the emote number travels in your name as an invisible tag [FE00nn][-] ----
 static BOOL gShare;
@@ -3154,7 +3179,8 @@ static void OEEmoteTick(void) {   // 0.1 s
     KeepClips();
     static CFAbsoluteTime sent;
     if (gShare && gEmote >= 0 && now - sent > 3) { sent = now; SendTag(gEmote); }
-    if (now - last > 0.5) { last = now; if (gEmote >= 0) EmoteApply(gEmote, YES); WatchFriends(); }
+    if (gEmote >= 0) EmoteApply(gEmote, YES);   // every 0.1 s so the game cannot pull you out of the emote
+    if (now - last > 0.5) { last = now; WatchFriends(); }
 }
 
 #define NPAGES 8

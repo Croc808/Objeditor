@@ -1807,7 +1807,7 @@ static int KillInRadiusEx(float R, BOOL players) {
         [done addObject:k]; ((void (*)(void *, float))df)(victim, 0.f); n++;
     }
     if (players && gVer == 656 && IL2Ready()) {   // v21.5: other players, local-only (same technique as anti-godmode)
-        void *live[TK_MAX]; int nl = LivePlayers(live, TK_MAX);
+        void *live[32]; int nl = LivePlayers(live, 32);
         for (int i = 0; i < nl; i++) {
             void *pb = live[i]; if (!UAlive(pb)) continue;
             void *lt = GetTransform(pb); if (!lt) continue;

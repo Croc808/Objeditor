@@ -1,3 +1,4 @@
+// v21.4: narrow named targets for currency (live "settings" object) and unlock (on-screen shop buttons); anti-godmode reworked (hit, then watch health ~0.3 s); shared held-weapon cache.
 // v21.3: (1) screen-wide blur overlay (OEMotion) removed - Smooth frames kept; (2) motion blur now switched off on characters (yours + other players) instead; (3) both toggles moved next to Free camera;
 //   (4) anti-godmode + ammo lock use HeldWeapon() (CurWeapon() returns nothing on this build); new AmmoHeldTick re-locks whatever is in your hand every 20 ms;
 //   (5) currency / unlock also write the live in-memory fields (CashFieldTick / UnlockFieldTick), not just PlayerPrefs.
@@ -1360,52 +1361,53 @@ static NSString *CooldownDiag(void) {
     return s.length ? s : @"No respawn/cooldown fields found on live objects - open the car spawn menu first";
 }
 
-// v21.3: PlayerPrefs alone doesn't move a value already cached in a live object. These hold the live fields directly too.
-static NSMutableArray *gCashFields; static CFAbsoluteTime gCashScanAt;
-static BOOL CashFieldName(const char *fn) {
-    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
-    if ([s containsString:@"max"] || [s containsString:@"price"] || [s containsString:@"cost"] || [s containsString:@"required"] || [s containsString:@"need"]) return NO;
-    return [s containsString:@"coin"] || [s containsString:@"cash"] || [s containsString:@"gold"] || [s containsString:@"money"] || [s containsString:@"balance"] || [s containsString:@"currency"];
+// v21.4: the v21.3 scan touched up to 20000 live objects (templates included) every cycle - too broad, and the likely crash source
+// right as the shop/match tears down objects. Replaced with two NARROW, NAMED targets.
+static BOOL SafeObj(void *o);   // defined further down (v20.2 helpers)
+static void *gSettingsObj, *gSettingsK; static CFAbsoluteTime gSettingsAt;
+static void *FindSettingsObj(void) {
+    if (gSettingsObj) { void *k = NULL; if (SafeRead(gSettingsObj, &k, 8) && k == gSettingsK) return gSettingsObj; gSettingsObj = NULL; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gSettingsAt < 1.0) return NULL; gSettingsAt = now;
+    void *arr = NULL; long long n = LiveAll(&arr);
+    for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && KindOf(o, "settings")) { gSettingsObj = o; SafeRead(o, &gSettingsK, 8); return o; } }
+    return NULL;
 }
+// Writes the live "settings" singleton's own currency fields directly - PlayerPrefs.SetInt only touches disk.
 static void CashFieldTick(void) {
     if (!gCash || gVer != 656 || !IL2Ready()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!gCashFields || now - gCashScanAt > 1.0) {
-        gCashScanAt = now; NSMutableArray *a = [NSMutableArray array];
-        void *arr = NULL; long long n = LiveAll(&arr);
-        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (!o) continue;
-            for (NSArray *f in FieldList(o)) { if ([f[1] intValue] != 8 || !CashFieldName([f[0] UTF8String])) continue;
-                void *k = NULL; SafeRead(o, &k, 8);
-                [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], f[2]]]; } }
-        gCashFields = a;
-    }
-    for (NSArray *e in gCashFields) {
-        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
-        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
-        WPutI(o, [e[2] intValue], K_CASH_VALUE);
+    void *s = FindSettingsObj(); if (!s) return;
+    static const char *intNames[] = { "cashCountForLabels", "monetBCountForLabels", "saveCashCount", "saveMonetBCount" };
+    static const char *dirtyNames[] = { "needSaveCashToStorager", "needSaveMonetBToStorager" };
+    for (NSArray *f in FieldList(s)) {
+        int tt = [f[1] intValue]; const char *fn = [f[0] UTF8String];
+        if (tt == 8) for (size_t i = 0; i < sizeof intNames / sizeof *intNames; i++) if (!strcasecmp(fn, intNames[i])) WPutI(s, [f[2] intValue], K_CASH_VALUE);
+        if (tt == 2) for (size_t i = 0; i < sizeof dirtyNames / sizeof *dirtyNames; i++) if (!strcasecmp(fn, dirtyNames[i])) {
+            unsigned char *p = (unsigned char *)s + [f[2] intValue], cur = 0; if (SafeRead(p, &cur, 1) && cur != 1) *p = 1;
+        }
     }
 }
-static NSMutableArray *gUnlockFields; static CFAbsoluteTime gUnlockScanAt;
-static BOOL UnlockFieldName(const char *fn) {
-    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
-    return [s containsString:@"unlock"] || [s containsString:@"owned"] || [s containsString:@"purchased"] || [s containsString:@"bought"];
-}
+// Marks every shop button currently ON SCREEN as owned via its own "product" field. Only ever touches live
+// MarketProductButton/MarketVehicleSkinButton/MarketVehicleUpgradeButton instances, which only exist while the shop is open.
 static void UnlockFieldTick(void) {
     if (!gUnlock || gVer != 656 || !IL2Ready()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!gUnlockFields || now - gUnlockScanAt > 2.0) {
-        gUnlockScanAt = now; NSMutableArray *a = [NSMutableArray array];
-        void *arr = NULL; long long n = LiveAll(&arr);
-        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (!o) continue;
-            for (NSArray *f in FieldList(o)) { if ([f[1] intValue] != 2 || !UnlockFieldName([f[0] UTF8String])) continue;
-                void *k = NULL; SafeRead(o, &k, 8);
-                [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], f[2]]]; } }
-        gUnlockFields = a;
-    }
-    for (NSArray *e in gUnlockFields) {
-        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL; int off = [e[2] intValue];
-        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
-        unsigned char v = 0; if (SafeRead((char *)o + off, &v, 1) && v != 1) *(unsigned char *)((char *)o + off) = 1;
+    void *arr = NULL; long long n = LiveActive(&arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *o = ArrAt(arr, i); if (!o) continue;
+        if (!KindOf(o, "MarketProductButton") && !KindOf(o, "MarketVehicleSkinButton") && !KindOf(o, "MarketVehicleUpgradeButton")) continue;
+        void *prod = NULL;
+        for (NSArray *f in FieldList(o)) {
+            if ([f[1] intValue] != 18) continue;
+            const char *fn = [f[0] UTF8String]; if (strcasecmp(fn, "product") && strcasecmp(fn, "productToBuy")) continue;
+            if (SafeRead((char *)o + [f[2] intValue], &prod, 8) && prod) break;
+            prod = NULL;
+        }
+        if (!prod || !SafeObj(prod)) continue;
+        for (NSArray *f in FieldList(prod)) {
+            if ([f[1] intValue] != 2) continue;
+            const char *fn = [f[0] UTF8String]; if (strcasecmp(fn, "_purchased") && strcasecmp(fn, "purchased")) continue;
+            unsigned char *p = (unsigned char *)prod + [f[2] intValue], cur = 0;
+            if (SafeRead(p, &cur, 1) && cur != 1) *p = 1;
+        }
     }
 }
 
@@ -2074,14 +2076,48 @@ static void AutoShootTick(void) {
     void *exc = NULL; gIL2.runtime_invoke(kM, w, NULL, &exc);
 }
 
-// ---- v21.2 ANTI-GODMODE: real spawn protection expires; a cheater holds isImmortal true forever. Hooks your own shot (clip count dropping) and checks whatever your crosshair hit. ----
+// ---- v21.4 ANTI-GODMODE REWORK. isImmortal is local-only (never synced), so checking it on a remote player is always 0 - that's why
+//   it never fired. Real signal: after a confirmed hit, watch their health for a short window; a normal player's health drops, a
+//   god-moded one doesn't - THAT player gets killed. isImmortal is still checked too as a bonus instant path. ----
 static BOOL gAntiGod; static int gAntiGodKills;
 static void *gAGWeapon; static int gAGLastClip = -1;
-static void *HeldWeapon(void);   // defined further down
+static void *HeldWeapon(void);
+static void *HeldWeaponCached(void);
+#define AG_MAX 6
+#define AG_WINDOW 0.3
+typedef struct { void *pb, *k; int hpSnap; CFAbsoluteTime t; } AGPending;
+static AGPending gAGPend[AG_MAX]; static int gAGPendN;
+static void AGForget(int i) { gAGPend[i] = gAGPend[--gAGPendN]; }
+static void AGWatch(void *pb) {
+    void *k = NULL; if (!SafeRead(pb, &k, 8)) return;
+    for (int i = 0; i < gAGPendN; i++) if (gAGPend[i].pb == pb) return;
+    if (gAGPendN >= AG_MAX) AGForget(0);
+    int hp = 0; SafeRead((char *)pb + L.hp, &hp, 4);
+    AGPending e; e.pb = pb; e.k = k; e.hpSnap = hp; e.t = CFAbsoluteTimeGetCurrent();
+    gAGPend[gAGPendN++] = e;
+}
+static void AGResolve(void) {
+    ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    for (int i = gAGPendN - 1; i >= 0; i--) {
+        AGPending *e = &gAGPend[i]; void *k2 = NULL;
+        if (!SafeRead(e->pb, &k2, 8) || k2 != e->k) { AGForget(i); continue; }
+        if (now - e->t < AG_WINDOW) continue;
+        int hp = 0; SafeRead((char *)e->pb + L.hp, &hp, 4);
+        if (hp < e->hpSnap - 1) { AGForget(i); continue; }   // health actually dropped - normal hit
+        *(unsigned char *)((char *)e->pb + L.immortal) = 0;
+        if (L.hp > 0) *(int *)((char *)e->pb + L.hp) = 0;
+        void *t = GetTransform(e->pb); void *root = t ? TransformRoot(t) : NULL;
+        void *targetGo = root ? GOOf(root) : GOOf(e->pb);
+        if (targetGo) ((void (*)(void *, float))df)(targetGo, 0.f);
+        gAntiGodKills++; AGForget(i);
+    }
+}
 static void AntiGodTick(void) {
-    if (!gAntiGod || gVer != 656 || !IL2Ready()) return;
+    if (!gAntiGod || gVer != 656 || !IL2Ready()) { gAGPendN = 0; return; }
     void *p = MyPlayer(); if (!p) return;
-    void *w = HeldWeapon();   // was CurWeapon(all, &n) - always NULL on this build, so this never fired
+    AGResolve();
+    void *w = HeldWeaponCached();
     if (!w) { gAGWeapon = NULL; return; }
     int clip = 0; SafeRead((char *)w + L.ch, &clip, 4);
     if (w != gAGWeapon) { gAGWeapon = w; gAGLastClip = clip; return; }
@@ -2089,8 +2125,7 @@ static void AntiGodTick(void) {
     if (!shot) return;
     ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
     ICALL(rc, "UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast");
-    ICALL(df, "UnityEngine.Object::Destroy");
-    void *cam = MainCam(); if (!s2r || !rc || !df || !cam) return;
+    void *cam = MainCam(); if (!s2r || !rc || !cam) return;
     CGSize sb = UIScreen.mainScreen.bounds.size;
     float sx = (float)ScreenW() / sb.width, sy = (float)ScreenH() / sb.height;
     V3 sp = { (float)(sb.width / 2 * sx), (float)(ScreenH() - sb.height / 2 * sy), 0 };
@@ -2101,17 +2136,11 @@ static void AntiGodTick(void) {
     void *pbArr = NULL; long long pn = root ? CompsInChildren(root, "Assembly-CSharp", "", "PlayerBehavior", &pbArr) : 0;
     void *pb = (pn > 0 && pbArr) ? ArrAt(pbArr, 0) : NULL;
     if (!pb || pb == p || !SafeObj(pb)) return;
-    unsigned char imm = 0;
-    if (!SafeRead((char *)pb + L.immortal, &imm, 1) || imm != 1) return;   // only a genuinely god-moded target
-    *(unsigned char *)((char *)pb + L.immortal) = 0;
-    if (L.hp > 0) *(int *)((char *)pb + L.hp) = 0;
-    void *targetGo = root ? GOOf(root) : GOOf(hit.collider);
-    if (targetGo) ((void (*)(void *, float))df)(targetGo, 0.f);
-    gAntiGodKills++;
+    AGWatch(pb);
 }
-static void AmmoHeldTick(void) {   // 20 ms: locks whatever HeldWeapon() says is live right now, so switching in the weapon wheel re-locks immediately
+static void AmmoHeldTick(void) {
     if (!gAmmo || gVer != 656 || !IL2Ready()) return;
-    void *w = HeldWeapon(); if (!w) return;
+    void *w = HeldWeaponCached(); if (!w) return;
     WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);
     WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);
 }
@@ -2210,6 +2239,21 @@ static void *HeldWeapon(void) {
         void *o = NULL; if (SafeRead((char *)wm + [f[2] intValue], &o, 8) && SafeObj(o) && KindOf(o, "BaseWeapon")) return o;
     }
     return NULL;
+}
+static void *gHeldCache, *gHeldCacheK; static CFAbsoluteTime gHeldCacheAt;
+static void *HeldWeaponCached(void) {
+    if (gHeldCache) {
+        void *k = NULL; BOOL ok = SafeRead(gHeldCache, &k, 8) && k == gHeldCacheK;
+        if (ok) { void *go = GOOf(gHeldCache); ok = go && GOActiveH(go); }
+        if (!ok) gHeldCache = NULL;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gHeldCache && now - gHeldCacheAt > 0.1) {
+        gHeldCacheAt = now;
+        void *w = HeldWeapon();
+        if (w) { gHeldCache = w; SafeRead(w, &gHeldCacheK, 8); }
+    }
+    return gHeldCache;
 }
 // weaponHolderLeft / weaponHolderRight: a class-typed field with that name on your player or any script under it (Transform or GameObject), else a transform under you named like a holder with that side.
 static void *HolderT(void *p, int side) {
@@ -2437,7 +2481,8 @@ static void Enforce(void) {
     AkimboTick();       // v20.2
     MotionBlurFixTick();   // v21.2
     if (gCash && tick % 10 == 0) CashTick();
-    CashFieldTick(); UnlockFieldTick();   // v21.3
+    CashFieldTick();
+    if (tick % 3 == 0) UnlockFieldTick();
     if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
     PhotonHostTick();

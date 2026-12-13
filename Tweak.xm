@@ -1369,7 +1369,7 @@ static void *FindSettingsObj(void) {
     if (gSettingsObj) { void *k = NULL; if (SafeRead(gSettingsObj, &k, 8) && k == gSettingsK) return gSettingsObj; gSettingsObj = NULL; }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gSettingsAt < 1.0) return NULL; gSettingsAt = now;
     void *arr = NULL; long long n = LiveAll(&arr);
-    for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && KindOf(o, "settings")) { gSettingsObj = o; SafeRead(o, &gSettingsK, 8); return o; } }
+    for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && SafeObj(o) && KindOf(o, "settings")) { gSettingsObj = o; SafeRead(o, &gSettingsK, 8); return o; } }
     return NULL;
 }
 // Writes the live "settings" singleton's own currency fields directly - PlayerPrefs.SetInt only touches disk.
@@ -1392,7 +1392,7 @@ static void UnlockFieldTick(void) {
     if (!gUnlock || gVer != 656 || !IL2Ready()) return;
     void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr; i++) {
-        void *o = ArrAt(arr, i); if (!o) continue;
+        void *o = ArrAt(arr, i); if (!o || !SafeObj(o)) continue;
         if (!KindOf(o, "MarketProductButton") && !KindOf(o, "MarketVehicleSkinButton") && !KindOf(o, "MarketVehicleUpgradeButton")) continue;
         void *prod = NULL;
         for (NSArray *f in FieldList(o)) {
@@ -2156,7 +2156,7 @@ static void AmmoAllTick(void) {
         gAWT = now; NSMutableArray *a = [NSMutableArray array];
         void *arr = NULL; long long n = LiveActive(&arr);
         for (long long i = 0; i < n && arr; i++) {
-            void *o = ArrAt(arr, i); if (!o || !KindOf(o, "BaseWeapon")) continue;
+            void *o = ArrAt(arr, i); if (!o || !SafeObj(o) || !KindOf(o, "BaseWeapon")) continue;
             void *k = NULL; if (!SafeRead(o, &k, 8)) continue;
             [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
         }

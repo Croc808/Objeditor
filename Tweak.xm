@@ -1,3 +1,4 @@
+// v21.6b: Infinite ammo reworked (reserve only, loaded clip untouched, applied on toggle + 1 s top-up); Fast reload toggle; range diagnostics row removed.
 // v21.6: shot detection via the weapon's shoot flag (UpdateFiredFlag) for Anti-godmode + Silent aim (now fires per shot from FastTick); enemy scale skips your own root; player-scale liveness guards;
 //   Hide controls re-scans + diagnostics; Telekill replaced by Melee soft aim.
 // v21.5: UAlive() (Unity m_CachedPtr check) replaces SafeObj() wherever an object is about to be touched; Unlock all removed; anti-godmode fallback search + diagnostics; Silent aim also kills players in radius;
@@ -360,7 +361,6 @@ static void SaveFloatSet(void *o, float v) { ((void (*)(void *, float, void *))G
 
 #define OFF_JBFUEL 48
 #define K_CASH_VALUE 2147413647
-#define AMMO_LOCK 666
 #define RAPID_BULLETS 300
 
 static void *ModObj(int base) {
@@ -923,7 +923,7 @@ static void WPutI(void *w, int off, int v) {
     int t; if (off > 0 && SafeRead((char *)w + off, &t, 4)) *(int *)((char *)w + off) = v;
 }
 static void WeaponModsTick(void) {
-    BOOL any = gRapid || gNoSpread || gSuperSpread || gOneShot || gAmmo;
+    BOOL any = gRapid || gNoSpread || gSuperSpread || gOneShot;
     if (!gWSave) gWSave = [NSMutableDictionary dictionary];
     if (!any && !gWSave.count) return;
     void *vals = NULL; int n = WeaponSlots(&vals);
@@ -944,16 +944,6 @@ static void WeaponModsTick(void) {
         } else if (sv->applied & 4) { for (int k = 2; k < 6; k++) WPut(w, k, sv->o[k]); sv->applied &= ~4; }
         if (gRapid && L.wBul > 0 && sv->bo[0] > 0 && sv->bo[0] < 1000) { WPutI(w, L.wBul, RAPID_BULLETS); WPutI(w, L.wCBul, RAPID_BULLETS); sv->applied |= 8; }
         else if (sv->applied & 8) { WPutI(w, L.wBul, sv->bo[0]); WPutI(w, L.wCBul, sv->bo[1]); sv->applied &= ~8; }
-        if (gAmmo) {   // EVERY weapon in your slots, clip AND reserve, current AND max, always 666/666
-            WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);   // clip 666/666
-            WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);   // reserve 666/666
-            sv->applied |= 16;
-        } else if (sv->applied & 16) {
-            int c = 0;
-            WPutI(w, L.mch, sv->ao[0]); if (SafeRead((char *)w + L.ch, &c, 4) && c > sv->ao[0]) WPutI(w, L.ch, sv->ao[0]);
-            WPutI(w, L.mam, sv->ao[1]); if (SafeRead((char *)w + L.am, &c, 4) && c > sv->ao[1]) WPutI(w, L.am, sv->ao[1]);
-            sv->applied &= ~16;
-        }
         if (!any && !sv->applied) [gWSave removeObjectForKey:key];
     }
 }
@@ -985,13 +975,11 @@ static void SilentAimTick(void);
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AntiGodTick(void);       // v21.2 anti-godmode (defined after AutoShootTick)
-static void AmmoHeldTick(void);      // v21.3 locks the weapon in your hand (defined after AntiGodTick)
-static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
 static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { UpdateFiredFlag(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); AmmoHeldTick(); SilentAimTick(); MeleeAimTick(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { UpdateFiredFlag(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); SilentAimTick(); MeleeAimTick(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -2216,35 +2204,56 @@ static void AntiGodTick(void) {
     gAGDiag = [NSString stringWithFormat:@"shot fired, watching %@", PlayerLabel(pb)];
     AGWatch(pb);
 }
-static void AmmoHeldTick(void) {
-    if (!gAmmo || gVer != 656 || !IL2Ready()) return;
-    void *w = HeldWeaponCached(); if (!w) return;
-    WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);
-    WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);
+// ---- v21.6 Infinite ammo: only the carried/reserve ammo is raised (the loaded clip is never touched), applied once on toggle + a cheap 1 s top-up. Plus Fast reload. ----
+#define AMMO_RESERVE 99999
+static NSMutableDictionary *gReloadOrig; static BOOL gFastReload;
+static void AmmoApplyOne(void *w) {   // leaves the loaded clip exactly as it is - only the carried/reserve ammo becomes huge
+    if (!w || !UAlive(w)) return;
+    WPutI(w, L.mam, AMMO_RESERVE);
+    WPutI(w, L.am, AMMO_RESERVE);
 }
-
-// ---- Infinite ammo on EVERY live weapon (v18.4): besides the weapons in your slots (WeaponModsTick), every active BaseWeapon in the scene is
-//   found (rate-limited scan, class chain checked by name) and its clip + reserve, current AND max, is written to 999 every 20 ms, so the
-//   number never changes when you shoot. A cached weapon is only written while its class pointer still matches (guards freed objects). ----
-static NSMutableArray *gAW; static CFAbsoluteTime gAWT;
-static void AmmoAllTick(void) {
-    if (!gAmmo || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!gAW || now - gAWT > 0.5) {
-        gAWT = now; NSMutableArray *a = [NSMutableArray array];
-        void *arr = NULL; long long n = LiveActive(&arr);
-        for (long long i = 0; i < n && arr; i++) {
-            void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "BaseWeapon")) continue;
-            void *k = NULL; if (!SafeRead(o, &k, 8)) continue;
-            [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
-        }
-        gAW = a;
+static void AmmoApplyAll(void) {
+    void *vals = NULL; int n = WeaponSlots(&vals);
+    for (int i = 0; i < n; i++) { void *slot = ArrAt(vals, i), *w = NULL; if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoApplyOne(w); }
+    void *held = HeldWeaponCached(); if (held) AmmoApplyOne(held);
+    if (gVer == 656 && IL2Ready()) {
+        void *arr = NULL; long long ln = LiveActive(&arr);
+        for (long long i = 0; i < ln && arr; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "BaseWeapon")) AmmoApplyOne(o); }
     }
-    for (NSArray *e in gAW) {
-        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
-        if (!UAlive(o) || !SafeRead(o, &k2, 8) || k2 != k) continue;
-        WPutI(o, L.mch, AMMO_LOCK); WPutI(o, L.ch, AMMO_LOCK);
-        WPutI(o, L.mam, AMMO_LOCK); WPutI(o, L.am, AMMO_LOCK);
+}
+static CFAbsoluteTime gAmmoFixAt;
+static void AmmoTopUpTick(void) {   // cheap periodic top-up (reserve only, no clip writes) so a weapon you pick up mid-match also gets it
+    if (!gAmmo || gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gAmmoFixAt < 1.0) return; gAmmoFixAt = now;
+    AmmoApplyAll();
+}
+static BOOL ReloadFieldName(const char *fn) {
+    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
+    if (![s containsString:@"reload"]) return NO;
+    return [s containsString:@"time"] || [s containsString:@"duration"] || [s containsString:@"speed"];
+}
+static void ReloadTick(void) {
+    if (gVer != 656 || !IL2Ready()) return;
+    if (!gReloadOrig) gReloadOrig = [NSMutableDictionary dictionary];
+    void *all[16]; int n = 0; CurWeapon(all, &n);
+    void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
+    for (int i = 0; i < n; i++) ws[c++] = all[i];
+    if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
+    for (int i = 0; i < c; i++) {
+        void *w = ws[i]; if (!UAlive(w)) continue;
+        for (NSArray *f in FieldList(w)) {
+            if ([f[1] intValue] != 12 || !ReloadFieldName([f[0] UTF8String])) continue;
+            int off = [f[2] intValue]; NSString *key = [NSString stringWithFormat:@"%p:%d", w, off];
+            float cur = 0; if (!SafeRead((char *)w + off, &cur, 4)) continue;
+            if (gFastReload) {
+                if (!gReloadOrig[key]) gReloadOrig[key] = @(cur);
+                if (fabsf(cur - 0.1f) > 0.001f) *(float *)((char *)w + off) = 0.1f;
+            } else if (gReloadOrig[key]) {
+                *(float *)((char *)w + off) = [gReloadOrig[key] floatValue];
+                [gReloadOrig removeObjectForKey:key];
+            }
+        }
     }
 }
 
@@ -2367,7 +2376,7 @@ static void InfRangeTick(void) {
         }
     }
 }
-static NSString *RangeDiag(void) {
+__attribute__((unused)) static NSString *RangeDiag(void) {
     void *w = HeldWeaponCached(); if (!w) return @"No weapon held";
     NSMutableString *s = [NSMutableString string];
     for (NSArray *f in FieldList(w)) { int tt = [f[1] intValue]; if (tt != 12 && tt != 8) continue;
@@ -2664,6 +2673,7 @@ static void Enforce(void) {
     HideControlsTick();   // v21.5
     if (gCash && tick % 10 == 0) CashTick();
     CashFieldTick();
+    AmmoTopUpTick(); ReloadTick();   // v21.6b
     BroadcastTick();
     PhotonHostTick();
     OEEmoteTick();
@@ -3698,6 +3708,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (EVERY gun locked at 999/999, even while shooting)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
+    [self check:@"Fast reload (0.1s reload time)" pg:0 on:NO act:^(BOOL on) {
+        gFastReload = on; [me setInfo:on ? @"Fast reload ON" : @"Fast reload OFF (original reload time restored)"]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
@@ -3706,7 +3718,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         [me setInfo:on ? @"Anti-godmode ON - shoot a god-moded player to kill them" : @"Anti-godmode OFF"]; }];
     [self action:@"Anti-godmode diagnostics" pg:0 act:^{ [me setInfo:[NSString stringWithFormat:@"%@ | kills so far: %d", gAGDiag, gAntiGodKills]]; }];
     [self check:@"Infinite range (every gun hits from any distance)" pg:0 on:NO act:^(BOOL on) { gInfRange = on; [me setInfo:on ? @"Infinite range ON (best effort - run diagnostics if nothing changes)" : @"Infinite range OFF"]; }];
-    [self action:@"Infinite range diagnostics" pg:0 act:^{ [me logStr:RangeDiag()]; [me setInfo:@"Range diagnostics - see Log tab"]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
     [self header:@"IMMUNITY" pg:0];
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
@@ -4417,8 +4428,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self setInfo:on ? (MyPlayer() ? @"God mode ON" : @"God mode ON - starts once a mission is running") : @"God mode OFF"];
 }
 - (void)setAmmo:(BOOL)on {
-    gAmmo = on; gAW = nil; WeaponModsTick(); AmmoAllTick();
-    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (every gun locked at 666/666, even while shooting)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF (original capacity restored)"];
+    gAmmo = on; if (on) AmmoApplyAll();
+    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (reserve ammo set to 99999 on every gun - your loaded clip is untouched)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF"];
 }
 - (void)setRapid:(BOOL)on {
     gRapid = on; WeaponModsTick();

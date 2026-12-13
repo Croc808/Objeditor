@@ -1,3 +1,6 @@
+// v21.3: (1) screen-wide blur overlay (OEMotion) removed - Smooth frames kept; (2) motion blur now switched off on characters (yours + other players) instead; (3) both toggles moved next to Free camera;
+//   (4) anti-godmode + ammo lock use HeldWeapon() (CurWeapon() returns nothing on this build); new AmmoHeldTick re-locks whatever is in your hand every 20 ms;
+//   (5) currency / unlock also write the live in-memory fields (CashFieldTick / UnlockFieldTick), not just PlayerPrefs.
 // v21.2: (1) shared scene-scan cache (LiveActive / LiveAll, 0.5 s) used by every per-tick object scan; (2) Motion-blur fix: your own renderers are set to ForceNoMotion;
 //   (3) ANTI-GODMODE toggle (General tab); (4) World tab renamed Emotes (face.smiling icon); (5) Infinite currency = 2147413647 and Unlock all now work on the 6.5.6 build too (PlayerPrefs);
 //   (6) ammo lock is now 666/666.
@@ -974,12 +977,13 @@ static void TelekillMove(void);      // Telekill (defined further down)
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
 static void AntiGodTick(void);       // v21.2 anti-godmode (defined after AutoShootTick)
+static void AmmoHeldTick(void);      // v21.3 locks the weapon in your hand (defined after AntiGodTick)
 static void AmmoAllTick(void);       // Infinite ammo on every live weapon (defined further down)
 static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); AmmoAllTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); AmmoHeldTick(); TelekillMove(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1354,6 +1358,55 @@ static NSString *CooldownDiag(void) {
             else [s appendFormat:@"%@.%@(i)=%d%s, ", ObjClassName(o), f[0], raw, CDName([f[0] UTF8String]) ? " [ZEROED]" : ""];
             cnt++; } }
     return s.length ? s : @"No respawn/cooldown fields found on live objects - open the car spawn menu first";
+}
+
+// v21.3: PlayerPrefs alone doesn't move a value already cached in a live object. These hold the live fields directly too.
+static NSMutableArray *gCashFields; static CFAbsoluteTime gCashScanAt;
+static BOOL CashFieldName(const char *fn) {
+    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
+    if ([s containsString:@"max"] || [s containsString:@"price"] || [s containsString:@"cost"] || [s containsString:@"required"] || [s containsString:@"need"]) return NO;
+    return [s containsString:@"coin"] || [s containsString:@"cash"] || [s containsString:@"gold"] || [s containsString:@"money"] || [s containsString:@"balance"] || [s containsString:@"currency"];
+}
+static void CashFieldTick(void) {
+    if (!gCash || gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gCashFields || now - gCashScanAt > 1.0) {
+        gCashScanAt = now; NSMutableArray *a = [NSMutableArray array];
+        void *arr = NULL; long long n = LiveAll(&arr);
+        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (!o) continue;
+            for (NSArray *f in FieldList(o)) { if ([f[1] intValue] != 8 || !CashFieldName([f[0] UTF8String])) continue;
+                void *k = NULL; SafeRead(o, &k, 8);
+                [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], f[2]]]; } }
+        gCashFields = a;
+    }
+    for (NSArray *e in gCashFields) {
+        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
+        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
+        WPutI(o, [e[2] intValue], K_CASH_VALUE);
+    }
+}
+static NSMutableArray *gUnlockFields; static CFAbsoluteTime gUnlockScanAt;
+static BOOL UnlockFieldName(const char *fn) {
+    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
+    return [s containsString:@"unlock"] || [s containsString:@"owned"] || [s containsString:@"purchased"] || [s containsString:@"bought"];
+}
+static void UnlockFieldTick(void) {
+    if (!gUnlock || gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gUnlockFields || now - gUnlockScanAt > 2.0) {
+        gUnlockScanAt = now; NSMutableArray *a = [NSMutableArray array];
+        void *arr = NULL; long long n = LiveAll(&arr);
+        for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (!o) continue;
+            for (NSArray *f in FieldList(o)) { if ([f[1] intValue] != 2 || !UnlockFieldName([f[0] UTF8String])) continue;
+                void *k = NULL; SafeRead(o, &k, 8);
+                [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], f[2]]]; } }
+        gUnlockFields = a;
+    }
+    for (NSArray *e in gUnlockFields) {
+        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL; int off = [e[2] intValue];
+        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
+        unsigned char v = 0; if (SafeRead((char *)o + off, &v, 1) && v != 1) *(unsigned char *)((char *)o + off) = 1;
+    }
 }
 
 // ---- Gradient name builder + broadcast toggle ----
@@ -2024,10 +2077,11 @@ static void AutoShootTick(void) {
 // ---- v21.2 ANTI-GODMODE: real spawn protection expires; a cheater holds isImmortal true forever. Hooks your own shot (clip count dropping) and checks whatever your crosshair hit. ----
 static BOOL gAntiGod; static int gAntiGodKills;
 static void *gAGWeapon; static int gAGLastClip = -1;
+static void *HeldWeapon(void);   // defined further down
 static void AntiGodTick(void) {
     if (!gAntiGod || gVer != 656 || !IL2Ready()) return;
     void *p = MyPlayer(); if (!p) return;
-    void *all[16]; int n; void *w = CurWeapon(all, &n);
+    void *w = HeldWeapon();   // was CurWeapon(all, &n) - always NULL on this build, so this never fired
     if (!w) { gAGWeapon = NULL; return; }
     int clip = 0; SafeRead((char *)w + L.ch, &clip, 4);
     if (w != gAGWeapon) { gAGWeapon = w; gAGLastClip = clip; return; }
@@ -2054,6 +2108,12 @@ static void AntiGodTick(void) {
     void *targetGo = root ? GOOf(root) : GOOf(hit.collider);
     if (targetGo) ((void (*)(void *, float))df)(targetGo, 0.f);
     gAntiGodKills++;
+}
+static void AmmoHeldTick(void) {   // 20 ms: locks whatever HeldWeapon() says is live right now, so switching in the weapon wheel re-locks immediately
+    if (!gAmmo || gVer != 656 || !IL2Ready()) return;
+    void *w = HeldWeapon(); if (!w) return;
+    WPutI(w, L.mch, AMMO_LOCK); WPutI(w, L.ch, AMMO_LOCK);
+    WPutI(w, L.mam, AMMO_LOCK); WPutI(w, L.am, AMMO_LOCK);
 }
 
 // ---- Infinite ammo on EVERY live weapon (v18.4): besides the weapons in your slots (WeaponModsTick), every active BaseWeapon in the scene is
@@ -2335,18 +2395,28 @@ static void PlayerScaleTick(void) {
 #import "oe_photon.h"
 #import "oe_photon_host.h"
 
-// v21.2: Motion blur - don't blur your own model. Unity drives motion blur from each Renderer's motion-vector output; ForceNoMotion removes a renderer from that without touching anyone else's.
+// v21.3: Motion blur on characters (yours + other players): Unity drives motion blur from each Renderer's motion-vector output; ForceNoMotion removes a renderer from it.
+static BOOL gNoCharBlur = YES;
 static void MotionBlurFixTick(void) {
-    if (gVer != 656 || !IL2Ready()) return;
-    void *p = MyPlayer(); if (!p) return;
-    static void *lastP;
-    if (p == lastP) return;   // only needs doing once per player object
-    void *m = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_motionVectorGenerationMode", 1);
+    if (!gNoCharBlur || gVer != 656 || !IL2Ready()) return;
+    static void *m; if (!m) m = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_motionVectorGenerationMode", 1);
     if (!m) return;
-    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Renderer", &arr);
     int noMotion = 2; void *args[1] = { &noMotion };   // 2 = ForceNoMotion
-    for (long long i = 0; i < n && arr; i++) { void *r = ArrAt(arr, i); if (r) Inv(m, r, args); }
-    lastP = p;
+    static void *lastP; static CFAbsoluteTime lastEnemyScan;
+    void *p = MyPlayer();
+    if (p && p != lastP) {
+        void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Renderer", &arr);
+        for (long long i = 0; i < n && arr; i++) { void *r = ArrAt(arr, i); if (r) Inv(m, r, args); }
+        lastP = p;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastEnemyScan < 1.0) return;   // other players: once a second is plenty, and keeps this cheap
+    lastEnemyScan = now;
+    void *live[TK_MAX]; int n2 = LivePlayers(live, TK_MAX);
+    for (int i = 0; i < n2; i++) {
+        void *arr = NULL; long long n = CompsInChildren(GetTransform(live[i]), "UnityEngine", "UnityEngine", "Renderer", &arr);
+        for (long long j = 0; j < n && arr; j++) { void *r = ArrAt(arr, j); if (r) Inv(m, r, args); }
+    }
 }
 static void OEEmoteTick(void);
 static void Enforce(void) {
@@ -2367,6 +2437,7 @@ static void Enforce(void) {
     AkimboTick();       // v20.2
     MotionBlurFixTick();   // v21.2
     if (gCash && tick % 10 == 0) CashTick();
+    CashFieldTick(); UnlockFieldTick();   // v21.3
     if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
     PhotonHostTick();
@@ -2972,57 +3043,13 @@ static NSString *OEClean(NSString *t) {
 }
 @end
 
-// ---- MOTION BLUR + SMOOTH FRAMES (General tab) ----
-// Screen-space motion blur: every display frame the main camera's rotation + movement speed is measured; the faster you turn/move,
-// the stronger a live blur layer over the game is faded in (and it fades out smoothly when you stop). Strength slider scales it.
-// It is a Gaussian blur driven by camera speed, not a per-pixel directional blur (that would need a Unity shader).
-static BOOL gMotion, gSmooth; static float gMotionAmt = 0.5f;
-static UIVisualEffectView *sMBlur; static UIViewPropertyAnimator *sMAnim; static CADisplayLink *sMDL;
-static Q4 sMPrev; static V3 sMPrevP; static BOOL sMHave; static CFTimeInterval sMPrevT; static CGFloat sMLvl;
-@interface OEMotion : NSObject
-+ (void)setOn:(BOOL)on;
-+ (void)setSmooth:(BOOL)on;
-@end
-@implementation OEMotion
-+ (void)setOn:(BOOL)on {
-    gMotion = on;
-    if (on) {
-        if (!gWin || sMDL) return;
-        if (!sMBlur) { sMBlur = [[UIVisualEffectView alloc] initWithEffect:nil]; sMBlur.userInteractionEnabled = NO; }
-        sMBlur.frame = gWin.bounds; sMBlur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; sMBlur.hidden = YES;
-        [gWin addSubview:sMBlur];
-        sMAnim = [[UIViewPropertyAnimator alloc] initWithDuration:1 curve:UIViewAnimationCurveLinear animations:^{ sMBlur.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleRegular]; }];
-        sMAnim.pausesOnCompletion = YES; sMAnim.fractionComplete = 0;
-        sMHave = NO; sMLvl = 0;
-        sMDL = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)]; [sMDL addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    } else {
-        [sMDL invalidate]; sMDL = nil;
-        if (sMAnim) { [sMAnim stopAnimation:NO]; [sMAnim finishAnimationAtPosition:UIViewAnimatingPositionStart]; sMAnim = nil; }
-        sMBlur.effect = nil; [sMBlur removeFromSuperview];
-    }
-}
-+ (void)tick:(CADisplayLink *)d {
-    void *cam = MainCam(); void *t = cam ? GetTransform(cam) : NULL;
-    if (!t || !sMAnim) return;
-    Q4 q = GetRot(t); V3 p = GetPos(t); CFTimeInterval now = d.timestamp, dt = now - sMPrevT; CGFloat target = 0;
-    if (sMHave && dt > 0.001 && dt < 0.2) {
-        float dot = fabsf(sMPrev.x * q.x + sMPrev.y * q.y + sMPrev.z * q.z + sMPrev.w * q.w);
-        float ang = 2.f * acosf(MIN(dot, 1.f));
-        float dx = p.x - sMPrevP.x, dy = p.y - sMPrevP.y, dz = p.z - sMPrevP.z;
-        target = MIN(1.0, (ang / dt) / 5.0 + (sqrtf(dx*dx + dy*dy + dz*dz) / dt) / 60.0);
-    }
-    sMPrev = q; sMPrevP = p; sMPrevT = now; sMHave = YES;
-    target *= gMotionAmt;
-    sMLvl += (target - sMLvl) * (target > sMLvl ? 0.55 : 0.12);   // fast attack, smooth release
-    CGFloat frac = MIN(sMLvl * 0.5, 0.5);
-    sMBlur.hidden = frac < 0.02; sMAnim.fractionComplete = frac;
-}
-+ (void)setSmooth:(BOOL)on {
+// ---- SMOOTH FRAMES (General tab) ---- (v21.3: the screen-wide blur overlay that used to live here was removed; it was the main source of lag)
+static BOOL gSmooth;
+static void SetSmoothFrames(BOOL on) {
     gSmooth = on;
     void *m = MethodOn("UnityEngine", "UnityEngine", "Application", "set_targetFrameRate", 1); if (!m) return;
     int v = on ? 120 : 60; void *a[1] = { &v }; Inv(m, NULL, a);
 }
-@end
 
 // ---- On-screen JUMP / DRIFT buttons (v19.7: the NITRO button was removed). Images + positions come from oe_btn.h (cut from the Rocket Ball screenshot). ----
 @interface OEFl : NSObject
@@ -3394,10 +3421,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     }
     NSArray *ax = @[@"X", @"Y", @"Z"];
     // ==== General tab (pg:0) ====
-    [self header:@"DISPLAY" pg:0];
-    [self check:@"Motion blur" pg:0 on:NO act:^(BOOL on) { [OEMotion setOn:on]; [me setInfo:on ? @"Motion blur ON" : @"Motion blur OFF"]; }];
-    [self slider:@"Motion blur strength" pg:0 min:0.1f max:1.f def:0.5f tmax:1.f act:^(float v) { gMotionAmt = v; }];
-    [self check:@"Smooth frames (120 FPS)" pg:0 on:NO act:^(BOOL on) { [OEMotion setSmooth:on]; [me setInfo:on ? @"Smooth frames ON" : @"Smooth frames OFF"]; }];
     [self nameRowPg:0];
     [self check:@"Rainbow name (overrides the two colour codes)" pg:0 on:NO act:^(BOOL on) { gRainbow = on; [me updatePreview]; }];
     [self check:@"Add SoftwareX to the end of the name" pg:0 on:NO act:^(BOOL on) { me->_soft = on; [me updatePreview]; }];
@@ -3502,6 +3525,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     }];
     [self header:@"MISC" pg:0];
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
+    [self check:@"Disable motion blur on characters" pg:0 on:YES act:^(BOOL on) { gNoCharBlur = on; [me setInfo:on ? @"Character motion blur disabled" : @"Character motion blur restored"]; }];
+    [self check:@"Smooth frames (120 FPS)" pg:0 on:NO act:^(BOOL on) { SetSmoothFrames(on); [me setInfo:on ? @"Smooth frames ON" : @"Smooth frames OFF"]; }];
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     [self action:@"Reset free camera (X/Y/Z back to 0)" pg:0 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];

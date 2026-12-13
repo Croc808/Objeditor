@@ -1390,7 +1390,7 @@ static void CashFieldTick(void) {
 }
 // Marks every shop button currently ON SCREEN as owned via its own "product" field. Only ever touches live
 // MarketProductButton/MarketVehicleSkinButton/MarketVehicleUpgradeButton instances, which only exist while the shop is open.
-static void UnlockFieldTick(void) {
+__attribute__((unused)) static void UnlockFieldTick(void) {
     if (!gUnlock || gVer != 656 || !IL2Ready()) return;
     void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr; i++) {

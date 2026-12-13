@@ -1,3 +1,5 @@
+// v21.5: UAlive() (Unity m_CachedPtr check) replaces SafeObj() wherever an object is about to be touched; Unlock all removed; anti-godmode fallback search + diagnostics; Silent aim also kills players in radius;
+//   Telekill turns off Animator root motion; enemy scale targets the root; Infinite range (+ diagnostics); Hide gameplay controls.
 // v21.4: narrow named targets for currency (live "settings" object) and unlock (on-screen shop buttons); anti-godmode reworked (hit, then watch health ~0.3 s); shared held-weapon cache.
 // v21.3: (1) screen-wide blur overlay (OEMotion) removed - Smooth frames kept; (2) motion blur now switched off on characters (yours + other players) instead; (3) both toggles moved next to Free camera;
 //   (4) anti-godmode + ammo lock use HeldWeapon() (CurWeapon() returns nothing on this build); new AmmoHeldTick re-locks whatever is in your hand every 20 ms;
@@ -1628,6 +1630,14 @@ static BOOL SafeObj(void *o) {   // true only when o is a readable pointer whose
     void *k = NULL;
     return o && (uintptr_t)o >= 0x100000000ULL && SafeRead(o, &k, 8) && KlassOK(k);
 }
+// v21.5: SafeObj only proves the wrapper is readable, not that Unity hasn't already destroyed the native object (weapon equip,
+// leaving a match, respawn). m_CachedPtr is the first field after the header on every UnityEngine.Object and is zeroed the
+// instant the native side dies - this is the real "safe to touch" check.
+static BOOL UAlive(void *o) {
+    if (!SafeObj(o)) return NO;
+    void *cached = NULL;
+    return SafeRead((char *)o + 0x10, &cached, 8) && cached != NULL;
+}
 // Finds an il2cpp method by assembly/namespace/class/name/param-count (cached, searches parent classes too).
 static void *MethodOn(const char *asmName, const char *ns, const char *cn, const char *mn, int pc) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
@@ -1775,7 +1785,6 @@ static void *TransformRoot(void *t) {
 }
 // Kills every mission enemy closer than R metres to you (the object is destroyed). The `players` flag is kept for compatibility but callers pass NO.
 static int KillInRadiusEx(float R, BOOL players) {
-    (void)players;
     void *p = MyPlayer(); if (!p) return 0;
     void *pt = GetTransform(p); if (!pt) return 0;
     ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return 0;
@@ -1795,12 +1804,25 @@ static int KillInRadiusEx(float R, BOOL players) {
         if (root && (root == pt || (proot && root == proot))) continue;   // never kill yourself
         void *victim = root ? GOOf(root) : go; if (!victim) continue;
         NSValue *k = [NSValue valueWithPointer:victim]; if ([done containsObject:k]) continue;
-        [done addObject:k];
-        ((void (*)(void *, float))df)(victim, 0.f); n++;
+        [done addObject:k]; ((void (*)(void *, float))df)(victim, 0.f); n++;
+    }
+    if (players && gVer == 656 && IL2Ready()) {   // v21.5: other players, local-only (same technique as anti-godmode)
+        void *live[TK_MAX]; int nl = LivePlayers(live, TK_MAX);
+        for (int i = 0; i < nl; i++) {
+            void *pb = live[i]; if (!UAlive(pb)) continue;
+            void *lt = GetTransform(pb); if (!lt) continue;
+            V3 lp = GetPos(lt); float dx = lp.x - pp.x, dy = lp.y - pp.y, dz = lp.z - pp.z;
+            if (dx*dx + dy*dy + dz*dz > r2) continue;
+            if (L.hp > 0) *(int *)((char *)pb + L.hp) = 0;
+            void *root = TransformRoot(lt); void *victim = root ? GOOf(root) : GOOf(pb);
+            if (!victim) continue;
+            NSValue *k = [NSValue valueWithPointer:victim]; if ([done containsObject:k]) continue;
+            [done addObject:k]; ((void (*)(void *, float))df)(victim, 0.f); n++;
+        }
     }
     return n;
 }
-static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadiusEx(gSilentR, NO); }   // mission enemies only, no shooting needed
+static void SilentAimTick(void) { if (gSilent) gSilentKills += KillInRadiusEx(gSilentR, YES); }   // v21.5: mission enemies AND other players in radius
 
 // ---- Telekill (v20.2). Grabs EVERY other player in the match (live PlayerBehavior objects that are not yours; no radius) and holds them in a fixed grid in front of you.
 //   * Slots are stable: a player keeps the same slot until they leave, so nobody swaps places. The grid is anchored on YOUR position and the camera's yaw (flattened),
@@ -1830,13 +1852,22 @@ static void TkRelease(void) {   // put every switched-off script back on
         void *k = NULL;
         if (SafeRead(gTkDis[i], &k, 8) && k == gTkDisK[i]) BehaviourEnable(gTkDis[i], YES);
     }
+    for (int i = 0; i < gTkVn; i++) {
+        void *pb = gTkV[i].pb; if (!UAlive(pb)) continue;
+        void *aArr = NULL; long long an = CompsInChildren(GetTransform(pb), "UnityEngine", "UnityEngine", "Animator", &aArr);
+        for (long long j = 0; j < an && aArr; j++) {
+            void *a = ArrAt(aArr, j); if (!UAlive(a)) continue;
+            BOOL on = YES; void *args[1] = { &on };
+            Inv(MethodOn("UnityEngine", "UnityEngine", "Animator", "set_applyRootMotion", 1), a, args);
+        }
+    }
     gTkDisN = 0; gTkVn = 0;
 }
 static void TkScanOne(TkV *v) {
     v->nf = 0;
     void *arr = NULL; long long n = CompsInChildren(GetTransform(v->pb), "UnityEngine", "UnityEngine", "MonoBehaviour", &arr);
     for (long long i = 0; i < n && arr; i++) {
-        void *c = ArrAt(arr, i); if (!SafeObj(c)) continue;
+        void *c = ArrAt(arr, i); if (!UAlive(c)) continue;
         void *ck = NULL; SafeRead(c, &ck, 8);
         const char *cn = gIL2.class_get_name(gIL2.object_get_class(c));
         if (c != v->pb && TkSyncClass(cn) && gTkDisN < 64) {
@@ -1851,6 +1882,12 @@ static void TkScanOne(TkV *v) {
             if (!(cur.x == cur.x && cur.y == cur.y && cur.z == cur.z && fabsf(cur.x) < 1e5f && fabsf(cur.y) < 1e5f && fabsf(cur.z) < 1e5f)) continue;
             v->fo[v->nf] = c; v->fk[v->nf] = ck; v->foff[v->nf] = off; v->nf++;
         }
+    }
+    void *aArr = NULL; long long an = CompsInChildren(GetTransform(v->pb), "UnityEngine", "UnityEngine", "Animator", &aArr);
+    for (long long i = 0; i < an && aArr; i++) {
+        void *a = ArrAt(aArr, i); if (!UAlive(a)) continue;
+        BOOL off = NO; void *args[1] = { &off };
+        Inv(MethodOn("UnityEngine", "UnityEngine", "Animator", "set_applyRootMotion", 1), a, args);
     }
 }
 static void TelekillScan(void) {   // 0.1 s tick from Enforce; re-reads the player list every 0.5 s
@@ -1879,7 +1916,7 @@ static void TelekillMove(void) {   // 20 ms from FastTick + every display frame
     V3 r = { f.z, 0, -f.x };
     for (int i = 0; i < gTkVn; i++) {
         TkV *v = &gTkV[i]; void *k = NULL;
-        if (!SafeRead(v->pb, &k, 8) || k != v->k) continue;   // object gone
+        if (!UAlive(v->pb) || !SafeRead(v->pb, &k, 8) || k != v->k) continue;   // object gone
         int row = i / 8, col = i % 8, inRow = MIN(8, gTkVn - row * 8);
         float lat = (col - (inRow - 1) * 0.5f) * 1.4f, dist = gTkFront + row * 1.6f;
         V3 pos = { pp.x + f.x * dist + r.x * lat, pp.y, pp.z + f.z * dist + r.z * lat };
@@ -1912,7 +1949,8 @@ static void EnemyScaleTick(void) {
         void *col = ArrAt(arr, i); if (!col) continue;
         void *go = GOOf(col); if (!go) continue;
         if (!LooksLikeEnemy(NameOf(go).lowercaseString)) continue;
-        void *t = GetTransform(col); if (!t) continue;
+        void *ct = GetTransform(col); if (!ct) continue;
+        void *t = (gVer == 656 && IL2Ready()) ? (TransformRoot(ct) ?: ct) : ct;   // v21.5: scale the ROOT, where the mesh actually lives
         NSValue *k = [NSValue valueWithPointer:t]; if (seen[k]) continue;
         NSData *od = gEOrig[k]; V3 o;
         if (od) [od getBytes:&o length:sizeof o]; else { o = GetScale(t); od = [NSData dataWithBytes:&o length:sizeof o]; }
@@ -2080,6 +2118,7 @@ static void AutoShootTick(void) {
 //   it never fired. Real signal: after a confirmed hit, watch their health for a short window; a normal player's health drops, a
 //   god-moded one doesn't - THAT player gets killed. isImmortal is still checked too as a bonus instant path. ----
 static BOOL gAntiGod; static int gAntiGodKills;
+static NSString *gAGDiag = @"not tried yet";
 static void *gAGWeapon; static int gAGLastClip = -1;
 static void *HeldWeapon(void);
 static void *HeldWeaponCached(void);
@@ -2103,6 +2142,7 @@ static void AGResolve(void) {
         AGPending *e = &gAGPend[i]; void *k2 = NULL;
         if (!SafeRead(e->pb, &k2, 8) || k2 != e->k) { AGForget(i); continue; }
         if (now - e->t < AG_WINDOW) continue;
+        if (!UAlive(e->pb)) { AGForget(i); continue; }   // v21.5
         int hp = 0; SafeRead((char *)e->pb + L.hp, &hp, 4);
         if (hp < e->hpSnap - 1) { AGForget(i); continue; }   // health actually dropped - normal hit
         *(unsigned char *)((char *)e->pb + L.immortal) = 0;
@@ -2131,11 +2171,20 @@ static void AntiGodTick(void) {
     V3 sp = { (float)(sb.width / 2 * sx), (float)(ScreenH() - sb.height / 2 * sy), 0 };
     Ray ray; RaycastHit hit; memset(&hit, 0, sizeof hit);
     ((void (*)(void *, V3 *, Ray *))s2r)(cam, &sp, &ray);
-    if (!((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -1, 2) || !hit.collider) return;
+    if (!((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -1, 2) || !hit.collider) { gAGDiag = @"no raycast hit"; return; }
     void *ct = GetTransform(hit.collider); void *root = ct ? TransformRoot(ct) : NULL;
+    void *pb = NULL;
     void *pbArr = NULL; long long pn = root ? CompsInChildren(root, "Assembly-CSharp", "", "PlayerBehavior", &pbArr) : 0;
-    void *pb = (pn > 0 && pbArr) ? ArrAt(pbArr, 0) : NULL;
-    if (!pb || pb == p || !SafeObj(pb)) return;
+    if (pn > 0 && pbArr) pb = ArrAt(pbArr, 0);
+    if (!pb) {   // v21.5: walk UP from the hit collider too, in case PlayerBehavior sits above the visual root
+        void *t = ct;
+        for (int d = 0; t && d < 15 && !pb; d++, t = TParent(t)) {
+            void *comp = NULL; long long cc = CompsInChildren(t, "Assembly-CSharp", "", "PlayerBehavior", &comp);
+            if (cc > 0 && comp) { void *cand = ArrAt(comp, 0); if (UAlive(cand)) pb = cand; }
+        }
+    }
+    if (!pb || pb == p || !UAlive(pb)) { gAGDiag = pb ? @"found self" : @"no PlayerBehavior on what was hit"; return; }
+    gAGDiag = [NSString stringWithFormat:@"watching %@", PlayerLabel(pb)];
     AGWatch(pb);
 }
 static void AmmoHeldTick(void) {
@@ -2156,7 +2205,7 @@ static void AmmoAllTick(void) {
         gAWT = now; NSMutableArray *a = [NSMutableArray array];
         void *arr = NULL; long long n = LiveActive(&arr);
         for (long long i = 0; i < n && arr; i++) {
-            void *o = ArrAt(arr, i); if (!o || !SafeObj(o) || !KindOf(o, "BaseWeapon")) continue;
+            void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "BaseWeapon")) continue;
             void *k = NULL; if (!SafeRead(o, &k, 8)) continue;
             [a addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
         }
@@ -2164,7 +2213,7 @@ static void AmmoAllTick(void) {
     }
     for (NSArray *e in gAW) {
         void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
-        if (!SafeRead(o, &k2, 8) || k2 != k) continue;
+        if (!UAlive(o) || !SafeRead(o, &k2, 8) || k2 != k) continue;
         WPutI(o, L.mch, AMMO_LOCK); WPutI(o, L.ch, AMMO_LOCK);
         WPutI(o, L.mam, AMMO_LOCK); WPutI(o, L.am, AMMO_LOCK);
     }
@@ -2215,6 +2264,7 @@ static BOOL IsHandName(NSString *lo) {
     return YES;
 }
 static BOOL GOActiveH(void *go) {
+    if (!UAlive(go)) return NO;   // v21.5
     unsigned char b = 0; void *r = Inv(MethodOn("UnityEngine", "UnityEngine", "GameObject", "get_activeInHierarchy", 0), go, NULL);
     return r && SafeRead((char *)r + 0x10, &b, 1) && b;
 }
@@ -2224,7 +2274,7 @@ static void *HeldWeapon(void) {
     void *all[16]; int n; void *cw = CurWeapon(all, &n);
     void *arr = NULL; long long cn = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "BaseWeapon", &arr); void *first = NULL;
     for (long long i = 0; i < cn && arr; i++) {
-        void *w = ArrAt(arr, i); if (!SafeObj(w)) continue;
+        void *w = ArrAt(arr, i); if (!UAlive(w)) continue;
         void *go = GOOf(w); if (!go || !GOActiveH(go)) continue;
         if (w == cw) return w;
         if (!first) first = w;
@@ -2243,7 +2293,7 @@ static void *HeldWeapon(void) {
 static void *gHeldCache, *gHeldCacheK; static CFAbsoluteTime gHeldCacheAt;
 static void *HeldWeaponCached(void) {
     if (gHeldCache) {
-        void *k = NULL; BOOL ok = SafeRead(gHeldCache, &k, 8) && k == gHeldCacheK;
+        void *k = NULL; BOOL ok = UAlive(gHeldCache) && SafeRead(gHeldCache, &k, 8) && k == gHeldCacheK;
         if (ok) { void *go = GOOf(gHeldCache); ok = go && GOActiveH(go); }
         if (!ok) gHeldCache = NULL;
     }
@@ -2254,6 +2304,74 @@ static void *HeldWeaponCached(void) {
         if (w) { gHeldCache = w; SafeRead(w, &gHeldCacheK, 8); }
     }
     return gHeldCache;
+}
+static BOOL gInfRange;
+static BOOL RangeFieldName(const char *fn) {
+    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
+    return [s containsString:@"range"] || [s containsString:@"distance"] || [s containsString:@"maxdist"];
+}
+static void InfRangeTick(void) {
+    if (!gInfRange || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+    void *all[16]; int n = 0; CurWeapon(all, &n);
+    void *heldW = HeldWeaponCached();
+    void *ws[17]; int c = 0;
+    for (int i = 0; i < n; i++) ws[c++] = all[i];
+    if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
+    for (int i = 0; i < c; i++) {
+        void *wp = ws[i]; if (!UAlive(wp)) continue;
+        for (NSArray *f in FieldList(wp)) {
+            int tt = [f[1] intValue]; if ((tt != 12 && tt != 8) || !RangeFieldName([f[0] UTF8String])) continue;
+            int off = [f[2] intValue];
+            if (tt == 12) { float t; if (SafeRead((char *)wp + off, &t, 4)) *(float *)((char *)wp + off) = 100000.f; }
+            else WPutI(wp, off, 100000);
+        }
+    }
+}
+static NSString *RangeDiag(void) {
+    void *w = HeldWeaponCached(); if (!w) return @"No weapon held";
+    NSMutableString *s = [NSMutableString string];
+    for (NSArray *f in FieldList(w)) { int tt = [f[1] intValue]; if (tt != 12 && tt != 8) continue;
+        NSString *lo = [f[0] lowercaseString];
+        if ([lo containsString:@"range"] || [lo containsString:@"dist"]) [s appendFormat:@"%@(%@)=%@ ", f[0], tt == 12 ? @"f" : @"i", f[2]];
+    }
+    return s.length ? s : @"No range/distance-named fields found on this weapon";
+}
+
+static BOOL gHideControls;
+static NSMutableArray *gHiddenImgs;
+static BOOL ControlNameMatch(NSString *lo) {
+    static NSString *kw[] = { @"joystick", @"stick", @"fire", @"shoot", @"jump", @"scope", @"aim", @"reload", @"sprint", @"crouch", @"btn", @"nitro", @"drift", @"interact" };
+    for (size_t i = 0; i < sizeof kw / sizeof *kw; i++) if ([lo containsString:kw[i]]) return YES;
+    return NO;
+}
+static void HideControlsTick(void) {
+    if (!gHideControls) {
+        for (NSArray *e in gHiddenImgs) {
+            void *c = [e[0] pointerValue]; if (!UAlive(c)) continue;
+            Col col = {1,1,1,1}; void *r = Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "get_color", 0), c, NULL);
+            if (r) SafeRead((char *)r + 0x10, &col, sizeof col);
+            col.a = [e[2] floatValue]; void *args[1] = { &col };
+            Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "set_color", 1), c, args);
+        }
+        gHiddenImgs = nil; return;
+    }
+    if (gVer != 656 || !IL2Ready() || gHiddenImgs) return;
+    gHiddenImgs = [NSMutableArray array];
+    void *arr = NULL; long long n = FindAll("Canvas", &arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *canvas = ArrAt(arr, i); if (!UAlive(canvas)) continue;
+        void *t = GOTransform(GOOf(canvas)); if (!t) continue;
+        void *imgs = NULL; long long m = CompsInChildren(t, "UnityEngine.UI", "UnityEngine.UI", "Image", &imgs);
+        for (long long j = 0; j < m && imgs; j++) {
+            void *img = ArrAt(imgs, j); if (!UAlive(img)) continue;
+            void *go = GOOf(img); if (!go || !ControlNameMatch(NameOf(go).lowercaseString)) continue;
+            Col col = {1,1,1,1}; void *r = Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "get_color", 0), img, NULL);
+            if (r) SafeRead((char *)r + 0x10, &col, sizeof col);
+            [gHiddenImgs addObject:@[[NSValue valueWithPointer:img], [NSValue valueWithPointer:NULL], @(col.a)]];
+            Col zero = col; zero.a = 0.f; void *args[1] = { &zero };
+            Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "set_color", 1), img, args);
+        }
+    }
 }
 // weaponHolderLeft / weaponHolderRight: a class-typed field with that name on your player or any script under it (Transform or GameObject), else a transform under you named like a holder with that side.
 static void *HolderT(void *p, int side) {
@@ -2383,7 +2501,7 @@ static void WeaponScaleTick(void) {
     }
     for (NSArray *e in gWScList) {
         void *w = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL;
-        if (!SafeRead(w, &k2, 8) || k2 != k) continue;
+        if (!UAlive(w) || !SafeRead(w, &k2, 8) || k2 != k) continue;
         void *t = GetTransform(w); if (!t) continue;
         NSData *od = gWScOrig[e[0]]; V3 o;
         if (od) [od getBytes:&o length:sizeof o]; else { o = GetScale(t); gWScOrig[e[0]] = [NSData dataWithBytes:&o length:sizeof o]; }
@@ -2418,7 +2536,7 @@ static void *gPObj; static V3 gPOrig; static BOOL gPApplied;
 static void *PlayerScaleTarget(void *p) {
     if (L.rendererField >= 0) {
         void *rend = NULL;
-        if (SafeRead((char *)p + L.rendererField, &rend, 8) && rend) {
+        if (SafeRead((char *)p + L.rendererField, &rend, 8) && rend && UAlive(rend)) {   // v21.5
             void *t = GetTransform(rend);
             if (t) return t;
         }
@@ -2477,13 +2595,13 @@ static void Enforce(void) {
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
     if (tick % 2 == 0) SilentAimTick();
+    InfRangeTick();   // v21.5
     TelekillScan();
     AkimboTick();       // v20.2
     MotionBlurFixTick();   // v21.2
+    HideControlsTick();   // v21.5
     if (gCash && tick % 10 == 0) CashTick();
     CashFieldTick();
-    if (tick % 3 == 0) UnlockFieldTick();
-    if (gUnlock && tick % 200 == 0) UnlockTick();
     BroadcastTick();
     PhotonHostTick();
     OEEmoteTick();
@@ -3525,6 +3643,9 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self check:@"Anti-godmode (kills anyone stuck in permanent godmode when you shoot them)" pg:0 on:NO act:^(BOOL on) {
         gAntiGod = on; gAGWeapon = NULL; gAGLastClip = -1;
         [me setInfo:on ? @"Anti-godmode ON - shoot a god-moded player to kill them" : @"Anti-godmode OFF"]; }];
+    [self action:@"Anti-godmode diagnostics" pg:0 act:^{ [me setInfo:[NSString stringWithFormat:@"%@ | kills so far: %d", gAGDiag, gAntiGodKills]]; }];
+    [self check:@"Infinite range (every gun hits from any distance)" pg:0 on:NO act:^(BOOL on) { gInfRange = on; [me setInfo:on ? @"Infinite range ON (best effort - run diagnostics if nothing changes)" : @"Infinite range OFF"]; }];
+    [self action:@"Infinite range diagnostics" pg:0 act:^{ [me logStr:RangeDiag()]; [me setInfo:@"Range diagnostics - see Log tab"]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
     [self header:@"IMMUNITY" pg:0];
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
@@ -3542,7 +3663,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
     [self header:@"ECONOMY" pg:0];
     [self check:@"Infinite currency (cash + gold)" pg:0 on:NO act:^(BOOL on) { [me setCash:on]; }];
-    [self check:@"Unlock all weapons (experimental)" pg:0 on:NO act:^(BOOL on) { [me setUnlock:on]; }];
     [self header:@"ENVIRONMENT" pg:0];
     [self slider:@"Time Scale (0.1x - 10x)" pg:0 min:0.1f max:10.f def:1.f tmax:10.f log:YES act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
@@ -3570,6 +3690,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     }];
     [self header:@"MISC" pg:0];
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
+    [self check:@"Hide gameplay controls (stay tappable, just invisible)" pg:0 on:NO act:^(BOOL on) { gHideControls = on; [me setInfo:@"Best effort - toggle off/on after a respawn if some reappear"]; }];
     [self check:@"Disable motion blur on characters" pg:0 on:YES act:^(BOOL on) { gNoCharBlur = on; [me setInfo:on ? @"Character motion blur disabled" : @"Character motion blur restored"]; }];
     [self check:@"Smooth frames (120 FPS)" pg:0 on:NO act:^(BOOL on) { SetSmoothFrames(on); [me setInfo:on ? @"Smooth frames ON" : @"Smooth frames OFF"]; }];
     for (int i = 0; i < 3; i++)

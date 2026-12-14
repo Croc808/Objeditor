@@ -1,3 +1,4 @@
+// v21.6c: player-scale renderer type check; anti-godmode by aim-line math (no raycast); silent aim 80 ms floor; fast reload = 0 s and ignores speed fields; ammo top-up no longer scans the scene.
 // v21.6b: Infinite ammo reworked (reserve only, loaded clip untouched, applied on toggle + 1 s top-up); Fast reload toggle; range diagnostics row removed.
 // v21.6: shot detection via the weapon's shoot flag (UpdateFiredFlag) for Anti-godmode + Silent aim (now fires per shot from FastTick); enemy scale skips your own root; player-scale liveness guards;
 //   Hide controls re-scans + diagnostics; Telekill replaced by Melee soft aim.
@@ -1816,7 +1817,14 @@ static int KillInRadiusEx(float R, BOOL players) {
     }
     return n;
 }
-static void SilentAimTick(void) { if (gSilent && gFiredThisTick) gSilentKills += KillInRadiusEx(gSilentR, YES); }   // v21.6: kills everything in radius on each shot
+static CFAbsoluteTime gSilentLastKillAt;
+static void SilentAimTick(void) {
+    if (!gSilent || !gFiredThisTick) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gSilentLastKillAt < 0.08) return;
+    gSilentLastKillAt = now;
+    gSilentKills += KillInRadiusEx(gSilentR, YES);
+}
 
 // ---- Telekill (v20.2). Grabs EVERY other player in the match (live PlayerBehavior objects that are not yours; no radius) and holds them in a fixed grid in front of you.
 //   * Slots are stable: a player keeps the same slot until they leave, so nobody swaps places. The grid is anchored on YOUR position and the camera's yaw (flattened),
@@ -2179,30 +2187,28 @@ static void AntiGodTick(void) {
     void *p = MyPlayer(); if (!p) { gAGDiag = @"no player yet - join a match"; return; }
     AGResolve();
     if (!gFiredThisTick) return;
-    ICALL(s2r, "UnityEngine.Camera::INTERNAL_CALL_ScreenPointToRay");
-    ICALL(rc, "UnityEngine.Physics::INTERNAL_CALL_Internal_Raycast");
-    void *cam = MainCam();
-    if (!s2r || !rc || !cam) { gAGDiag = @"camera/raycast icalls unavailable"; return; }
-    CGSize sb = UIScreen.mainScreen.bounds.size;
-    float sx = (float)ScreenW() / sb.width, sy = (float)ScreenH() / sb.height;
-    V3 sp = { (float)(sb.width / 2 * sx), (float)(ScreenH() - sb.height / 2 * sy), 0 };
-    Ray ray; RaycastHit hit; memset(&hit, 0, sizeof hit);
-    ((void (*)(void *, V3 *, Ray *))s2r)(cam, &sp, &ray);
-    if (!((BOOL (*)(V3 *, V3 *, RaycastHit *, float, int, int))rc)(&ray.origin, &ray.dir, &hit, 1000.f, -1, 2) || !hit.collider) { gAGDiag = @"shot fired, no raycast hit"; return; }
-    void *ct = GetTransform(hit.collider); void *root = ct ? TransformRoot(ct) : NULL;
-    void *pb = NULL;
-    void *pbArr = NULL; long long pn = root ? CompsInChildren(root, "Assembly-CSharp", "", "PlayerBehavior", &pbArr) : 0;
-    if (pn > 0 && pbArr) pb = ArrAt(pbArr, 0);
-    if (!pb) {
-        void *t = ct;
-        for (int d = 0; t && d < 15 && !pb; d++, t = TParent(t)) {
-            void *comp = NULL; long long cc = CompsInChildren(t, "Assembly-CSharp", "", "PlayerBehavior", &comp);
-            if (cc > 0 && comp) { void *cand = ArrAt(comp, 0); if (UAlive(cand)) pb = cand; }
-        }
+    void *cam = MainCam(); void *ct = cam ? GetTransform(cam) : NULL; if (!ct) { gAGDiag = @"no camera"; return; }
+    V3 ro = GetPos(ct); Q4 cq = GetRot(ct);
+    V3 rd = { 2*(cq.x*cq.z+cq.w*cq.y), 2*(cq.y*cq.z-cq.w*cq.x), 1-2*(cq.x*cq.x+cq.y*cq.y) };
+    float rl = sqrtf(rd.x*rd.x+rd.y*rd.y+rd.z*rd.z); if (rl < 0.0001f) { gAGDiag = @"bad camera forward"; return; }
+    rd.x/=rl; rd.y/=rl; rd.z/=rl;
+    void *live[32]; int n = LivePlayers(live, 32);
+    void *best = NULL; float bestPerp = 2.5f;
+    for (int i = 0; i < n; i++) {
+        void *pb = live[i]; if (!UAlive(pb)) continue;
+        void *pt = GetTransform(pb); if (!pt) continue;
+        V3 pp = GetPos(pt);
+        V3 v = { pp.x-ro.x, pp.y-ro.y, pp.z-ro.z };
+        float proj = v.x*rd.x + v.y*rd.y + v.z*rd.z;
+        if (proj < 0.5f || proj > 300.f) continue;
+        V3 closest = { ro.x+rd.x*proj, ro.y+rd.y*proj, ro.z+rd.z*proj };
+        float dx = pp.x-closest.x, dy = pp.y-closest.y, dz = pp.z-closest.z;
+        float perp = sqrtf(dx*dx+dy*dy+dz*dz);
+        if (perp < bestPerp) { bestPerp = perp; best = pb; }
     }
-    if (!pb || pb == p || !UAlive(pb)) { gAGDiag = pb ? @"shot fired, found self" : @"shot fired, hit has no PlayerBehavior"; return; }
-    gAGDiag = [NSString stringWithFormat:@"shot fired, watching %@", PlayerLabel(pb)];
-    AGWatch(pb);
+    if (!best) { gAGDiag = @"shot fired, nobody near your aim"; return; }
+    gAGDiag = [NSString stringWithFormat:@"shot fired, watching %@", PlayerLabel(best)];
+    AGWatch(best);
 }
 // ---- v21.6 Infinite ammo: only the carried/reserve ammo is raised (the loaded clip is never touched), applied once on toggle + a cheap 1 s top-up. Plus Fast reload. ----
 #define AMMO_RESERVE 99999
@@ -2212,26 +2218,30 @@ static void AmmoApplyOne(void *w) {   // leaves the loaded clip exactly as it is
     WPutI(w, L.mam, AMMO_RESERVE);
     WPutI(w, L.am, AMMO_RESERVE);
 }
-static void AmmoApplyAll(void) {
+static void AmmoApplyCheap(void) {   // your slots + held weapon only - no full-scene scan
     void *vals = NULL; int n = WeaponSlots(&vals);
     for (int i = 0; i < n; i++) { void *slot = ArrAt(vals, i), *w = NULL; if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoApplyOne(w); }
     void *held = HeldWeaponCached(); if (held) AmmoApplyOne(held);
+}
+static void AmmoApplyAll(void) {   // the heavier full-scene pass - only ever runs once, right when the toggle is switched on
+    AmmoApplyCheap();
     if (gVer == 656 && IL2Ready()) {
         void *arr = NULL; long long ln = LiveActive(&arr);
         for (long long i = 0; i < ln && arr; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "BaseWeapon")) AmmoApplyOne(o); }
     }
 }
 static CFAbsoluteTime gAmmoFixAt;
-static void AmmoTopUpTick(void) {   // cheap periodic top-up (reserve only, no clip writes) so a weapon you pick up mid-match also gets it
+static void AmmoTopUpTick(void) {   // cheap top-up only, every 1 s - no scene scan, so it can't coincide with a shop/match transition
     if (!gAmmo || gVer != 656 || !IL2Ready()) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - gAmmoFixAt < 1.0) return; gAmmoFixAt = now;
-    AmmoApplyAll();
+    AmmoApplyCheap();
 }
 static BOOL ReloadFieldName(const char *fn) {
     NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
     if (![s containsString:@"reload"]) return NO;
-    return [s containsString:@"time"] || [s containsString:@"duration"] || [s containsString:@"speed"];
+    if ([s containsString:@"speed"]) return NO;   // a rate field - zeroing it would make reload slower, not instant
+    return [s containsString:@"time"] || [s containsString:@"duration"];
 }
 static void ReloadTick(void) {
     if (gVer != 656 || !IL2Ready()) return;
@@ -2248,7 +2258,7 @@ static void ReloadTick(void) {
             float cur = 0; if (!SafeRead((char *)w + off, &cur, 4)) continue;
             if (gFastReload) {
                 if (!gReloadOrig[key]) gReloadOrig[key] = @(cur);
-                if (fabsf(cur - 0.1f) > 0.001f) *(float *)((char *)w + off) = 0.1f;
+                if (cur != 0.f) *(float *)((char *)w + off) = 0.f;
             } else if (gReloadOrig[key]) {
                 *(float *)((char *)w + off) = [gReloadOrig[key] floatValue];
                 [gReloadOrig removeObjectForKey:key];
@@ -2608,7 +2618,8 @@ static void *gPObj; static V3 gPOrig; static BOOL gPApplied;
 static void *PlayerScaleTarget(void *p) {
     if (L.rendererField >= 0) {
         void *rend = NULL;
-        if (SafeRead((char *)p + L.rendererField, &rend, 8) && rend && UAlive(rend)) {
+        if (SafeRead((char *)p + L.rendererField, &rend, 8) && rend && UAlive(rend) &&
+            (ObjIs(rend, "SkinnedMeshRenderer") || ObjIs(rend, "MeshRenderer"))) {   // same type check InvisTick already uses
             void *t = GetTransform(rend);
             if (t && UAlive(t)) return t;
         }

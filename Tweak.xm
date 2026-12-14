@@ -1,3 +1,5 @@
+// v21.7: Hide controls/crosshair target NGUI UISprite (scan once); custom crosshair overlay + Crosshair tab; Melee soft aim = melee weapons' own range field; Silent aim = gun range field (no kill code);
+//   Infinite range skips melee weapons; Silent aim / Melee rows reorganised.
 // v21.6c: player-scale renderer type check; anti-godmode by aim-line math (no raycast); silent aim 80 ms floor; fast reload = 0 s and ignores speed fields; ammo top-up no longer scans the scene.
 // v21.6b: Infinite ammo reworked (reserve only, loaded clip untouched, applied on toggle + 1 s top-up); Fast reload toggle; range diagnostics row removed.
 // v21.6: shot detection via the weapon's shoot flag (UpdateFiredFlag) for Anti-godmode + Silent aim (now fires per shot from FastTick); enemy scale skips your own root; player-scale liveness guards;
@@ -971,7 +973,7 @@ static void CamTick(void) {
 static void PlayerScaleTick(void);   // defined further down with the size sliders
 __attribute__((unused)) static void TelekillMove(void);      // Telekill (defined further down; v21.6: no longer called)
 static void UpdateFiredFlag(void);
-static void MeleeAimTick(void);
+static void MeleeRangeTick(void);
 static void SilentAimTick(void);
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
@@ -980,7 +982,7 @@ static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (define
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { UpdateFiredFlag(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); SilentAimTick(); MeleeAimTick(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { UpdateFiredFlag(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1779,7 +1781,7 @@ static void *TransformRoot(void *t) {
 }
 // Kills every mission enemy closer than R metres to you (the object is destroyed). The `players` flag is kept for compatibility but callers pass NO.
 static BOOL gFiredThisTick, gWasShootingFlag;   // v21.6: set by UpdateFiredFlag() once per shot
-static int KillInRadiusEx(float R, BOOL players) {
+__attribute__((unused)) static int KillInRadiusEx(float R, BOOL players) {
     void *p = MyPlayer(); if (!p) return 0;
     void *pt = GetTransform(p); if (!pt) return 0;
     ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return 0;
@@ -1816,14 +1818,6 @@ static int KillInRadiusEx(float R, BOOL players) {
         }
     }
     return n;
-}
-static CFAbsoluteTime gSilentLastKillAt;
-static void SilentAimTick(void) {
-    if (!gSilent || !gFiredThisTick) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gSilentLastKillAt < 0.08) return;
-    gSilentLastKillAt = now;
-    gSilentKills += KillInRadiusEx(gSilentR, YES);
 }
 
 // ---- Telekill (v20.2). Grabs EVERY other player in the match (live PlayerBehavior objects that are not yours; no radius) and holds them in a fixed grid in front of you.
@@ -1907,27 +1901,7 @@ static void TelekillScan(void) {   // 0.1 s tick from Enforce; re-reads the play
     for (int i = 0; i < nn; i++) TkScanOne(&nv[i]);
     memcpy(gTkV, nv, sizeof(TkV) * (size_t)nn); gTkVn = nn; gTkN = nn;
 }
-static BOOL gMeleeAim; static float gMeleeRange = 4.f;
-static void MeleeAimTick(void) {   // v21.6
-    if (!gMeleeAim || gVer != 656 || !IL2Ready()) return;
-    void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL; if (!pt) return;
-    V3 pp = GetPos(pt);
-    void *live[TK_MAX]; int n = LivePlayers(live, TK_MAX);
-    void *best = NULL; float bd = gMeleeRange * gMeleeRange;
-    for (int i = 0; i < n; i++) {
-        if (!UAlive(live[i])) continue;
-        void *lt = GetTransform(live[i]); if (!lt) continue;
-        V3 lp = GetPos(lt); float dx = lp.x - pp.x, dz = lp.z - pp.z, d = dx * dx + dz * dz;
-        if (d < bd) { bd = d; best = lt; }
-    }
-    if (!best) return;
-    V3 bp = GetPos(best); float dx = bp.x - pp.x, dz = bp.z - pp.z;
-    float yaw = atan2f(dx, dz) * 180.f / (float)M_PI;
-    Q4 want = QAxis(1, yaw), cur = GetRot(pt);
-    Q4 b = { cur.x + (want.x - cur.x) * 0.35f, cur.y + (want.y - cur.y) * 0.35f, cur.z + (want.z - cur.z) * 0.35f, cur.w + (want.w - cur.w) * 0.35f };
-    float len = sqrtf(b.x*b.x + b.y*b.y + b.z*b.z + b.w*b.w); if (len > 0.0001f) { b.x/=len; b.y/=len; b.z/=len; b.w/=len; }
-    SetRot(pt, b);
-}
+static BOOL gMeleeAim; static float gMeleeRange = 50.f;
 static void TelekillMove(void) {   // 20 ms from FastTick + every display frame
     if (!gTelekill || !gTkVn) return;
     void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL, *cam = MainCam(); if (!pt || !cam) return;
@@ -2365,6 +2339,7 @@ static void UpdateFiredFlag(void) {   // v21.6
     gWasShootingFlag = shooting;
 }
 static BOOL gInfRange;
+static BOOL IsMeleeWeapon(void *w);
 static BOOL RangeFieldName(const char *fn) {
     NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
     return [s containsString:@"range"] || [s containsString:@"distance"] || [s containsString:@"maxdist"];
@@ -2377,12 +2352,49 @@ static void InfRangeTick(void) {
     for (int i = 0; i < n; i++) ws[c++] = all[i];
     if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
     for (int i = 0; i < c; i++) {
-        void *wp = ws[i]; if (!UAlive(wp)) continue;
+        void *wp = ws[i]; if (!UAlive(wp) || IsMeleeWeapon(wp)) continue;
         for (NSArray *f in FieldList(wp)) {
             int tt = [f[1] intValue]; if ((tt != 12 && tt != 8) || !RangeFieldName([f[0] UTF8String])) continue;
             int off = [f[2] intValue];
             if (tt == 12) { float t; if (SafeRead((char *)wp + off, &t, 4)) *(float *)((char *)wp + off) = 100000.f; }
             else WPutI(wp, off, 100000);
+        }
+    }
+}
+static BOOL IsMeleeWeapon(void *w) {
+    if (!w) return NO;
+    if (KindOf(w, "MeleeWeapon")) return YES;
+    return [ObjClassName(w).lowercaseString containsString:@"melee"];
+}
+static void MeleeRangeTick(void) {   // v21.7: raises melee weapons' own range/lock-on field, which is what makes the game auto-aim at range
+    if (!gMeleeAim || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+    void *all[16]; int n = 0; CurWeapon(all, &n);
+    void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
+    for (int i = 0; i < n; i++) ws[c++] = all[i];
+    if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
+    for (int i = 0; i < c; i++) {
+        void *wp = ws[i]; if (!UAlive(wp) || !IsMeleeWeapon(wp)) continue;
+        for (NSArray *f in FieldList(wp)) {
+            int tt = [f[1] intValue]; if ((tt != 12 && tt != 8) || !RangeFieldName([f[0] UTF8String])) continue;
+            int off = [f[2] intValue];
+            if (tt == 12) { float t; if (SafeRead((char *)wp + off, &t, 4)) *(float *)((char *)wp + off) = gMeleeRange; }
+            else WPutI(wp, off, (int)gMeleeRange);
+        }
+    }
+}
+static void SilentAimTick(void) {   // v21.7: guns get the same long-range auto-lock field value, radius = gSilentR
+    if (!gSilent || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+    void *all[16]; int n = 0; CurWeapon(all, &n);
+    void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
+    for (int i = 0; i < n; i++) ws[c++] = all[i];
+    if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
+    for (int i = 0; i < c; i++) {
+        void *wp = ws[i]; if (!UAlive(wp) || IsMeleeWeapon(wp)) continue;   // guns only
+        for (NSArray *f in FieldList(wp)) {
+            int tt = [f[1] intValue]; if ((tt != 12 && tt != 8) || !RangeFieldName([f[0] UTF8String])) continue;
+            int off = [f[2] intValue];
+            if (tt == 12) { float t; if (SafeRead((char *)wp + off, &t, 4)) *(float *)((char *)wp + off) = gSilentR; }
+            else WPutI(wp, off, (int)gSilentR);
         }
     }
 }
@@ -2397,63 +2409,63 @@ __attribute__((unused)) static NSString *RangeDiag(void) {
 }
 
 static BOOL gHideControls;
-static NSMutableArray *gHiddenImgs;
 static BOOL ControlNameMatch(NSString *lo) {
     static NSString *kw[] = { @"joystick", @"stick", @"fire", @"shoot", @"jump", @"scope", @"aim", @"reload", @"sprint", @"crouch", @"btn", @"nitro", @"drift", @"interact" };
     for (size_t i = 0; i < sizeof kw / sizeof *kw; i++) if ([lo containsString:kw[i]]) return YES;
     return NO;
 }
-static CFAbsoluteTime gHideScanAt;
-static void HideControlsTick(void) {
+static NSMutableArray *gHiddenControls;
+static void HideControlsTick(void) {   // v21.7: this game's UI is NGUI (UISprite), not Unity UI - scan ONCE
     if (!gHideControls) {
-        for (NSArray *e in gHiddenImgs) {
-            void *c = [e[0] pointerValue]; if (!UAlive(c)) continue;
-            Col col = {1,1,1,1}; void *r = Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "get_color", 0), c, NULL);
-            if (r) SafeRead((char *)r + 0x10, &col, sizeof col);
-            col.a = [e[2] floatValue]; void *args[1] = { &col };
-            Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "set_color", 1), c, args);
-        }
-        gHiddenImgs = nil; return;
+        for (NSArray *e in gHiddenControls) { void *c = [e[0] pointerValue]; void *k2 = NULL; if (UAlive(c) && SafeRead(c, &k2, 8) && k2 == [e[1] pointerValue]) BehaviourEnable(c, YES); }
+        gHiddenControls = nil; return;
     }
-    if (gVer != 656 || !IL2Ready()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (gHiddenImgs && now - gHideScanAt < 3.0) return;
-    gHideScanAt = now;
+    if (gVer != 656 || !IL2Ready() || gHiddenControls) return;   // scan ONCE - no periodic re-scan
     NSMutableArray *found = [NSMutableArray array];
-    void *arr = NULL; long long n = FindAll("Canvas", &arr);
+    void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr; i++) {
-        void *canvas = ArrAt(arr, i); if (!UAlive(canvas)) continue;
-        void *t = GOTransform(GOOf(canvas)); if (!t) continue;
-        void *imgs = NULL; long long m = CompsInChildren(t, "UnityEngine.UI", "UnityEngine.UI", "Image", &imgs);
-        for (long long j = 0; j < m && imgs; j++) {
-            void *img = ArrAt(imgs, j); if (!UAlive(img)) continue;
-            void *go = GOOf(img); if (!go || !ControlNameMatch(NameOf(go).lowercaseString)) continue;
-            Col col = {1,1,1,1}; void *r = Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "get_color", 0), img, NULL);
-            if (r) SafeRead((char *)r + 0x10, &col, sizeof col);
-            [found addObject:@[[NSValue valueWithPointer:img], [NSValue valueWithPointer:NULL], @(col.a)]];
-            Col zero = col; zero.a = 0.f; void *args[1] = { &zero };
-            Inv(MethodOn("UnityEngine.UI", "UnityEngine.UI", "Graphic", "set_color", 1), img, args);
-        }
+        void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "UISprite")) continue;
+        if (!ControlNameMatch(NameOf(GOOf(o)).lowercaseString)) continue;
+        void *k = NULL; SafeRead(o, &k, 8);
+        [found addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
+        BehaviourEnable(o, NO);
     }
-    gHiddenImgs = found;
+    gHiddenControls = found;
 }
 static NSString *HideControlsDiag(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection";
     NSMutableString *s = [NSMutableString string]; int cnt = 0;
-    void *arr = NULL; long long n = FindAll("Canvas", &arr);
+    void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr && cnt < 50; i++) {
-        void *canvas = ArrAt(arr, i); if (!UAlive(canvas)) continue;
-        void *t = GOTransform(GOOf(canvas)); if (!t) continue;
-        void *imgs = NULL; long long m = CompsInChildren(t, "UnityEngine.UI", "UnityEngine.UI", "Image", &imgs);
-        for (long long j = 0; j < m && imgs && cnt < 50; j++) {
-            void *img = ArrAt(imgs, j); if (!UAlive(img)) continue;
-            void *go = GOOf(img); if (!go) continue;
-            NSString *nm = NameOf(go);
-            [s appendFormat:@"%@%@, ", nm, ControlNameMatch(nm.lowercaseString) ? @"[MATCH]" : @""];
-            cnt++;
-        }
+        void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "UISprite")) continue;
+        NSString *nm = NameOf(GOOf(o));
+        [s appendFormat:@"%@%@, ", nm, ControlNameMatch(nm.lowercaseString) ? @"[MATCH]" : @""];
+        cnt++;
     }
-    return s.length ? s : @"No Image components found under any Canvas";
+    return s.length ? s : @"No UISprite components found - is this game really NGUI-based? run once in a mission";
+}
+static BOOL CrosshairNameMatch(NSString *lo) {
+    static NSString *kw[] = { @"crosshair", @"crosshairs", @"reticle", @"reticule", @"aimdot", @"aim_dot", @"cross_hair" };
+    for (size_t i = 0; i < sizeof kw / sizeof *kw; i++) if ([lo containsString:kw[i]]) return YES;
+    return NO;
+}
+static BOOL gHideGameCrosshair; static NSMutableArray *gHiddenCrosshair;
+static void HideGameCrosshairTick(void) {
+    if (!gHideGameCrosshair) {
+        for (NSArray *e in gHiddenCrosshair) { void *c = [e[0] pointerValue]; void *k2 = NULL; if (UAlive(c) && SafeRead(c, &k2, 8) && k2 == [e[1] pointerValue]) BehaviourEnable(c, YES); }
+        gHiddenCrosshair = nil; return;
+    }
+    if (gVer != 656 || !IL2Ready() || gHiddenCrosshair) return;
+    NSMutableArray *found = [NSMutableArray array];
+    void *arr = NULL; long long n = LiveActive(&arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "UISprite")) continue;
+        if (!CrosshairNameMatch(NameOf(GOOf(o)).lowercaseString)) continue;
+        void *k = NULL; SafeRead(o, &k, 8);
+        [found addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
+        BehaviourEnable(o, NO);
+    }
+    gHiddenCrosshair = found;
 }
 // weaponHolderLeft / weaponHolderRight: a class-typed field with that name on your player or any script under it (Transform or GameObject), else a transform under you named like a holder with that side.
 static void *HolderT(void *p, int side) {
@@ -2681,7 +2693,7 @@ static void Enforce(void) {
     TelekillScan();
     AkimboTick();       // v20.2
     MotionBlurFixTick();   // v21.2
-    HideControlsTick();   // v21.5
+    HideControlsTick(); HideGameCrosshairTick();
     if (gCash && tick % 10 == 0) CashTick();
     CashFieldTick();
     AmmoTopUpTick(); ReloadTick();   // v21.6b
@@ -3121,6 +3133,47 @@ static UIImage *ThumbImg(void) {
     ((CAGradientLayer *)self.layer).colors = BorderColors(_th, ph); [CATransaction commit];
 }
 @end
+@interface OECrosshair : UIView
+@property (nonatomic) int style; @property (nonatomic, strong) UIColor *color;
+- (void)redraw;
+@end
+@implementation OECrosshair
+- (void)redraw {
+    for (CALayer *l in [self.layer.sublayers copy]) [l removeFromSuperlayer];
+    CGFloat c = self.bounds.size.width / 2;
+    CAShapeLayer *sh = [CAShapeLayer layer]; sh.strokeColor = self.color.CGColor; sh.fillColor = nil; sh.lineWidth = 2;
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    switch (self.style) {
+        case 0: sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-2, c-2, 4, 4)]]; break;
+        case 1:
+            [p moveToPoint:CGPointMake(c-10,c)]; [p addLineToPoint:CGPointMake(c-3,c)];
+            [p moveToPoint:CGPointMake(c+3,c)]; [p addLineToPoint:CGPointMake(c+10,c)];
+            [p moveToPoint:CGPointMake(c,c-10)]; [p addLineToPoint:CGPointMake(c,c-3)];
+            [p moveToPoint:CGPointMake(c,c+3)]; [p addLineToPoint:CGPointMake(c,c+10)]; break;
+        case 2: [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]]; break;
+        case 3:
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]];
+            sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-1.5,c-1.5,3,3)]]; break;
+        case 4:
+            [p moveToPoint:CGPointMake(c-10,c)]; [p addLineToPoint:CGPointMake(c+10,c)];
+            [p moveToPoint:CGPointMake(c,c)]; [p addLineToPoint:CGPointMake(c,c+10)]; break;
+    }
+    sh.path = p.CGPath; [self.layer addSublayer:sh];
+}
+@end
+static OECrosshair *gCrosshair;
+static BOOL gCustomCrosshair; static int gCrossStyle; static unsigned gCrossHex = 0x00FF00;
+static void UpdateCrosshair(void) {
+    if (!gCustomCrosshair) { [gCrosshair removeFromSuperview]; gCrosshair = nil; return; }
+    if (!gWin) return;
+    if (!gCrosshair) {
+        gCrosshair = [[OECrosshair alloc] initWithFrame:CGRectMake(0, 0, 40, 40)];
+        gCrosshair.userInteractionEnabled = NO; gCrosshair.backgroundColor = UIColor.clearColor;
+        gCrosshair.center = CGPointMake(gWin.bounds.size.width / 2, gWin.bounds.size.height / 2);
+        [gWin addSubview:gCrosshair];
+    }
+    gCrosshair.style = gCrossStyle; gCrosshair.color = RGB((int)gCrossHex); [gCrosshair redraw];
+}
 static OEBorder *gBd; static CADisplayLink *gAnim;
 
 // ===================== v21 UI PRIMITIVES =====================
@@ -3543,20 +3596,20 @@ static void OEEmoteTick(void) {   // 0.1 s
     if (now - last > 0.5) { last = now; WatchFriends(); }
 }
 
-#define NPAGES 8
+#define NPAGES 9
 #define HDR_H 42
 #define TAB_H 46
 #define PILL_Y 7
 #define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 5, 6 };   // tab slot -> page
-static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab slot
+static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 8, 5, 6 };   // tab slot -> page (Crosshair (8) right after Emotes (4))
+static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab slot
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
     UIView *_plView, *_poiView; CGFloat _plTop, _poiH; NSArray *_plData;
     void *_sel; float _step; int _page; CGFloat _cy[NPAGES], _cw, _logStart;
     NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_logLabels, *_themeChecks;
-    UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
+    UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_crossHexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
     // v21
     OEScroll *_pager, *_tabStrip; UIView *_ind; UILabel *_brand; CGFloat _pw, _tx[NPAGES], _tw[NPAGES];
     // v21.1
@@ -3633,8 +3686,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -3686,10 +3739,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
     // v20.2: Telekill grabs EVERY other player in the match automatically (the radius slider is gone).
     [self header:@"ABILITIES" pg:0];
-    [self check:@"Melee soft aim (auto-faces the nearest player when they're in range)" pg:0 on:NO act:^(BOOL on) {
-        gMeleeAim = on; [me setInfo:on ? @"Melee soft aim ON" : @"Melee soft aim OFF"]; }];
-    [self slider:@"Melee aim range (metres)" pg:0 min:1.f max:20.f def:4.f tmax:50.f act:^(float v) {
-        gMeleeRange = v; [me setInfo:[NSString stringWithFormat:@"Melee aim range = %.3g m", v]]; }];
     [self check:@"Fly (floats you in the air where you are now - walk around smoothly)" pg:0 on:NO act:^(BOOL on) {
         gFly = on; if (on) FlyCapture();
         [me setInfo:on ? (MyPlayer() ? @"Fly ON - gravity off, height kept (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
@@ -3709,12 +3758,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         gWScale = v; WeaponScaleTick();
         [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Weapon size x%.3g", v] : @"Weapon size set - applies once a mission is running"]; }];
     [self header:@"COMBAT" pg:0];
-    [self check:@"Silent aim (auto-kills every mission enemy inside the radius below)" pg:0 on:NO act:^(BOOL on) {
-        gSilent = on; gSilentKills = 0; if (on) SilentAimTick();
-        if (!on) { [me setInfo:@"Silent aim OFF"]; return; }
-        [me setInfo:!MyPlayer() ? @"Silent aim ON - starts once a mission is running"
-                    : (gVer == 656 && !IL2Ready()) ? @"Silent aim ON - reflection isn't available, killing the hit enemy object only"
-                    : [NSString stringWithFormat:@"Silent aim ON - radius %.3g m (enemies)", gSilentR]]; }];
+    [self check:@"Silent aim (treats your gun like a melee weapon, auto-aiming it at the nearest player in the radius below)" pg:0 on:NO act:^(BOOL on) {
+        gSilent = on; [me setInfo:on ? @"Silent aim ON" : @"Silent aim OFF"]; }];
     [self slider:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
         gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
@@ -3728,7 +3773,11 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
         gAntiGod = on; gAGWeapon = NULL; gAGLastClip = -1;
         [me setInfo:on ? @"Anti-godmode ON - shoot a god-moded player to kill them" : @"Anti-godmode OFF"]; }];
     [self action:@"Anti-godmode diagnostics" pg:0 act:^{ [me setInfo:[NSString stringWithFormat:@"%@ | kills so far: %d", gAGDiag, gAntiGodKills]]; }];
-    [self check:@"Infinite range (every gun hits from any distance)" pg:0 on:NO act:^(BOOL on) { gInfRange = on; [me setInfo:on ? @"Infinite range ON (best effort - run diagnostics if nothing changes)" : @"Infinite range OFF"]; }];
+    [self check:@"Infinite range (every gun hits from any distance)" pg:0 on:NO act:^(BOOL on) { gInfRange = on; [me setInfo:on ? @"Infinite range ON (guns only - melee uses the toggle below)" : @"Infinite range OFF"]; }];
+    [self check:@"Melee soft aim (auto-faces the nearest player when they're in range)" pg:0 on:NO act:^(BOOL on) {
+        gMeleeAim = on; [me setInfo:on ? @"Melee soft aim ON" : @"Melee soft aim OFF"]; }];
+    [self slider:@"Melee aim range (metres)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
+        gMeleeRange = v; [me setInfo:[NSString stringWithFormat:@"Melee aim range = %.3g m", v]]; }];
     [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
     [self header:@"IMMUNITY" pg:0];
     [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
@@ -3890,6 +3939,40 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [self header:@"SAVE SLOTS" pg:4];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:4 act:^{ [me saveSlot:i]; }];
     for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:4 act:^{ [me loadSlot:i]; }];
+    // ==== Crosshair tab (pg:8) ====
+    [self header:@"GAME CROSSHAIR" pg:8];
+    [self check:@"Disable game crosshair" pg:8 on:NO act:^(BOOL on) {
+        gHideGameCrosshair = on; [me setInfo:on ? @"Game crosshair hidden (best effort)" : @"Game crosshair restored"]; }];
+    [self header:@"CUSTOM CROSSHAIR" pg:8];
+    [self check:@"Show custom crosshair" pg:8 on:NO act:^(BOOL on) { gCustomCrosshair = on; UpdateCrosshair(); [me setInfo:on ? @"Custom crosshair ON" : @"Custom crosshair OFF"]; }];
+    NSArray *styleNames = @[@"Dot", @"Cross", @"Circle", @"Circle + dot", @"T-shape"];
+    NSMutableArray *styleBtns = [NSMutableArray array];
+    for (int i = 0; i < 5; i++) {
+        int idx = i;
+        OEBtn *b = [self check:styleNames[i] pg:8 on:(i == 0) act:^(BOOL on) {
+            if (!on) return;
+            for (int j = 0; j < 5; j++) if (j != idx) { OEBtn *o = styleBtns[j]; o.selected = NO; [me styleCheck:o]; }
+            gCrossStyle = idx; UpdateCrosshair();
+        }];
+        [styleBtns addObject:b];
+    }
+    [self header:@"COLOR" pg:8];
+    {
+        UIScrollView *sv8 = _scrolls[8]; CGFloat y = _cy[8];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Crosshair hex";
+        l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv8 addSubview:l]; [_texts addObject:l]; y += 18;
+        _crossHexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
+        _crossHexTf.layer.cornerRadius = 8; _crossHexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _crossHexTf.textAlignment = NSTextAlignmentCenter;
+        _crossHexTf.placeholder = @"Hex, e.g. 00FF00"; _crossHexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        _crossHexTf.autocorrectionType = UITextAutocorrectionTypeNo; _crossHexTf.returnKeyType = UIReturnKeyDone; _crossHexTf.delegate = self; _crossHexTf.tag = 310;
+        [sv8 addSubview:_crossHexTf]; [_typed addObject:_crossHexTf];
+        OEBtn *applyBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyBtn.layer.cornerRadius = 8;
+        [applyBtn setTitle:@"Apply" forState:UIControlStateNormal]; applyBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        applyBtn.act = ^{ [me applyCrossHex]; };
+        [applyBtn addTarget:applyBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [sv8 addSubview:applyBtn]; [_boxes addObject:applyBtn]; [_stepBtns addObject:applyBtn];
+        _cy[8] = y + 40; sv8.contentSize = CGSizeMake(_cw, _cy[8] + 8);
+    }
     // ==== Settings (pg:5): theme picker + custom hex + close ====
     [self header:@"THEME" pg:5];
     for (int i = 0; i < NTHEMES; i++) {
@@ -3928,7 +4011,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     _logStart = _cy[6];
     [self buildPhotonPage];
     [self applyTheme];
-    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6) ? sp : 0]; }
+    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8) ? sp : 0]; }
     return self;
 }
 #import "oe_photon_ui.inc"
@@ -3938,6 +4021,15 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     [NSUserDefaults.standardUserDefaults setInteger:idx forKey:@"oe_theme"];
     [self applyTheme];
     [self setInfo:[NSString stringWithFormat:@"Theme: %@", kThemeNames[idx]]];
+}
+- (void)applyCrossHex {
+    NSString *s = [_crossHexTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    s = [s stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    if (s.length != 6) { [self setInfo:@"Type a 6-digit hex code"]; return; }
+    NSScanner *sc = [NSScanner scannerWithString:s]; unsigned int v = 0;
+    if (![sc scanHexInt:&v] || !sc.isAtEnd) { [self setInfo:@"Not a valid hex code"]; return; }
+    gCrossHex = v; UpdateCrosshair(); [self endEditing:YES];
+    [self setInfo:[NSString stringWithFormat:@"Crosshair color #%06X", v]];
 }
 - (void)applyHex {
     NSString *s = [_hexTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
@@ -4518,6 +4610,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
 - (BOOL)textFieldShouldReturn:(UITextField *)tf {
     if (tf.tag == 200 || tf.tag == 301 || tf.tag == 302) [tf resignFirstResponder];
     else if (tf.tag == 300) [self applyHex];
+    else if (tf.tag == 310) [self applyCrossHex];
     else if (tf.tag >= 100) [self commitTyped:(int)tf.tag - 100];
     else [tf resignFirstResponder];
     return YES;
@@ -4638,7 +4731,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 6, 7, 4 };   // page -> tab sl
     OEPanel *p = [OEPanel shared];
     if (p.superview) [p dismiss]; else [self.w addSubview:p];
 }
-- (void)frame { MeleeAimTick(); }   // v21.6
+- (void)frame {}   // v21.7: kept so nothing else breaks
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
 static OEOpener *gOpener;

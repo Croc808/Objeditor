@@ -1,3 +1,4 @@
+// v21.8: Infinite currency removed entirely (K_CASH_VALUE, gCash, CashTick, FindSettingsObj, CashFieldTick, setCash, ECONOMY row).
 // v21.7b: LivePlayers uses UAlive; Silent aim / Melee range restore originals when off; Hide controls/crosshair use NGUI alpha (rescan 0.5 s) instead of disabling; 10 crosshair styles.
 // v21.7: Hide controls/crosshair target NGUI UISprite (scan once); custom crosshair overlay + Crosshair tab; Melee soft aim = melee weapons' own range field; Silent aim = gun range field (no kill code);
 //   Infinite range skips melee weapons; Silent aim / Melee rows reorganised.
@@ -250,7 +251,7 @@ static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp,
 static uintptr_t gSetNameAddr, gGetInCarAddr, gMyPlayerAddr;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
-static BOOL gGod, gAmmo, gJet, gCash, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
+static BOOL gGod, gAmmo, gJet, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
 static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
 static BOOL gInvis, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
 static __attribute__((unused)) BOOL gAntiInvis;
@@ -364,7 +365,6 @@ static void FullHealthAndArmor(void *p) { ((void (*)(void *, void *))G(0x1003141
 static void SaveFloatSet(void *o, float v) { ((void (*)(void *, float, void *))G(0x1000e96cc))(o, v, NULL); }
 
 #define OFF_JBFUEL 48
-#define K_CASH_VALUE 2147413647
 #define RAPID_BULLETS 300
 
 static void *ModObj(int base) {
@@ -403,17 +403,6 @@ static BOOL gJetOK;
 static void JetTick(void);
 static BOOL IL2Ready(void);   // defined further down with the il2cpp reflection helpers
 static void IL2PrefsSetInts(const char *const *keys, size_t n, int val);
-static void CashTick(void) {
-    if (gVer == 441) {
-        if (!KlassAt(1)) return;
-        StorageSetInt("keyKolCoins", K_CASH_VALUE); StorageSetInt("keyKeychainKolCoins", K_CASH_VALUE); StorageSetInt("keyMonetBCount", K_CASH_VALUE);
-        return;
-    }
-    if (gVer == 656 && IL2Ready()) {
-        static const char *const keys[] = { "keyKolCoins", "keyKeychainKolCoins", "keyMonetBCount" };
-        IL2PrefsSetInts(keys, sizeof keys / sizeof *keys, K_CASH_VALUE);
-    }
-}
 static const char *kUnlock[] = {
     "keyKeychainGun1", "keyKeychainGun2", "keyKeychainGun3", "keyKeychainGunBat", "keyKeychainGunSniper", "keyKeychainGunMinigun", "keyKeychainJetpack",
     "keyKeychainSpas12", "keyKeychainBrass", "keyKeychainRevolver", "keyKeychainKnife", "keyKeychainChainsaw", "keyKeychainGlock", "keyKeychainArmor",
@@ -1360,31 +1349,7 @@ static NSString *CooldownDiag(void) {
     return s.length ? s : @"No respawn/cooldown fields found on live objects - open the car spawn menu first";
 }
 
-// v21.4: the v21.3 scan touched up to 20000 live objects (templates included) every cycle - too broad, and the likely crash source
-// right as the shop/match tears down objects. Replaced with two NARROW, NAMED targets.
 static BOOL SafeObj(void *o);   // defined further down (v20.2 helpers)
-static void *gSettingsObj, *gSettingsK; static CFAbsoluteTime gSettingsAt;
-static void *FindSettingsObj(void) {
-    if (gSettingsObj) { void *k = NULL; if (SafeRead(gSettingsObj, &k, 8) && k == gSettingsK) return gSettingsObj; gSettingsObj = NULL; }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gSettingsAt < 1.0) return NULL; gSettingsAt = now;
-    void *arr = NULL; long long n = LiveAll(&arr);
-    for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && SafeObj(o) && KindOf(o, "settings")) { gSettingsObj = o; SafeRead(o, &gSettingsK, 8); return o; } }
-    return NULL;
-}
-// Writes the live "settings" singleton's own currency fields directly - PlayerPrefs.SetInt only touches disk.
-static void CashFieldTick(void) {
-    if (!gCash || gVer != 656 || !IL2Ready()) return;
-    void *s = FindSettingsObj(); if (!s) return;
-    static const char *intNames[] = { "cashCountForLabels", "monetBCountForLabels", "saveCashCount", "saveMonetBCount" };
-    static const char *dirtyNames[] = { "needSaveCashToStorager", "needSaveMonetBToStorager" };
-    for (NSArray *f in FieldList(s)) {
-        int tt = [f[1] intValue]; const char *fn = [f[0] UTF8String];
-        if (tt == 8) for (size_t i = 0; i < sizeof intNames / sizeof *intNames; i++) if (!strcasecmp(fn, intNames[i])) WPutI(s, [f[2] intValue], K_CASH_VALUE);
-        if (tt == 2) for (size_t i = 0; i < sizeof dirtyNames / sizeof *dirtyNames; i++) if (!strcasecmp(fn, dirtyNames[i])) {
-            unsigned char *p = (unsigned char *)s + [f[2] intValue], cur = 0; if (SafeRead(p, &cur, 1) && cur != 1) *p = 1;
-        }
-    }
-}
 // Marks every shop button currently ON SCREEN as owned via its own "product" field. Only ever touches live
 // MarketProductButton/MarketVehicleSkinButton/MarketVehicleUpgradeButton instances, which only exist while the shop is open.
 __attribute__((unused)) static void UnlockFieldTick(void) {
@@ -2736,8 +2701,6 @@ static void Enforce(void) {
     AkimboTick();       // v20.2
     MotionBlurFixTick();   // v21.2
     HideControlsTick(); HideGameCrosshairTick();
-    if (gCash && tick % 10 == 0) CashTick();
-    CashFieldTick();
     AmmoTopUpTick(); ReloadTick();   // v21.6b
     BroadcastTick();
     PhotonHostTick();
@@ -3854,8 +3817,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
     [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
     [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
-    [self header:@"ECONOMY" pg:0];
-    [self check:@"Infinite currency (cash + gold)" pg:0 on:NO act:^(BOOL on) { [me setCash:on]; }];
     [self header:@"ENVIRONMENT" pg:0];
     [self slider:@"Time Scale (0.1x - 10x)" pg:0 min:0.1f max:10.f def:1.f tmax:10.f log:YES act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
     [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
@@ -4622,10 +4583,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     if (gVer == 441) { [self setInfo:@"Infinite jetpack ON (needs a jetpack equipped)"]; return; }
     [self setInfo:MyPlayer() ? (gJetOK ? @"Infinite jetpack ON (fuel kept full)" : @"Infinite jetpack ON - waiting for your jetpack object (equip/use it once)")
                              : @"Infinite jetpack ON - starts once a mission is running"];
-}
-- (void)setCash:(BOOL)on {
-    gCash = on; if (on) CashTick();
-    [self setInfo:on ? @"Infinite currency ON (cash + gold set to 2,147,413,647)" : @"Infinite currency OFF"];
 }
 - (void)setUnlock:(BOOL)on {
     gUnlock = on; if (on) UnlockTick();

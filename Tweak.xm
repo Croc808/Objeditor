@@ -1,3 +1,4 @@
+// v21.7b: LivePlayers uses UAlive; Silent aim / Melee range restore originals when off; Hide controls/crosshair use NGUI alpha (rescan 0.5 s) instead of disabling; 10 crosshair styles.
 // v21.7: Hide controls/crosshair target NGUI UISprite (scan once); custom crosshair overlay + Crosshair tab; Melee soft aim = melee weapons' own range field; Silent aim = gun range field (no kill code);
 //   Infinite range skips melee weapons; Silent aim / Melee rows reorganised.
 // v21.6c: player-scale renderer type check; anti-godmode by aim-line math (no raycast); silent aim 80 ms floor; fast reload = 0 s and ignores speed fields; ammo top-up no longer scans the scene.
@@ -1687,6 +1688,18 @@ static void BehaviourEnable(void *b, BOOL on) {
     if (!m || !SafeObj(b)) return;
     BOOL v = on; void *args[1] = { &v }; Inv(m, b, args);
 }
+static void SpriteSetAlpha(void *o, float a) {
+    if (!UAlive(o)) return;
+    void *k = gIL2.object_get_class(o); void *m = IL2MethodUp(k, "set_alpha", 1);
+    void *args[1] = { &a }; Inv(m, o, args);
+}
+static float SpriteGetAlpha(void *o) {
+    if (!UAlive(o)) return 1.f;
+    void *k = gIL2.object_get_class(o); void *m = IL2MethodUp(k, "get_alpha", 0);
+    void *r = Inv(m, o, NULL); float a = 1.f;
+    if (r) SafeRead((char *)r + 0x10, &a, 4);
+    return a;
+}
 static void *TParent(void *t) { return Inv(MethodOn("UnityEngine", "UnityEngine", "Transform", "get_parent", 0), t, NULL); }
 static void *GOTransform(void *go) { return Inv(MethodOn("UnityEngine", "UnityEngine", "GameObject", "get_transform", 0), go, NULL); }
 static void TSetParent(void *t, void *parent, BOOL stay) {
@@ -1735,7 +1748,7 @@ static int LivePlayers(void **out, int max) {
     void *arr = NULL; long long n = LiveActive(&arr); int c = 0;
     for (long long i = 0; i < n && arr && c < max; i++) {
         void *o = ArrAt(arr, i);
-        if (!o || o == me || !SafeObj(o) || !KindOf(o, "PlayerBehavior")) continue;
+        if (!o || o == me || !UAlive(o) || !KindOf(o, "PlayerBehavior")) continue;
         void *t = GetTransform(o); if (!t || t == mt) continue;
         BOOL dup = NO; for (int j = 0; j < c; j++) if (out[j] == o) { dup = YES; break; }
         if (!dup) out[c++] = o;
@@ -2187,6 +2200,7 @@ static void AntiGodTick(void) {
 // ---- v21.6 Infinite ammo: only the carried/reserve ammo is raised (the loaded clip is never touched), applied once on toggle + a cheap 1 s top-up. Plus Fast reload. ----
 #define AMMO_RESERVE 99999
 static NSMutableDictionary *gReloadOrig; static BOOL gFastReload;
+static NSMutableDictionary *gSilentOrig, *gMeleeOrig;
 static void AmmoApplyOne(void *w) {   // leaves the loaded clip exactly as it is - only the carried/reserve ammo becomes huge
     if (!w || !UAlive(w)) return;
     WPutI(w, L.mam, AMMO_RESERVE);
@@ -2366,8 +2380,10 @@ static BOOL IsMeleeWeapon(void *w) {
     if (KindOf(w, "MeleeWeapon")) return YES;
     return [ObjClassName(w).lowercaseString containsString:@"melee"];
 }
-static void MeleeRangeTick(void) {   // v21.7: raises melee weapons' own range/lock-on field, which is what makes the game auto-aim at range
-    if (!gMeleeAim || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+static void MeleeRangeTick(void) {
+    if (gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+    if (!gMeleeAim && !gMeleeOrig.count) return;   // nothing on and nothing to restore
+    if (!gMeleeOrig) gMeleeOrig = [NSMutableDictionary dictionary];
     void *all[16]; int n = 0; CurWeapon(all, &n);
     void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
     for (int i = 0; i < n; i++) ws[c++] = all[i];
@@ -2376,25 +2392,43 @@ static void MeleeRangeTick(void) {   // v21.7: raises melee weapons' own range/l
         void *wp = ws[i]; if (!UAlive(wp) || !IsMeleeWeapon(wp)) continue;
         for (NSArray *f in FieldList(wp)) {
             int tt = [f[1] intValue]; if ((tt != 12 && tt != 8) || !RangeFieldName([f[0] UTF8String])) continue;
-            int off = [f[2] intValue];
-            if (tt == 12) { float t; if (SafeRead((char *)wp + off, &t, 4)) *(float *)((char *)wp + off) = gMeleeRange; }
-            else WPutI(wp, off, (int)gMeleeRange);
+            int off = [f[2] intValue]; NSString *key = [NSString stringWithFormat:@"%p:%d", wp, off];
+            if (gMeleeAim) {
+                if (!gMeleeOrig[key]) {
+                    if (tt == 12) { float cur = 0; if (SafeRead((char *)wp + off, &cur, 4)) gMeleeOrig[key] = @(cur); }
+                    else { int cur = 0; if (SafeRead((char *)wp + off, &cur, 4)) gMeleeOrig[key] = @(cur); }
+                }
+                if (tt == 12) *(float *)((char *)wp + off) = gMeleeRange; else WPutI(wp, off, (int)gMeleeRange);
+            } else if (gMeleeOrig[key]) {
+                if (tt == 12) *(float *)((char *)wp + off) = [gMeleeOrig[key] floatValue]; else WPutI(wp, off, [gMeleeOrig[key] intValue]);
+                [gMeleeOrig removeObjectForKey:key];
+            }
         }
     }
 }
-static void SilentAimTick(void) {   // v21.7: guns get the same long-range auto-lock field value, radius = gSilentR
-    if (!gSilent || gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+static void SilentAimTick(void) {
+    if (gVer != 656 || !IL2Ready() || !MyPlayer()) return;
+    if (!gSilent && !gSilentOrig.count) return;   // nothing on and nothing to restore
+    if (!gSilentOrig) gSilentOrig = [NSMutableDictionary dictionary];
     void *all[16]; int n = 0; CurWeapon(all, &n);
     void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
     for (int i = 0; i < n; i++) ws[c++] = all[i];
     if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
     for (int i = 0; i < c; i++) {
-        void *wp = ws[i]; if (!UAlive(wp) || IsMeleeWeapon(wp)) continue;   // guns only
+        void *wp = ws[i]; if (!UAlive(wp) || IsMeleeWeapon(wp)) continue;
         for (NSArray *f in FieldList(wp)) {
             int tt = [f[1] intValue]; if ((tt != 12 && tt != 8) || !RangeFieldName([f[0] UTF8String])) continue;
-            int off = [f[2] intValue];
-            if (tt == 12) { float t; if (SafeRead((char *)wp + off, &t, 4)) *(float *)((char *)wp + off) = gSilentR; }
-            else WPutI(wp, off, (int)gSilentR);
+            int off = [f[2] intValue]; NSString *key = [NSString stringWithFormat:@"%p:%d", wp, off];
+            if (gSilent) {
+                if (!gSilentOrig[key]) {
+                    if (tt == 12) { float cur = 0; if (SafeRead((char *)wp + off, &cur, 4)) gSilentOrig[key] = @(cur); }
+                    else { int cur = 0; if (SafeRead((char *)wp + off, &cur, 4)) gSilentOrig[key] = @(cur); }
+                }
+                if (tt == 12) *(float *)((char *)wp + off) = gSilentR; else WPutI(wp, off, (int)gSilentR);
+            } else if (gSilentOrig[key]) {
+                if (tt == 12) *(float *)((char *)wp + off) = [gSilentOrig[key] floatValue]; else WPutI(wp, off, [gSilentOrig[key] intValue]);
+                [gSilentOrig removeObjectForKey:key];
+            }
         }
     }
 }
@@ -2414,23 +2448,27 @@ static BOOL ControlNameMatch(NSString *lo) {
     for (size_t i = 0; i < sizeof kw / sizeof *kw; i++) if ([lo containsString:kw[i]]) return YES;
     return NO;
 }
-static NSMutableArray *gHiddenControls;
-static void HideControlsTick(void) {   // v21.7: this game's UI is NGUI (UISprite), not Unity UI - scan ONCE
+static NSMutableArray *gHiddenControls; static CFAbsoluteTime gHideControlsAt;
+static void HideControlsTick(void) {
     if (!gHideControls) {
-        for (NSArray *e in gHiddenControls) { void *c = [e[0] pointerValue]; void *k2 = NULL; if (UAlive(c) && SafeRead(c, &k2, 8) && k2 == [e[1] pointerValue]) BehaviourEnable(c, YES); }
+        for (NSArray *e in gHiddenControls) { void *c = [e[0] pointerValue]; void *k2 = NULL; if (UAlive(c) && SafeRead(c, &k2, 8) && k2 == [e[1] pointerValue]) SpriteSetAlpha(c, [e[2] floatValue]); }
         gHiddenControls = nil; return;
     }
-    if (gVer != 656 || !IL2Ready() || gHiddenControls) return;   // scan ONCE - no periodic re-scan
-    NSMutableArray *found = [NSMutableArray array];
+    if (gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gHideControlsAt < 0.5) return; gHideControlsAt = now;
+    if (!gHiddenControls) gHiddenControls = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSArray *e in gHiddenControls) [seen addObject:e[0]];
     void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr; i++) {
         void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "UISprite")) continue;
+        NSValue *key = [NSValue valueWithPointer:o]; if ([seen containsObject:key]) continue;
         if (!ControlNameMatch(NameOf(GOOf(o)).lowercaseString)) continue;
         void *k = NULL; SafeRead(o, &k, 8);
-        [found addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
-        BehaviourEnable(o, NO);
+        float orig = SpriteGetAlpha(o);
+        [gHiddenControls addObject:@[key, [NSValue valueWithPointer:k], @(orig)]];
+        SpriteSetAlpha(o, 0.f);
     }
-    gHiddenControls = found;
 }
 static NSString *HideControlsDiag(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection";
@@ -2445,27 +2483,31 @@ static NSString *HideControlsDiag(void) {
     return s.length ? s : @"No UISprite components found - is this game really NGUI-based? run once in a mission";
 }
 static BOOL CrosshairNameMatch(NSString *lo) {
-    static NSString *kw[] = { @"crosshair", @"crosshairs", @"reticle", @"reticule", @"aimdot", @"aim_dot", @"cross_hair" };
+    static NSString *kw[] = { @"crosshair", @"crosshairs", @"reticle", @"reticule", @"aimdot", @"aim_dot", @"cross_hair", @"crosshare", @"hair", @"aimpoint", @"sight" };
     for (size_t i = 0; i < sizeof kw / sizeof *kw; i++) if ([lo containsString:kw[i]]) return YES;
     return NO;
 }
-static BOOL gHideGameCrosshair; static NSMutableArray *gHiddenCrosshair;
+static BOOL gHideGameCrosshair; static NSMutableArray *gHiddenCrosshair; static CFAbsoluteTime gHideCrossAt;
 static void HideGameCrosshairTick(void) {
     if (!gHideGameCrosshair) {
-        for (NSArray *e in gHiddenCrosshair) { void *c = [e[0] pointerValue]; void *k2 = NULL; if (UAlive(c) && SafeRead(c, &k2, 8) && k2 == [e[1] pointerValue]) BehaviourEnable(c, YES); }
+        for (NSArray *e in gHiddenCrosshair) { void *c = [e[0] pointerValue]; void *k2 = NULL; if (UAlive(c) && SafeRead(c, &k2, 8) && k2 == [e[1] pointerValue]) SpriteSetAlpha(c, [e[2] floatValue]); }
         gHiddenCrosshair = nil; return;
     }
-    if (gVer != 656 || !IL2Ready() || gHiddenCrosshair) return;
-    NSMutableArray *found = [NSMutableArray array];
+    if (gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gHideCrossAt < 0.5) return; gHideCrossAt = now;
+    if (!gHiddenCrosshair) gHiddenCrosshair = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSArray *e in gHiddenCrosshair) [seen addObject:e[0]];
     void *arr = NULL; long long n = LiveActive(&arr);
     for (long long i = 0; i < n && arr; i++) {
         void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, "UISprite")) continue;
+        NSValue *key = [NSValue valueWithPointer:o]; if ([seen containsObject:key]) continue;
         if (!CrosshairNameMatch(NameOf(GOOf(o)).lowercaseString)) continue;
         void *k = NULL; SafeRead(o, &k, 8);
-        [found addObject:@[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k]]];
-        BehaviourEnable(o, NO);
+        float orig = SpriteGetAlpha(o);
+        [gHiddenCrosshair addObject:@[key, [NSValue valueWithPointer:k], @(orig)]];
+        SpriteSetAlpha(o, 0.f);
     }
-    gHiddenCrosshair = found;
 }
 // weaponHolderLeft / weaponHolderRight: a class-typed field with that name on your player or any script under it (Transform or GameObject), else a transform under you named like a holder with that side.
 static void *HolderT(void *p, int side) {
@@ -3144,19 +3186,38 @@ static UIImage *ThumbImg(void) {
     CAShapeLayer *sh = [CAShapeLayer layer]; sh.strokeColor = self.color.CGColor; sh.fillColor = nil; sh.lineWidth = 2;
     UIBezierPath *p = [UIBezierPath bezierPath];
     switch (self.style) {
-        case 0: sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-2, c-2, 4, 4)]]; break;
-        case 1:
+        case 0: sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-2, c-2, 4, 4)]]; break;   // Dot
+        case 1:   // Cross (gap)
             [p moveToPoint:CGPointMake(c-10,c)]; [p addLineToPoint:CGPointMake(c-3,c)];
             [p moveToPoint:CGPointMake(c+3,c)]; [p addLineToPoint:CGPointMake(c+10,c)];
             [p moveToPoint:CGPointMake(c,c-10)]; [p addLineToPoint:CGPointMake(c,c-3)];
             [p moveToPoint:CGPointMake(c,c+3)]; [p addLineToPoint:CGPointMake(c,c+10)]; break;
-        case 2: [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]]; break;
-        case 3:
+        case 2: [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]]; break;   // Circle
+        case 3:   // Circle + dot
             [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]];
             sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-1.5,c-1.5,3,3)]]; break;
-        case 4:
+        case 4:   // T-shape
             [p moveToPoint:CGPointMake(c-10,c)]; [p addLineToPoint:CGPointMake(c+10,c)];
             [p moveToPoint:CGPointMake(c,c)]; [p addLineToPoint:CGPointMake(c,c+10)]; break;
+        case 5:   // Tight cross, no gap (close-range PvP)
+            [p moveToPoint:CGPointMake(c-6,c)]; [p addLineToPoint:CGPointMake(c+6,c)];
+            [p moveToPoint:CGPointMake(c,c-6)]; [p addLineToPoint:CGPointMake(c,c+6)]; break;
+        case 6:   // Wide cross, big gap (long-range PvP)
+            [p moveToPoint:CGPointMake(c-16,c)]; [p addLineToPoint:CGPointMake(c-6,c)];
+            [p moveToPoint:CGPointMake(c+6,c)]; [p addLineToPoint:CGPointMake(c+16,c)];
+            [p moveToPoint:CGPointMake(c,c-16)]; [p addLineToPoint:CGPointMake(c,c-6)];
+            [p moveToPoint:CGPointMake(c,c+6)]; [p addLineToPoint:CGPointMake(c,c+16)]; break;
+        case 7: {   // X mark
+            [p moveToPoint:CGPointMake(c-7,c-7)]; [p addLineToPoint:CGPointMake(c-2,c-2)];
+            [p moveToPoint:CGPointMake(c+2,c+2)]; [p addLineToPoint:CGPointMake(c+7,c+7)];
+            [p moveToPoint:CGPointMake(c+7,c-7)]; [p addLineToPoint:CGPointMake(c+2,c-2)];
+            [p moveToPoint:CGPointMake(c-2,c+2)]; [p addLineToPoint:CGPointMake(c-7,c+7)]; break; }
+        case 8:   // 4 corner brackets (minimal, no center)
+            [p moveToPoint:CGPointMake(c-10,c-10)]; [p addLineToPoint:CGPointMake(c-4,c-10)]; [p addLineToPoint:CGPointMake(c-10,c-4)]; [p closePath];
+            [p moveToPoint:CGPointMake(c+10,c-10)]; [p addLineToPoint:CGPointMake(c+4,c-10)]; [p addLineToPoint:CGPointMake(c+10,c-4)]; [p closePath];
+            [p moveToPoint:CGPointMake(c-10,c+10)]; [p addLineToPoint:CGPointMake(c-4,c+10)]; [p addLineToPoint:CGPointMake(c-10,c+4)]; [p closePath];
+            [p moveToPoint:CGPointMake(c+10,c+10)]; [p addLineToPoint:CGPointMake(c+4,c+10)]; [p addLineToPoint:CGPointMake(c+10,c+4)]; [p closePath]; break;
+        case 9: sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-1,c-1,2,2)]]; break;   // Micro dot
     }
     sh.path = p.CGPath; [self.layer addSublayer:sh];
 }
@@ -3945,13 +4006,13 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
         gHideGameCrosshair = on; [me setInfo:on ? @"Game crosshair hidden (best effort)" : @"Game crosshair restored"]; }];
     [self header:@"CUSTOM CROSSHAIR" pg:8];
     [self check:@"Show custom crosshair" pg:8 on:NO act:^(BOOL on) { gCustomCrosshair = on; UpdateCrosshair(); [me setInfo:on ? @"Custom crosshair ON" : @"Custom crosshair OFF"]; }];
-    NSArray *styleNames = @[@"Dot", @"Cross", @"Circle", @"Circle + dot", @"T-shape"];
+    NSArray *styleNames = @[@"Dot", @"Cross", @"Circle", @"Circle + dot", @"T-shape", @"Tight cross", @"Wide cross", @"X mark", @"Corner brackets", @"Micro dot"];
     NSMutableArray *styleBtns = [NSMutableArray array];
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 10; i++) {
         int idx = i;
         OEBtn *b = [self check:styleNames[i] pg:8 on:(i == 0) act:^(BOOL on) {
             if (!on) return;
-            for (int j = 0; j < 5; j++) if (j != idx) { OEBtn *o = styleBtns[j]; o.selected = NO; [me styleCheck:o]; }
+            for (int j = 0; j < 10; j++) if (j != idx) { OEBtn *o = styleBtns[j]; o.selected = NO; [me styleCheck:o]; }
             gCrossStyle = idx; UpdateCrosshair();
         }];
         [styleBtns addObject:b];

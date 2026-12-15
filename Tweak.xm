@@ -1,3 +1,4 @@
+// v21.9b: crash guards at the shared helpers (ObjLive: Unity objects need a live m_CachedPtr, plain managed objects only need a readable class), CurWeapon/HeldWeapon guarded; chat + per-row Kick/Msg live in the Photon files.
 // v21.9: Broadcast name repeats every 0.1 s instead of 5 s.
 // v21.8: Infinite currency removed entirely (K_CASH_VALUE, gCash, CashTick, FindSettingsObj, CashFieldTick, setCash, ECONOMY row).
 // v21.7b: LivePlayers uses UAlive; Silent aim / Melee range restore originals when off; Hide controls/crosshair use NGUI alpha (rescan 0.5 s) instead of disabling; 10 crosshair styles.
@@ -97,6 +98,8 @@ static intptr_t gSlide; static int gVer; // 656 = BCW 6.5.6 ("standard"), 441 = 
 static int gSub; // for gVer==656 only: 0 = original build (croc v13), 1 = the newer "standard" build with a different binary hash
 static const struct mach_header_64 *gHdr;
 static UIWindow *gWin;
+static BOOL UAlive(void *o);     // defined after SafeObj
+static BOOL ObjLive(void *o);    // defined after UAlive
 #define NKI 32
 #define NKT (NKI + 6)
 static const char *kN[NKT] = {
@@ -1201,6 +1204,7 @@ static void *IL2MethodUp(void *k, const char *nm, int pc) {
 }
 // KindOf: walks the whole il2cpp class hierarchy by name (v18.5). Used for cars, weapons and to skip other PlayerBehavior objects.
 static BOOL KindOf(void *o, const char *nm) {
+    if (!ObjLive(o)) return NO;   // v21.9
     void *k = gIL2.object_get_class(o);
     for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { const char *n = gIL2.class_get_name(k); if (n && !strcmp(n, nm)) return YES; }
     return NO;
@@ -1210,7 +1214,7 @@ static BOOL KindOf(void *o, const char *nm) {
 // FieldList: [name, il2cpp type (2 bool, 8 int, 12 float, 18 class), offset] for every instance field of an object's class chain (cached per class).
 static NSArray *FieldList(void *obj) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
-    if (!obj || !IL2Ready()) return nil;
+    if (!obj || !IL2Ready() || !ObjLive(obj)) return nil;   // v21.9
     void *k0 = gIL2.object_get_class(obj); if (!k0) return nil;
     NSValue *key = [NSValue valueWithPointer:k0]; NSArray *hit = cache[key]; if (hit) return hit;
     NSMutableArray *a = [NSMutableArray array]; void *k = k0;
@@ -1227,7 +1231,7 @@ static NSArray *FieldList(void *obj) {
     cache[key] = a; return a;
 }
 static NSString *ObjClassName(void *o) {
-    const char *n = (o && IL2Ready()) ? gIL2.class_get_name(gIL2.object_get_class(o)) : NULL;
+    const char *n = (o && IL2Ready() && ObjLive(o)) ? gIL2.class_get_name(gIL2.object_get_class(o)) : NULL;   // v21.9
     return n ? [NSString stringWithUTF8String:n] : @"?";
 }
 
@@ -1601,6 +1605,27 @@ static BOOL UAlive(void *o) {
     void *cached = NULL;
     return SafeRead((char *)o + 0x10, &cached, 8) && cached != NULL;
 }
+// v21.9: guard for helpers that run on BOTH Unity objects and plain managed objects (Photon players, props, SaveFloat...):
+// a UnityEngine.Object needs a live m_CachedPtr; a plain C# object only needs a readable class pointer.
+static BOOL ObjLive(void *o) {
+    if (!SafeObj(o)) return NO;
+    if (!IL2Ready()) return YES;
+    static void *ck[64]; static signed char cv[64];
+    void *k = NULL; if (!SafeRead(o, &k, 8) || !k) return NO;
+    unsigned h = (unsigned)(((uintptr_t)k >> 4) & 63); BOOL uni;
+    if (ck[h] == k) uni = cv[h] != 0;
+    else {
+        uni = NO; void *c = k;
+        for (int d = 0; c && d < 14; d++) {
+            const char *n = gIL2.class_get_name(c); void *par = gIL2.class_get_parent(c);
+            if (n && !strcmp(n, "Object") && par) { uni = YES; break; }   // UnityEngine.Object (System.Object has no parent)
+            c = par;
+        }
+        ck[h] = k; cv[h] = uni ? 1 : 0;
+    }
+    if (!uni) return YES;
+    void *cached = NULL; return SafeRead((char *)o + 0x10, &cached, 8) && cached != NULL;
+}
 // Finds an il2cpp method by assembly/namespace/class/name/param-count (cached, searches parent classes too).
 static void *MethodOn(const char *asmName, const char *ns, const char *cn, const char *mn, int pc) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
@@ -1632,7 +1657,7 @@ static void *Inv(void *m, void *obj, void **args) {   // runtime_invoke that swa
 }
 // Component.GetComponentsInChildren(Type, includeInactive=true) on `comp` for the class asm/ns/cn. Returns the count; *arr is the managed array.
 static long long CompsInChildren(void *comp, const char *asmName, const char *ns, const char *cn, void **arr) {
-    *arr = NULL; if (!comp || !IL2Ready()) return 0;
+    *arr = NULL; if (!comp || !IL2Ready() || !UAlive(comp)) return 0;   // v21.9
     void *ty = TypeObj(asmName, ns, cn), *m = MethodOn("UnityEngine", "UnityEngine", "Component", "GetComponentsInChildren", 2);
     if (!ty || !m) return 0;
     BOOL inc = YES; void *args[2] = { ty, &inc };
@@ -1687,7 +1712,7 @@ static __attribute__((unused)) V3 QRotV(Q4 q, V3 v) { Q4 p = { v.x, v.y, v.z, 0 
 static NSArray *V3FieldList(void *obj) {
     static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
     static void *(*cft)(void *); static BOOL ld;
-    if (!obj || !IL2Ready()) return nil;
+    if (!obj || !IL2Ready() || !ObjLive(obj)) return nil;   // v21.9
     if (!ld) { ld = YES; *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_class_from_type"); }
     void *k0 = gIL2.object_get_class(obj); if (!k0) return nil;
     NSValue *key = [NSValue valueWithPointer:k0]; NSArray *hit = cache[key]; if (hit) return hit;
@@ -2044,7 +2069,7 @@ static void *CurWeapon(void **all, int *nAll) {
     for (int i = 0; i < n && c < 16; i++) { void *slot = ArrAt(vals, i), *w = NULL; if (slot && SafeRead((char *)slot + 40, &w, 8) && w) ws[c++] = w; }
     for (int i = 0; i < c; i++) all[i] = ws[i];
     *nAll = c;
-    if (!IL2Ready()) return NULL;
+    if (!IL2Ready() || !ObjLive(wm)) return NULL;   // v21.9: wm must be proven alive before any native call touches it
     void *k = gIL2.object_get_class(wm);
     for (int d = 0; k && d < 6; d++, k = gIL2.class_get_parent(k)) {
         void *it = NULL, *fi;
@@ -2272,7 +2297,7 @@ static BOOL GOActiveH(void *go) {
 }
 // The weapon in your hand: the ACTIVE BaseWeapon component under your player (v20.3 - WeaponManager has no usable "current weapon" field on this build).
 static void *HeldWeapon(void) {
-    void *p = MyPlayer(); if (!p || !IL2Ready()) return NULL;
+    void *p = MyPlayer(); if (!p || !IL2Ready() || !UAlive(p)) return NULL;   // v21.9
     void *all[16]; int n; void *cw = CurWeapon(all, &n);
     void *arr = NULL; long long cn = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "BaseWeapon", &arr); void *first = NULL;
     for (long long i = 0; i < cn && arr; i++) {
@@ -2704,7 +2729,7 @@ static void Enforce(void) {
     HideControlsTick(); HideGameCrosshairTick();
     AmmoTopUpTick(); ReloadTick();   // v21.6b
     BroadcastTick();
-    PhotonHostTick();
+    PhotonHostTick(); PhChatTick();   // v21.9
     OEEmoteTick();
 }
 
@@ -3748,7 +3773,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     [self nameRowPg:0];
     [self check:@"Rainbow name (overrides the two colour codes)" pg:0 on:NO act:^(BOOL on) { gRainbow = on; [me updatePreview]; }];
     [self check:@"Add SoftwareX to the end of the name" pg:0 on:NO act:^(BOOL on) { me->_soft = on; [me updatePreview]; }];
-    [self check:@"Broadcast name to others (repeats every 5 s in a match)" pg:0 on:NO act:^(BOOL on) {
+    [self check:@"Broadcast name to others (repeats every 0.1 s in a match)" pg:0 on:NO act:^(BOOL on) {
         gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
         [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
     [self header:@"PLAYER" pg:0];

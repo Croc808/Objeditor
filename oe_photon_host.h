@@ -147,7 +147,7 @@ static void PhChatTick(void) {   // called from Enforce (0.1 s)
     if (now - gPhChatAt < 0.1) return; gPhChatAt = now;
     gPhChatMsg = PhChatSend(kPhChatText, NULL);
 }
-static NSString *PhChatDiag(void) {
+__attribute__((unused)) static NSString *PhChatDiag(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
     NSMutableString *s = [NSMutableString string]; __block int c = 0;
     PhEachClass(^(void *k, const char *cn) {
@@ -355,7 +355,7 @@ static NSString *PhRoomHeader(void) {
     if (gPhWhy) [s appendString:gPhWhy];
     return s;
 }
-static NSString *PhSelText(void) {
+__attribute__((unused)) static NSString *PhSelText(void) {
     NSDictionary *d = PhSelected(); int m = PhIsMaster();
     NSString *ms = m == 1 ? @"you are Master Client - kick available"
                  : m == 0 ? @"PhotonNetwork says you are NOT Master Client - Photon will refuse the kick"

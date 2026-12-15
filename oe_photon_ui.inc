@@ -28,11 +28,28 @@
     NSDictionary *d = PhSelected();
     if (!d) { [self setInfo:@"Select a player first (tap one in the list)"]; return; }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if ([gPhArmID isEqual:gPhSelID] && now - gPhArmT < 5.0) {
+    if ([gPhArmID isEqual:gPhSelID] && now - gPhArmT < 0.1) {
         gPhArmID = nil; [self phLog:PhKick(gPhSelID)]; [self phRefresh]; return;
     }
     gPhArmID = gPhSelID; gPhArmT = now;
-    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 5 s to kick %@ (actor #%@) - works only as Master Client", d[@"name"], d[@"actor"]]];
+    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 0.1 s to kick %@ (actor #%@) - works only as Master Client", d[@"name"], d[@"actor"]]];
+}
+- (void)phKickRow:(int)i {
+    if (i >= (int)gPhPlayers.count) return;
+    NSDictionary *d = gPhPlayers[i]; NSString *sx = d[@"id"];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if ([gPhArmID isEqual:sx] && now - gPhArmT < 0.1) { gPhArmID = nil; [self phLog:PhKick(sx)]; [self phRefresh]; return; }
+    gPhArmID = sx; gPhArmT = now;
+    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 0.1 s to kick %@ (actor #%@) - works only as Master Client", d[@"name"], d[@"actor"]]];
+}
+- (void)phMsgRow:(int)i {
+    if (i >= (int)gPhPlayers.count) return;
+    NSDictionary *d = gPhPlayers[i];
+    if ([d[@"me"] boolValue]) { [self setInfo:@"That's you"]; return; }
+    NSValue *pv = [d[@"ptr"] isKindOfClass:NSValue.class] ? d[@"ptr"] : nil; void *p = pv ? pv.pointerValue : NULL;
+    if ((!p || !PhValid(p)) && [d[@"actor"] intValue] > 0) p = PhPtrForActor([d[@"actor"] intValue]);
+    if (!p) { [self setInfo:@"Can't message: no live Photon player object for this row"]; return; }
+    [self phLog:PhChatSend(kPhChatText, p)];
 }
 - (void)buildPhotonPage {
     __unsafe_unretained OEPanel *me = self; const int pg = 7;
@@ -50,17 +67,26 @@
     gPhLayout = [NSMutableArray array]; gPhPool = [NSMutableArray array];
     _phLobby = [self phLabelPg:pg]; _phRoom = [self phLabelPg:pg]; _phFeed = [self phLabelPg:pg]; gPhSelL = [self phLabelPg:pg];
     [gPhLayout addObject:_phLobby]; [gPhLayout addObject:_phRoom];
-    for (int i = 0; i < 16; i++) {   // player rows (reused every refresh, never re-created)
-        OEBtn *b = [self rowWithTitle:@"" pg:pg on:NO]; int idx = i;
-        b.act = ^{ [me phPick:idx]; }; b.hidden = YES;
-        [gPhPool addObject:b]; [gPhLayout addObject:b];
+    [gPhLayout addObject:[self check:@"Broadcast \"SoftwareX is superior!\" to room chat (every 0.1 s)" pg:pg on:gPhChatOn act:^(BOOL on) {
+        gPhChatOn = on; gPhChatAt = 0; [me setInfo:on ? @"Chat broadcast ON (uses the current guessed RPC name)" : @"Chat broadcast OFF"]; }]];
+    [gPhLayout addObject:[self action:@"Try next chat RPC name" pg:pg act:^{
+        gPhChatNamePick = (gPhChatNamePick + 1) % N_CHAT_GUESSES;
+        [me setInfo:[NSString stringWithFormat:@"Now trying RPC name \"%s\" (%d of %lu)", kChatNameGuesses[gPhChatNamePick], gPhChatNamePick + 1, (unsigned long)N_CHAT_GUESSES]]; }]];
+    [gPhLayout addObject:[self action:@"Chat RPC diagnostics (writes to the Log tab)" pg:pg act:^{ [me phDump:PhChatDiag()]; [me setInfo:@"Chat diagnostics done - see Log tab"]; }]];
+    gPhNameLbls = [NSMutableArray array]; gPhKickBtns = [NSMutableArray array]; gPhMsgBtns = [NSMutableArray array];
+    for (int i = 0; i < 16; i++) {   // player rows (reused every refresh): name + inline Kick + inline Msg
+        int idx = i;
+        UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, 0, _cw, 34)]; row.hidden = YES;
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(4, 0, _cw - 4 - 160, 34)];
+        lbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; lbl.textColor = cTxt();
+        lbl.adjustsFontSizeToFitWidth = YES; lbl.minimumScaleFactor = 0.6; [row addSubview:lbl]; [_texts addObject:lbl];
+        OEBtn *kickBtn = [self miniBtn:@"Kick" frame:CGRectMake(_cw - 156, 0, 74, 34) in:row act:^{ [me phKickRow:idx]; }];
+        OEBtn *msgBtn  = [self miniBtn:@"Msg"  frame:CGRectMake(_cw - 78, 0, 74, 34) in:row act:^{ [me phMsgRow:idx]; }];
+        [_boxes addObject:kickBtn]; [_boxes addObject:msgBtn]; [_stepBtns addObject:kickBtn]; [_stepBtns addObject:msgBtn];
+        [_scrolls[pg] addSubview:row];
+        [gPhNameLbls addObject:lbl]; [gPhKickBtns addObject:kickBtn]; [gPhMsgBtns addObject:msgBtn];
+        [gPhPool addObject:row]; [gPhLayout addObject:row];
     }
-    [gPhLayout addObject:gPhSelL];
-    [gPhLayout addObject:[self action:@"Kick selected player (Master Client only - tap twice)" pg:pg act:^{ [me phKickTap]; }]];
-    [gPhLayout addObject:[self action:@"Copy selected player's SX ID + actor ID" pg:pg act:^{
-        NSDictionary *d = PhSelected(); if (!d) { [me setInfo:@"Select a player first"]; return; }
-        UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@ actor #%@ %@", d[@"id"], d[@"actor"], d[@"name"]];
-        [me setInfo:@"Copied SX ID + actor ID"]; }]];
     [gPhLayout addObject:[self action:@"Drop pickups (unavailable by design)" pg:pg act:^{ [me phLog:PhDrop(nil, 0, gPhSelID)]; }]];
     [gPhLayout addObject:_phFeed];
     gPhUI = ^{ [me phRefresh]; };
@@ -70,16 +96,15 @@
 - (void)phRefresh {
     if (_page != 7 || !_phLobby || !gPhLayout) return;
     UIScrollView *sv = _scrolls[7];
-    if (gPhSelID && !PhSelected()) gPhSelID = nil;   // the selected player left
     for (int i = 0; i < (int)gPhPool.count; i++) {
-        OEBtn *b = gPhPool[i];
+        UIView *row = gPhPool[i];
         if (i < (int)gPhPlayers.count) {
             NSDictionary *d = gPhPlayers[i];
-            [self phSetTitle:b text:[NSString stringWithFormat:@"%@  #%@  %@%@%@", d[@"id"], d[@"actor"], d[@"name"], [d[@"master"] boolValue] ? @"  [host]" : @"", [d[@"me"] boolValue] ? @"  (you)" : @""]];
-            b.hidden = NO; b.selected = [d[@"id"] isEqual:gPhSelID]; [self styleCheck:b];
-        } else b.hidden = YES;
+            ((UILabel *)gPhNameLbls[i]).text = [NSString stringWithFormat:@"%@  #%@  %@%@%@", d[@"id"], d[@"actor"], d[@"name"], [d[@"master"] boolValue] ? @"  [host]" : @"", [d[@"me"] boolValue] ? @"  (you)" : @""];
+            row.hidden = NO;
+        } else row.hidden = YES;
     }
-    _phLobby.text = PhLobbyText(); _phRoom.text = PhRoomHeader(); gPhSelL.text = PhSelText(); _phFeed.text = PhFeedText();
+    _phLobby.text = PhLobbyText(); _phRoom.text = PhRoomHeader(); _phFeed.text = PhFeedText();
     CGFloat y = _phTop;
     for (UIView *v in gPhLayout) {
         if (v.hidden) continue;

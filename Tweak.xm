@@ -1,3 +1,4 @@
+// v21.11: Fast reload, character motion blur toggle and Smooth frames removed.
 // v21.10: lag fixes (motion blur scan once per player / 4 s, ReloadTick gated, CurWeapon field cache, Broadcast back to 3 s) + WeaponModsTick liveness guard.
 // v21.9b: crash guards at the shared helpers (ObjLive: Unity objects need a live m_CachedPtr, plain managed objects only need a readable class), CurWeapon/HeldWeapon guarded; chat + per-row Kick/Msg live in the Photon files.
 // v21.9: Broadcast name repeats every 0.1 s instead of 5 s.
@@ -2199,7 +2200,6 @@ static void AntiGodTick(void) {
 }
 // ---- v21.6 Infinite ammo: only the carried/reserve ammo is raised (the loaded clip is never touched), applied once on toggle + a cheap 1 s top-up. Plus Fast reload. ----
 #define AMMO_RESERVE 99999
-static NSMutableDictionary *gReloadOrig; static BOOL gFastReload;
 static NSMutableDictionary *gSilentOrig, *gMeleeOrig;
 static void AmmoApplyOne(void *w) {   // leaves the loaded clip exactly as it is - only the carried/reserve ammo becomes huge
     if (!w || !UAlive(w)) return;
@@ -2224,36 +2224,6 @@ static void AmmoTopUpTick(void) {   // cheap top-up only, every 1 s - no scene s
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - gAmmoFixAt < 1.0) return; gAmmoFixAt = now;
     AmmoApplyCheap();
-}
-static BOOL ReloadFieldName(const char *fn) {
-    NSString *s = [NSString stringWithUTF8String:fn].lowercaseString;
-    if (![s containsString:@"reload"]) return NO;
-    if ([s containsString:@"speed"]) return NO;   // a rate field - zeroing it would make reload slower, not instant
-    return [s containsString:@"time"] || [s containsString:@"duration"];
-}
-static void ReloadTick(void) {
-    if (gVer != 656 || !IL2Ready()) return;
-    if (!gFastReload && !gReloadOrig.count) return;   // v21.10: was unconditional
-    if (!gReloadOrig) gReloadOrig = [NSMutableDictionary dictionary];
-    void *all[16]; int n = 0; CurWeapon(all, &n);
-    void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
-    for (int i = 0; i < n; i++) ws[c++] = all[i];
-    if (heldW) { BOOL dup = NO; for (int i = 0; i < c; i++) if (ws[i] == heldW) dup = YES; if (!dup && c < 17) ws[c++] = heldW; }
-    for (int i = 0; i < c; i++) {
-        void *w = ws[i]; if (!UAlive(w)) continue;
-        for (NSArray *f in FieldList(w)) {
-            if ([f[1] intValue] != 12 || !ReloadFieldName([f[0] UTF8String])) continue;
-            int off = [f[2] intValue]; NSString *key = [NSString stringWithFormat:@"%p:%d", w, off];
-            float cur = 0; if (!SafeRead((char *)w + off, &cur, 4)) continue;
-            if (gFastReload) {
-                if (!gReloadOrig[key]) gReloadOrig[key] = @(cur);
-                if (cur != 0.f) *(float *)((char *)w + off) = 0.f;
-            } else if (gReloadOrig[key]) {
-                *(float *)((char *)w + off) = [gReloadOrig[key] floatValue];
-                [gReloadOrig removeObjectForKey:key];
-            }
-        }
-    }
 }
 
 // ---- AKIMBO (v20.2). Reads the weapon in your hand (WeaponManager current weapon -> BaseWeapon component -> its GameObject) and builds a replica in your empty hand:
@@ -2695,36 +2665,6 @@ static void PlayerScaleTick(void) {
 #import "oe_photon.h"
 #import "oe_photon_host.h"
 
-// v21.3: Motion blur on characters (yours + other players): Unity drives motion blur from each Renderer's motion-vector output; ForceNoMotion removes a renderer from it.
-static BOOL gNoCharBlur = YES;
-static NSMutableSet *gBlurDone;   // v21.10: player pointers already fixed - skip re-scanning them
-static void MotionBlurFixTick(void) {
-    if (!gNoCharBlur || gVer != 656 || !IL2Ready()) return;
-    static void *m; if (!m) m = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_motionVectorGenerationMode", 1);
-    if (!m) return;
-    int noMotion = 2; void *args[1] = { &noMotion };   // 2 = ForceNoMotion
-    static void *lastP; static CFAbsoluteTime lastEnemyScan;
-    void *p = MyPlayer();
-    if (p && p != lastP) {
-        void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Renderer", &arr);
-        for (long long i = 0; i < n && arr; i++) { void *r = ArrAt(arr, i); if (r) Inv(m, r, args); }
-        lastP = p; if (gBlurDone) [gBlurDone removeAllObjects];
-    }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastEnemyScan < 4.0) return;
-    lastEnemyScan = now;
-    if (!gBlurDone) gBlurDone = [NSMutableSet set];
-    void *live[TK_MAX]; int n2 = LivePlayers(live, TK_MAX);
-    NSMutableSet *stillHere = [NSMutableSet set];
-    for (int i = 0; i < n2; i++) {
-        NSValue *key = [NSValue valueWithPointer:live[i]]; [stillHere addObject:key];
-        if ([gBlurDone containsObject:key]) continue;
-        void *arr = NULL; long long n = CompsInChildren(GetTransform(live[i]), "UnityEngine", "UnityEngine", "Renderer", &arr);
-        for (long long j = 0; j < n && arr; j++) { void *r = ArrAt(arr, j); if (r) Inv(m, r, args); }
-        [gBlurDone addObject:key];
-    }
-    [gBlurDone intersectSet:stillHere];
-}
 static void OEEmoteTick(void);
 static void Enforce(void) {
     static int tick;
@@ -2742,9 +2682,8 @@ static void Enforce(void) {
     InfRangeTick();   // v21.5
     TelekillScan();
     AkimboTick();       // v20.2
-    MotionBlurFixTick();   // v21.2
     HideControlsTick(); HideGameCrosshairTick();
-    AmmoTopUpTick(); ReloadTick();   // v21.6b
+    AmmoTopUpTick();   // v21.6b
     BroadcastTick();
     PhotonHostTick(); PhChatTick();   // v21.9
     OEEmoteTick();
@@ -3409,13 +3348,6 @@ static NSString *OEClean(NSString *t) {
 }
 @end
 
-// ---- SMOOTH FRAMES (General tab) ---- (v21.3: the screen-wide blur overlay that used to live here was removed; it was the main source of lag)
-static BOOL gSmooth;
-static void SetSmoothFrames(BOOL on) {
-    gSmooth = on;
-    void *m = MethodOn("UnityEngine", "UnityEngine", "Application", "set_targetFrameRate", 1); if (!m) return;
-    int v = on ? 120 : 60; void *a[1] = { &v }; Inv(m, NULL, a);
-}
 
 // ---- On-screen JUMP / DRIFT buttons (v19.7: the NITRO button was removed). Images + positions come from oe_btn.h (cut from the Rocket Ball screenshot). ----
 @interface OEFl : NSObject
@@ -3831,8 +3763,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
         gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
     [self check:@"Infinite ammo (EVERY gun locked at 999/999, even while shooting)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
-    [self check:@"Fast reload (0.1s reload time)" pg:0 on:NO act:^(BOOL on) {
-        gFastReload = on; [me setInfo:on ? @"Fast reload ON" : @"Fast reload OFF (original reload time restored)"]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
@@ -3889,8 +3819,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
     [self check:@"Hide gameplay controls (stay tappable, just invisible)" pg:0 on:NO act:^(BOOL on) { gHideControls = on; [me setInfo:@"Best effort - toggle off/on after a respawn if some reappear"]; }];
     [self action:@"Hide controls diagnostics" pg:0 act:^{ [me logStr:HideControlsDiag()]; [me setInfo:@"Image names - see Log tab, [MATCH] = would be hidden"]; }];
-    [self check:@"Disable motion blur on characters" pg:0 on:YES act:^(BOOL on) { gNoCharBlur = on; [me setInfo:on ? @"Character motion blur disabled" : @"Character motion blur restored"]; }];
-    [self check:@"Smooth frames (120 FPS)" pg:0 on:NO act:^(BOOL on) { SetSmoothFrames(on); [me setInfo:on ? @"Smooth frames ON" : @"Smooth frames OFF"]; }];
     for (int i = 0; i < 3; i++)
         [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
     [self action:@"Reset free camera (X/Y/Z back to 0)" pg:0 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];

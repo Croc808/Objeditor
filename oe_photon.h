@@ -326,7 +326,7 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
     NSMutableDictionary *found = [NSMutableDictionary dictionary];   // pointer value -> the PhotonPlayer object pointer (dedup)
     NSMutableArray *behOnly = [NSMutableArray array];                // players with no reachable PhotonPlayer object: name (+ maybe actor) only
     for (int i = 0; i < nAll; i++) {
-        void *o = allPB[i]; if (!o || !SafeObj(o)) continue;
+        void *o = allPB[i]; if (!o || !UAlive(o)) continue;   // v21.9
         BOOL isMe = (o == myp);
         NSString *nick = PlayerLabel(o);
         void *view = PhViewOf(o);

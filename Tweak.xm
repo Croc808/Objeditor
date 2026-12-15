@@ -1,3 +1,4 @@
+// v21.10: lag fixes (motion blur scan once per player / 4 s, ReloadTick gated, CurWeapon field cache, Broadcast back to 3 s) + WeaponModsTick liveness guard.
 // v21.9b: crash guards at the shared helpers (ObjLive: Unity objects need a live m_CachedPtr, plain managed objects only need a readable class), CurWeapon/HeldWeapon guarded; chat + per-row Kick/Msg live in the Photon files.
 // v21.9: Broadcast name repeats every 0.1 s instead of 5 s.
 // v21.8: Infinite currency removed entirely (K_CASH_VALUE, gCash, CashTick, FindSettingsObj, CashFieldTick, setCash, ECONOMY row).
@@ -926,7 +927,7 @@ static void WeaponModsTick(void) {
     void *vals = NULL; int n = WeaponSlots(&vals);
     for (int i = 0; i < n; i++) {
         void *slot = ArrAt(vals, i), *w = NULL;
-        if (!slot || !SafeRead((char *)slot + 40, &w, 8) || !w) continue;
+        if (!slot || !SafeRead((char *)slot + 40, &w, 8) || !w || !UAlive(w)) continue;   // v21.10: the missing liveness check
         NSValue *key = [NSValue valueWithPointer:w];
         NSMutableData *d = gWSave[key]; WSave *sv = d ? (WSave *)d.mutableBytes : NULL;
         if (!sv && any) { WSave z; memset(&z, 0, sizeof z); WRead(w, &z); d = [NSMutableData dataWithBytes:&z length:sizeof z]; gWSave[key] = d; sv = (WSave *)d.mutableBytes; }
@@ -1472,10 +1473,10 @@ static NSString *IL2BroadcastName(void) {
     if (err) return [@"Broadcast error: " stringByAppendingString:err];
     return called ? [NSString stringWithFormat:@"Broadcast sent (%d method(s))", called] : @"No sync/send method found";
 }
-static void BroadcastTick(void) {   // v21.9: every 0.1 s (every Enforce tick) while the toggle is on
+static void BroadcastTick(void) {   // v21.10: every 3 s while the toggle is on (a full method-enumeration call, not cheap)
     if (!gBroadcast) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gBroadcastAt < 0.1) return;
+    if (now - gBroadcastAt < 3.0) return;
     gBroadcastAt = now; IL2BroadcastName();
 }
 
@@ -2062,6 +2063,7 @@ static void *IL2FindDeep(void *k, const char *nm) {
     for (int d = 0; k && d < 8; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, 0); if (m) return m; }
     return NULL;
 }
+static NSMutableDictionary *gCurWeaponFieldCache;
 static void *CurWeapon(void **all, int *nAll) {
     void *p = MyPlayer(), *wm = NULL; *nAll = 0;
     if (!p || !SafeRead((char *)p + L.pWM, &wm, 8) || !wm) return NULL;
@@ -2071,6 +2073,13 @@ static void *CurWeapon(void **all, int *nAll) {
     *nAll = c;
     if (!IL2Ready() || !ObjLive(wm)) return NULL;   // v21.9: wm must be proven alive before any native call touches it
     void *k = gIL2.object_get_class(wm);
+    if (!gCurWeaponFieldCache) gCurWeaponFieldCache = [NSMutableDictionary dictionary];   // v21.10
+    NSValue *ckey = [NSValue valueWithPointer:k]; NSNumber *cachedOff = gCurWeaponFieldCache[ckey];
+    if (cachedOff) {
+        int coff = cachedOff.intValue; void *o = NULL;
+        if (coff > 0 && SafeRead((char *)wm + coff, &o, 8) && o) for (int i = 0; i < c; i++) if (ws[i] == o) return o;
+        return NULL;
+    }
     for (int d = 0; k && d < 6; d++, k = gIL2.class_get_parent(k)) {
         void *it = NULL, *fi;
         while ((fi = gIL2.class_get_fields(k, &it))) {
@@ -2079,7 +2088,7 @@ static void *CurWeapon(void **all, int *nAll) {
             if (!strcasestr(fn, "cur") && !strcasestr(fn, "act") && !strcasestr(fn, "sel") && !strcasestr(fn, "hold") && !strcasestr(fn, "equip")) continue;
             size_t off = gIL2.field_get_offset(fi); void *o = NULL;
             if (!off || off > 2048 || !SafeRead((char *)wm + off, &o, 8) || !o) continue;
-            for (int i = 0; i < c; i++) if (ws[i] == o) return o;
+            for (int i = 0; i < c; i++) if (ws[i] == o) { gCurWeaponFieldCache[ckey] = @((int)off); return o; }
         }
     }
     return NULL;
@@ -2224,6 +2233,7 @@ static BOOL ReloadFieldName(const char *fn) {
 }
 static void ReloadTick(void) {
     if (gVer != 656 || !IL2Ready()) return;
+    if (!gFastReload && !gReloadOrig.count) return;   // v21.10: was unconditional
     if (!gReloadOrig) gReloadOrig = [NSMutableDictionary dictionary];
     void *all[16]; int n = 0; CurWeapon(all, &n);
     void *heldW = HeldWeaponCached(); void *ws[17]; int c = 0;
@@ -2687,6 +2697,7 @@ static void PlayerScaleTick(void) {
 
 // v21.3: Motion blur on characters (yours + other players): Unity drives motion blur from each Renderer's motion-vector output; ForceNoMotion removes a renderer from it.
 static BOOL gNoCharBlur = YES;
+static NSMutableSet *gBlurDone;   // v21.10: player pointers already fixed - skip re-scanning them
 static void MotionBlurFixTick(void) {
     if (!gNoCharBlur || gVer != 656 || !IL2Ready()) return;
     static void *m; if (!m) m = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_motionVectorGenerationMode", 1);
@@ -2697,16 +2708,22 @@ static void MotionBlurFixTick(void) {
     if (p && p != lastP) {
         void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "Renderer", &arr);
         for (long long i = 0; i < n && arr; i++) { void *r = ArrAt(arr, i); if (r) Inv(m, r, args); }
-        lastP = p;
+        lastP = p; if (gBlurDone) [gBlurDone removeAllObjects];
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastEnemyScan < 1.0) return;   // other players: once a second is plenty, and keeps this cheap
+    if (now - lastEnemyScan < 4.0) return;
     lastEnemyScan = now;
+    if (!gBlurDone) gBlurDone = [NSMutableSet set];
     void *live[TK_MAX]; int n2 = LivePlayers(live, TK_MAX);
+    NSMutableSet *stillHere = [NSMutableSet set];
     for (int i = 0; i < n2; i++) {
+        NSValue *key = [NSValue valueWithPointer:live[i]]; [stillHere addObject:key];
+        if ([gBlurDone containsObject:key]) continue;
         void *arr = NULL; long long n = CompsInChildren(GetTransform(live[i]), "UnityEngine", "UnityEngine", "Renderer", &arr);
         for (long long j = 0; j < n && arr; j++) { void *r = ArrAt(arr, j); if (r) Inv(m, r, args); }
+        [gBlurDone addObject:key];
     }
+    [gBlurDone intersectSet:stillHere];
 }
 static void OEEmoteTick(void);
 static void Enforce(void) {
@@ -3773,7 +3790,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     [self nameRowPg:0];
     [self check:@"Rainbow name (overrides the two colour codes)" pg:0 on:NO act:^(BOOL on) { gRainbow = on; [me updatePreview]; }];
     [self check:@"Add SoftwareX to the end of the name" pg:0 on:NO act:^(BOOL on) { me->_soft = on; [me updatePreview]; }];
-    [self check:@"Broadcast name to others (repeats every 0.1 s in a match)" pg:0 on:NO act:^(BOOL on) {
+    [self check:@"Broadcast name to others (repeats every 3 s in a match)" pg:0 on:NO act:^(BOOL on) {
         gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
         [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
     [self header:@"PLAYER" pg:0];

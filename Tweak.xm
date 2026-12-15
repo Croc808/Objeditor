@@ -1,3 +1,4 @@
+// v21.12: Infinite ammo and Anti-godmode removed (UpdateFiredFlag shot detection removed with it).
 // v21.11: Fast reload, character motion blur toggle and Smooth frames removed.
 // v21.10: lag fixes (motion blur scan once per player / 4 s, ReloadTick gated, CurWeapon field cache, Broadcast back to 3 s) + WeaponModsTick liveness guard.
 // v21.9b: crash guards at the shared helpers (ObjLive: Unity objects need a live m_CachedPtr, plain managed objects only need a readable class), CurWeapon/HeldWeapon guarded; chat + per-row Kick/Msg live in the Photon files.
@@ -257,7 +258,7 @@ static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp,
 static uintptr_t gSetNameAddr, gGetInCarAddr, gMyPlayerAddr;
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
-static BOOL gGod, gAmmo, gJet, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
+static BOOL gGod, gJet, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
 static BOOL gAntiFreeze, gAntiSnow, gNoFall, gAntiBulldoze;
 static BOOL gInvis, gAntiWater, gLockRespawn, gTitanAmmo, gTitanRapid;
 static __attribute__((unused)) BOOL gAntiInvis;
@@ -968,17 +969,15 @@ static void CamTick(void) {
 // can't overwrite them between the slower 0.1 s ticks
 static void PlayerScaleTick(void);   // defined further down with the size sliders
 __attribute__((unused)) static void TelekillMove(void);      // Telekill (defined further down; v21.6: no longer called)
-static void UpdateFiredFlag(void);
 static void MeleeRangeTick(void);
 static void SilentAimTick(void);
 static void FlyTick(void);           // Fly (defined further down)
 static void AutoShootTick(void);     // Auto shoot (defined further down)
-static void AntiGodTick(void);       // v21.2 anti-godmode (defined after AutoShootTick)
 static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (defined further down with the reflection helpers)
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { UpdateFiredFlag(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); AntiGodTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -1786,7 +1785,6 @@ static void *TransformRoot(void *t) {
     return exc ? NULL : r;
 }
 // Kills every mission enemy closer than R metres to you (the object is destroyed). The `players` flag is kept for compatibility but callers pass NO.
-static BOOL gFiredThisTick, gWasShootingFlag;   // v21.6: set by UpdateFiredFlag() once per shot
 __attribute__((unused)) static int KillInRadiusEx(float R, BOOL players) {
     void *p = MyPlayer(); if (!p) return 0;
     void *pt = GetTransform(p); if (!pt) return 0;
@@ -2131,100 +2129,9 @@ static void AutoShootTick(void) {
     void *exc = NULL; gIL2.runtime_invoke(kM, w, NULL, &exc);
 }
 
-// ---- v21.4 ANTI-GODMODE REWORK. isImmortal is local-only (never synced), so checking it on a remote player is always 0 - that's why
-//   it never fired. Real signal: after a confirmed hit, watch their health for a short window; a normal player's health drops, a
-//   god-moded one doesn't - THAT player gets killed. isImmortal is still checked too as a bonus instant path. ----
-static BOOL gAntiGod; static int gAntiGodKills;
-static NSString *gAGDiag = @"not tried yet";
-static void *gAGWeapon; static int gAGLastClip = -1;
 static void *HeldWeapon(void);
 static void *HeldWeaponCached(void);
-#define AG_MAX 6
-#define AG_WINDOW 0.3
-typedef struct { void *pb, *k; int hpSnap; CFAbsoluteTime t; } AGPending;
-static AGPending gAGPend[AG_MAX]; static int gAGPendN;
-static void AGForget(int i) { gAGPend[i] = gAGPend[--gAGPendN]; }
-static void AGWatch(void *pb) {
-    void *k = NULL; if (!SafeRead(pb, &k, 8)) return;
-    for (int i = 0; i < gAGPendN; i++) if (gAGPend[i].pb == pb) return;
-    if (gAGPendN >= AG_MAX) AGForget(0);
-    int hp = 0; SafeRead((char *)pb + L.hp, &hp, 4);
-    AGPending e; e.pb = pb; e.k = k; e.hpSnap = hp; e.t = CFAbsoluteTimeGetCurrent();
-    gAGPend[gAGPendN++] = e;
-}
-static void AGResolve(void) {
-    ICALL(df, "UnityEngine.Object::Destroy"); if (!df) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    for (int i = gAGPendN - 1; i >= 0; i--) {
-        AGPending *e = &gAGPend[i]; void *k2 = NULL;
-        if (!SafeRead(e->pb, &k2, 8) || k2 != e->k) { AGForget(i); continue; }
-        if (now - e->t < AG_WINDOW) continue;
-        if (!UAlive(e->pb)) { AGForget(i); continue; }   // v21.5
-        int hp = 0; SafeRead((char *)e->pb + L.hp, &hp, 4);
-        if (hp < e->hpSnap - 1) { AGForget(i); continue; }   // health actually dropped - normal hit
-        *(unsigned char *)((char *)e->pb + L.immortal) = 0;
-        if (L.hp > 0) *(int *)((char *)e->pb + L.hp) = 0;
-        void *t = GetTransform(e->pb); void *root = t ? TransformRoot(t) : NULL;
-        void *targetGo = root ? GOOf(root) : GOOf(e->pb);
-        if (targetGo) ((void (*)(void *, float))df)(targetGo, 0.f);
-        gAntiGodKills++; AGForget(i);
-    }
-}
-static void AntiGodTick(void) {
-    if (!gAntiGod || gVer != 656 || !IL2Ready()) { gAGPendN = 0; return; }
-    void *p = MyPlayer(); if (!p) { gAGDiag = @"no player yet - join a match"; return; }
-    AGResolve();
-    if (!gFiredThisTick) return;
-    void *cam = MainCam(); void *ct = cam ? GetTransform(cam) : NULL; if (!ct) { gAGDiag = @"no camera"; return; }
-    V3 ro = GetPos(ct); Q4 cq = GetRot(ct);
-    V3 rd = { 2*(cq.x*cq.z+cq.w*cq.y), 2*(cq.y*cq.z-cq.w*cq.x), 1-2*(cq.x*cq.x+cq.y*cq.y) };
-    float rl = sqrtf(rd.x*rd.x+rd.y*rd.y+rd.z*rd.z); if (rl < 0.0001f) { gAGDiag = @"bad camera forward"; return; }
-    rd.x/=rl; rd.y/=rl; rd.z/=rl;
-    void *live[32]; int n = LivePlayers(live, 32);
-    void *best = NULL; float bestPerp = 2.5f;
-    for (int i = 0; i < n; i++) {
-        void *pb = live[i]; if (!UAlive(pb)) continue;
-        void *pt = GetTransform(pb); if (!pt) continue;
-        V3 pp = GetPos(pt);
-        V3 v = { pp.x-ro.x, pp.y-ro.y, pp.z-ro.z };
-        float proj = v.x*rd.x + v.y*rd.y + v.z*rd.z;
-        if (proj < 0.5f || proj > 300.f) continue;
-        V3 closest = { ro.x+rd.x*proj, ro.y+rd.y*proj, ro.z+rd.z*proj };
-        float dx = pp.x-closest.x, dy = pp.y-closest.y, dz = pp.z-closest.z;
-        float perp = sqrtf(dx*dx+dy*dy+dz*dz);
-        if (perp < bestPerp) { bestPerp = perp; best = pb; }
-    }
-    if (!best) { gAGDiag = @"shot fired, nobody near your aim"; return; }
-    gAGDiag = [NSString stringWithFormat:@"shot fired, watching %@", PlayerLabel(best)];
-    AGWatch(best);
-}
-// ---- v21.6 Infinite ammo: only the carried/reserve ammo is raised (the loaded clip is never touched), applied once on toggle + a cheap 1 s top-up. Plus Fast reload. ----
-#define AMMO_RESERVE 99999
 static NSMutableDictionary *gSilentOrig, *gMeleeOrig;
-static void AmmoApplyOne(void *w) {   // leaves the loaded clip exactly as it is - only the carried/reserve ammo becomes huge
-    if (!w || !UAlive(w)) return;
-    WPutI(w, L.mam, AMMO_RESERVE);
-    WPutI(w, L.am, AMMO_RESERVE);
-}
-static void AmmoApplyCheap(void) {   // your slots + held weapon only - no full-scene scan
-    void *vals = NULL; int n = WeaponSlots(&vals);
-    for (int i = 0; i < n; i++) { void *slot = ArrAt(vals, i), *w = NULL; if (slot && SafeRead((char *)slot + 40, &w, 8) && w) AmmoApplyOne(w); }
-    void *held = HeldWeaponCached(); if (held) AmmoApplyOne(held);
-}
-static void AmmoApplyAll(void) {   // the heavier full-scene pass - only ever runs once, right when the toggle is switched on
-    AmmoApplyCheap();
-    if (gVer == 656 && IL2Ready()) {
-        void *arr = NULL; long long ln = LiveActive(&arr);
-        for (long long i = 0; i < ln && arr; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "BaseWeapon")) AmmoApplyOne(o); }
-    }
-}
-static CFAbsoluteTime gAmmoFixAt;
-static void AmmoTopUpTick(void) {   // cheap top-up only, every 1 s - no scene scan, so it can't coincide with a shop/match transition
-    if (!gAmmo || gVer != 656 || !IL2Ready()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gAmmoFixAt < 1.0) return; gAmmoFixAt = now;
-    AmmoApplyCheap();
-}
 
 // ---- AKIMBO (v20.2). Reads the weapon in your hand (WeaponManager current weapon -> BaseWeapon component -> its GameObject) and builds a replica in your empty hand:
 //   1. v20.3: the held weapon = the ACTIVE BaseWeapon under your player. The game's own weaponHolderLeft / weaponHolderRight transforms are looked up (field name first, then transform name); the clone goes to the
@@ -2311,17 +2218,6 @@ static void *HeldWeaponCached(void) {
         if (w) { gHeldCache = w; SafeRead(w, &gHeldCacheK, 8); }
     }
     return gHeldCache;
-}
-static void UpdateFiredFlag(void) {   // v21.6
-    gFiredThisTick = NO;
-    if (gVer != 656 || !IL2Ready()) { gWasShootingFlag = NO; return; }
-    void *w = HeldWeaponCached(); BOOL shooting = NO;
-    if (w) for (NSArray *f in FieldList(w)) {
-        if ([f[1] intValue] != 2 || !IsShootFlagName([f[0] UTF8String])) continue;
-        unsigned char v = 0; if (SafeRead((char *)w + [f[2] intValue], &v, 1) && v == 1) { shooting = YES; break; }
-    }
-    gFiredThisTick = shooting && !gWasShootingFlag;
-    gWasShootingFlag = shooting;
 }
 static BOOL gInfRange;
 static BOOL IsMeleeWeapon(void *w);
@@ -2683,7 +2579,6 @@ static void Enforce(void) {
     TelekillScan();
     AkimboTick();       // v20.2
     HideControlsTick(); HideGameCrosshairTick();
-    AmmoTopUpTick();   // v21.6b
     BroadcastTick();
     PhotonHostTick(); PhChatTick();   // v21.9
     OEEmoteTick();
@@ -3762,14 +3657,9 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     [self slider:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
         gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
     [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
-    [self check:@"Infinite ammo (EVERY gun locked at 999/999, even while shooting)" pg:0 on:NO act:^(BOOL on) { [me setAmmo:on]; }];
     [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
     _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
     _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
-    [self check:@"Anti-godmode (kills anyone stuck in permanent godmode when you shoot them)" pg:0 on:NO act:^(BOOL on) {
-        gAntiGod = on; gAGWeapon = NULL; gAGLastClip = -1;
-        [me setInfo:on ? @"Anti-godmode ON - shoot a god-moded player to kill them" : @"Anti-godmode OFF"]; }];
-    [self action:@"Anti-godmode diagnostics" pg:0 act:^{ [me setInfo:[NSString stringWithFormat:@"%@ | kills so far: %d", gAGDiag, gAntiGodKills]]; }];
     [self check:@"Infinite range (every gun hits from any distance)" pg:0 on:NO act:^(BOOL on) { gInfRange = on; [me setInfo:on ? @"Infinite range ON (guns only - melee uses the toggle below)" : @"Infinite range OFF"]; }];
     [self check:@"Melee soft aim (auto-faces the nearest player when they're in range)" pg:0 on:NO act:^(BOOL on) {
         gMeleeAim = on; [me setInfo:on ? @"Melee soft aim ON" : @"Melee soft aim OFF"]; }];
@@ -4522,10 +4412,6 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
 - (void)setGod:(BOOL)on {
     gGod = on; if (on) GodTick(); else SetImmortal(NO);
     [self setInfo:on ? (MyPlayer() ? @"God mode ON" : @"God mode ON - starts once a mission is running") : @"God mode OFF"];
-}
-- (void)setAmmo:(BOOL)on {
-    gAmmo = on; if (on) AmmoApplyAll();
-    [self setInfo:on ? (MyPlayer() ? @"Infinite ammo ON (reserve ammo set to 99999 on every gun - your loaded clip is untouched)" : @"Infinite ammo ON - starts once a mission is running") : @"Infinite ammo OFF"];
 }
 - (void)setRapid:(BOOL)on {
     gRapid = on; WeaponModsTick();

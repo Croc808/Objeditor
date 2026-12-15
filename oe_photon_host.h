@@ -17,6 +17,15 @@ static CFAbsoluteTime gPhArmT;
 static UILabel *gPhSelL;                                          // "selected player" label in the tab
 static NSMutableArray *gPhLayout, *gPhPool;                       // tab layout order / reusable player rows
 static const char *const kPNMaster[] = { "get_isMasterClient", "get_IsMasterClient", NULL };
+static NSMutableArray *gPhNameLbls, *gPhKickBtns, *gPhMsgBtns;     // per-row widgets, reused every refresh
+static BOOL gPhChatOn; static int gPhChatNamePick; static CFAbsoluteTime gPhChatAt;
+static NSString *gPhChatMsg = @"not sent yet";
+static NSString *const kPhChatText = @"SoftwareX is superior!";
+static const char *const kChatNameGuesses[] = {
+    "ChatMessageRPC", "SendChatMessageRPC", "RPCChatMessage", "ChatRPC", "SendChatRPC",
+    "RPCSendChat", "ReceiveChatMessage", "OnChatMessageRPC", "AddChatMessageRPC", "SendMessageRPC"
+};
+#define N_CHAT_GUESSES (sizeof(kChatNameGuesses) / sizeof(*kChatNameGuesses))
 
 // ---------- il2cpp helpers ----------
 static NSString *PhParamType(void *m, unsigned idx) {
@@ -61,6 +70,97 @@ static void PhEachClass(void (^blk)(void *k, const char *cn)) {
         unsigned long n = cnt(img);
         for (unsigned long i = 0; i < n; i++) { void *k = get(img, i); const char *cn = k ? gIL2.class_get_name(k) : NULL; if (cn) blk(k, cn); }
     }
+}
+
+// ---------- room chat: broadcast + per-player private send (v21.9) ----------
+// Reuses the real PhotonView.RPC dispatcher (found the same way FxSend finds it: the 3-parameter method shaped string + enum + object[]).
+// The exact PunRPC method NAME the game's own chat script expects is NOT known without the IPA - kChatNameGuesses is a guess-list,
+// cycled with "Try next chat RPC name" until one works.
+static void *PhRpcDispatcher(void *pv, int *countOut) {
+    *countOut = 0;
+    if (!PhValid(pv) || !IL2XReady()) return NULL;
+    void *k = gIL2.object_get_class(pv), *it = NULL, *m, *found[8]; int c = 0;
+    while ((m = gIL2.class_get_methods(k, &it)) && c < 8) {
+        if (gIL2.method_get_param_count(m) != 3) continue;
+        if (gIL2.type_get_type(gX.method_get_param(m, 0)) == 14 && gIL2.type_get_type(gX.method_get_param(m, 1)) == 17 &&
+            gIL2.type_get_type(gX.method_get_param(m, 2)) == 29) found[c++] = m;
+    }
+    *countOut = c;
+    return c ? found[0] : NULL;
+}
+// The sibling RPC(string, Player, object[]) overload: same name, 2nd param is a CLASS (not the RpcTarget enum), shape-checked by an "actorID" field.
+static void *PhPlayerTargetedDispatcher(void *pv, void *dispatcher) {
+    const char *dispName = gIL2.method_get_name(dispatcher); if (!dispName) return NULL;
+    void *k = gIL2.object_get_class(pv), *it = NULL, *m;
+    static void *(*cft)(void *); static BOOL ld; if (!ld) { ld = YES; *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_class_from_type"); }
+    while ((m = gIL2.class_get_methods(k, &it))) {
+        const char *n = gIL2.method_get_name(m); if (!n || strcmp(n, dispName)) continue;
+        if (gIL2.method_get_param_count(m) != 3) continue;
+        void *t1 = gX.method_get_param(m, 1); if (!t1 || gIL2.type_get_type(t1) != 18 || !cft) continue;
+        void *pcls = cft(t1); if (!pcls) continue;
+        void *fit = NULL, *fi; BOOL shaped = NO;
+        while ((fi = gIL2.class_get_fields(pcls, &fit))) { const char *fn = gIL2.field_get_name(fi); if (fn && !strcmp(fn, "actorID")) { shaped = YES; break; } }
+        if (shaped) return m;
+    }
+    return NULL;
+}
+static void *PhMyView(void) {
+    void *p = MyPlayer(); if (!p) return NULL;
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "PhotonView", &arr);
+    if (!n) n = CompsInChildren(GetTransform(p), "Assembly-CSharp-firstpass", "", "PhotonView", &arr);
+    return n > 0 ? ArrAt(arr, 0) : NULL;
+}
+static void *PhArgsOf(NSString *text) {
+    void *objK = gIL2.class_from_name(gX.get_corlib(), "System", "Object");
+    void *args = gX.array_new(objK, 1); if (!args) return NULL;
+    void **el = (void **)((char *)args + 0x20);
+    el[0] = gIL2.string_new(text.UTF8String);
+    return args;
+}
+// targetPlayerOrNil == NULL -> broadcast (RpcTarget.All, ordinal 0). Otherwise sent ONLY to that player's client.
+static NSString *PhChatSend(NSString *text, void *targetPlayerOrNil) {
+    if (gVer != 656 || !IL2XReady()) return @"Chat unavailable: reflection exports missing";
+    void *pv = PhMyView(); if (!pv) return @"Chat unavailable: no PhotonView on your player";
+    int c = 0; void *disp = PhRpcDispatcher(pv, &c);
+    if (!disp) return @"Chat unavailable: RPC dispatcher not found (run Chat RPC diagnostics)";
+    void *args = PhArgsOf(text); if (!args) return @"Chat unavailable: couldn't build arguments";
+    NSString *rpcName = @(kChatNameGuesses[gPhChatNamePick % N_CHAT_GUESSES]);
+    void *nameObj = gIL2.string_new(rpcName.UTF8String);
+    void *exc = NULL; void *r = NULL;
+    if (targetPlayerOrNil) {
+        void *tdisp = PhPlayerTargetedDispatcher(pv, disp);
+        if (!tdisp) return @"Private send unavailable: player-targeted RPC overload not found";
+        void *a[3] = { nameObj, targetPlayerOrNil, args };
+        r = gIL2.runtime_invoke(tdisp, pv, a, &exc);
+    } else {
+        int target = 0;   // RpcTarget.All
+        void *a[3] = { nameObj, &target, args };
+        r = gIL2.runtime_invoke(disp, pv, a, &exc);
+    }
+    (void)r;
+    if (exc) return [NSString stringWithFormat:@"Chat send threw (RPC name \"%@\" may be wrong - try the next one): %@", rpcName, PhExcMsg(exc)];
+    return [NSString stringWithFormat:@"Sent \"%@\" using RPC name \"%@\" - check the chat; if nothing showed up, try the next name", text, rpcName];
+}
+static void PhChatTick(void) {   // called from Enforce (0.1 s)
+    if (!gPhChatOn) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gPhChatAt < 0.1) return; gPhChatAt = now;
+    gPhChatMsg = PhChatSend(kPhChatText, NULL);
+}
+static NSString *PhChatDiag(void) {
+    if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
+    NSMutableString *s = [NSMutableString string]; __block int c = 0;
+    PhEachClass(^(void *k, const char *cn) {
+        void *it = NULL, *m;
+        while (c < 60 && (m = gIL2.class_get_methods(k, &it))) {
+            const char *mn = gIL2.method_get_name(m); if (!mn) continue;
+            if (strcasestr(mn, "chat") || strcasestr(cn, "chat")) { [s appendFormat:@"%s::%s/%u, ", cn, mn, gIL2.method_get_param_count(m)]; c++; }
+        }
+    });
+    void *pv = PhMyView(); int dc = 0; void *disp = PhRpcDispatcher(pv, &dc);
+    [s appendFormat:@" | RPC dispatcher: %s | current name guess: \"%s\" (%d of %lu) | last send: %@",
+        disp ? "found" : "NOT FOUND", kChatNameGuesses[gPhChatNamePick % N_CHAT_GUESSES], (int)(gPhChatNamePick % N_CHAT_GUESSES) + 1, (unsigned long)N_CHAT_GUESSES, gPhChatMsg];
+    return c || disp ? s : @"No class/method name containing \"chat\" found - tell me and I'll widen the search";
 }
 
 // ---------- players: pointers, master status ----------

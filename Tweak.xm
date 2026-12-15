@@ -1,3 +1,4 @@
+// v22.0: Dev Panel tab (death drops via the game's bonuseManager, single-player NPC spawns, diagnostics).
 // v21.12: Infinite ammo and Anti-godmode removed (UpdateFiredFlag shot detection removed with it).
 // v21.11: Fast reload, character motion blur toggle and Smooth frames removed.
 // v21.10: lag fixes (motion blur scan once per player / 4 s, ReloadTick gated, CurWeapon field cache, Broadcast back to 3 s) + WeaponModsTick liveness guard.
@@ -2561,6 +2562,237 @@ static void PlayerScaleTick(void) {
 #import "oe_photon.h"
 #import "oe_photon_host.h"
 
+// ===================== v22.0 DEV PANEL: death drops + NPC spawns =====================
+// Facts used (from the IPA's metadata, nothing guessed about names):
+//   * bonuseManager (a scene script) owns the game's own drop code: CreateBonuseType(needTypeBonuse, isRandomPosition, posRespawn, radius, offSetY, dropFromPlayer)
+//     and GenerateBonusesForKillingPlayer(pos, isPrivate) - the call a dying player triggers. needTypeBonuse is a FLAGS enum: Ammo 1, Health 2, Money 4, Jetpack 8.
+//   * PoolManager (scene script) holds objSettings = list of PoolManagerEntry { poolName, prefab, count, textureChanger, isMob }: the single-player NPC prefabs
+//     (pool names like enemydog / enemybear / enemyhuman).
+//   * The game's Photon "PhotonNetwork" class is obfuscated; it is found at runtime as the class that has a static field called InstantiateInRoomOnly, and its
+//     4-argument Instantiate (string, Vector3, Quaternion, int) is found by signature.
+#define BK_AMMO 1
+#define BK_HEALTH 2
+#define BK_MONEY 4
+#define BK_JETPACK 8
+static BOOL gDevRepeat; static int gDevLast = -1, gDevCount = 1; static CFAbsoluteTime gDevAt;
+static NSMutableArray *gDevMobs;   // locally spawned NPCs: @[pointer, class]
+static const char *DevKindName(int k) { switch (k) { case BK_AMMO: return "ammo"; case BK_HEALTH: return "health"; case BK_MONEY: return "cash"; case BK_JETPACK: return "jetpack"; default: return "everything (death drop)"; } }
+
+// First live (active, else any) script of a class, cached.
+static void *DevFindLive(const char *cls, void **cache, void **cacheK, CFAbsoluteTime *at) {
+    if (*cache) { void *k = NULL; if (UAlive(*cache) && SafeRead(*cache, &k, 8) && k == *cacheK) return *cache; *cache = NULL; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - *at < 0.5) return NULL; *at = now;
+    for (int pass = 0; pass < 2; pass++) {
+        void *arr = NULL; long long n = pass == 0 ? LiveActive(&arr) : LiveAll(&arr);
+        for (long long i = 0; i < n && arr; i++) {
+            void *o = ArrAt(arr, i); if (!o || !UAlive(o) || !KindOf(o, cls)) continue;
+            *cache = o; SafeRead(o, cacheK, 8); return o;
+        }
+    }
+    return NULL;
+}
+static void *gBM, *gBMk; static CFAbsoluteTime gBMat;
+static void *DevBonusMgr(void) { return DevFindLive("bonuseManager", &gBM, &gBMk, &gBMat); }
+static void *gPM, *gPMk; static CFAbsoluteTime gPMat;
+static void *DevPoolMgr(void) { return DevFindLive("PoolManager", &gPM, &gPMk, &gPMat); }
+
+// Calls an instance method by name + parameter count with values converted to the real parameter types
+// (bool, int, float, enum = NSNumber; Vector3 = NSData of 12 bytes). Returns NO with *why filled on any failure / managed exception.
+typedef union { int i; float f; unsigned char b; V3 v; } DevArg;
+static BOOL DevCall(void *obj, const char *mname, int pc, NSArray *vals, NSString **why) {
+    if (!obj || !IL2XReady()) { if (why) *why = @"reflection exports missing"; return NO; }
+    void *k = gIL2.object_get_class(obj), *m = IL2MethodUp(k, mname, pc);
+    if (!m) { if (why) *why = [NSString stringWithFormat:@"method %s/%d not found", mname, pc]; return NO; }
+    if ((int)vals.count != pc || pc > 16) { if (why) *why = @"bad argument count"; return NO; }
+    void *args[16]; DevArg st[16];
+    for (int i = 0; i < pc; i++) {
+        void *pt = gX.method_get_param(m, (unsigned)i); int tt = pt ? gIL2.type_get_type(pt) : 0; id v = vals[i];
+        if (tt == 2) { st[i].b = [v boolValue] ? 1 : 0; args[i] = &st[i].b; }
+        else if (tt == 8) { st[i].i = [v intValue]; args[i] = &st[i].i; }
+        else if (tt == 12) { st[i].f = [v floatValue]; args[i] = &st[i].f; }
+        else if (tt == 17) {
+            if ([v isKindOfClass:NSData.class]) { [v getBytes:&st[i].v length:sizeof(V3)]; args[i] = &st[i].v; }
+            else { st[i].i = [v intValue]; args[i] = &st[i].i; }   // enum
+        }
+        else { if (why) *why = [NSString stringWithFormat:@"%s param %d has unsupported type %d", mname, i, tt]; return NO; }
+    }
+    void *exc = NULL; gIL2.runtime_invoke(m, obj, args, &exc);
+    if (exc) {
+        void *gm = IL2MethodUp(gIL2.object_get_class(exc), "get_Message", 0), *e2 = NULL;
+        NSString *msg = gm ? ReadMStr(gIL2.runtime_invoke(gm, exc, NULL, &e2)) : nil;
+        if (why) *why = [NSString stringWithFormat:@"%s threw: %@", mname, msg ?: @"unknown"]; return NO;
+    }
+    return YES;
+}
+
+// kind = BK_* flag, or 0 = everything a dying player leaves (the game's own GenerateBonusesForKillingPlayer). Drops land where YOU stand.
+static NSString *DevDrop(int kind, int count) {
+    if (gVer != 656 || !IL2Ready()) return @"Dev Panel needs the 6.5.6 build";
+    void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    void *bm = DevBonusMgr(); if (!bm) return @"bonuseManager not found - is a match/map loaded? (Dev diagnostics)";
+    V3 pos = GetPos(pt); NSData *pd = [NSData dataWithBytes:&pos length:sizeof pos];
+    count = MIN(MAX(count, 1), 100); int ok = 0; NSString *why = nil;
+    for (int i = 0; i < count; i++) {
+        BOOL r = kind == 0 ? DevCall(bm, "GenerateBonusesForKillingPlayer", 2, @[pd, @NO], &why)
+                           : DevCall(bm, "CreateBonuseType", 6, @[@(kind), @NO, pd, @(0.6f), @(0.5f), @YES], &why);
+        if (r) ok++; else break;
+    }
+    if (!ok) return [NSString stringWithFormat:@"Drop failed: %@", why ?: @"unknown"];
+    return [NSString stringWithFormat:@"Dropped %d x %s at your feet%@", ok, DevKindName(kind), ok < count ? [NSString stringWithFormat:@" (stopped: %@)", why] : @""];
+}
+
+// ---- NPC pool list ----
+typedef struct { char name[48]; void *prefab; int isMob; } DevPoolE;
+static int DevRefList(void *list, void **items, int max) {   // T[] or List<T> -> object pointers
+    if (!SafeObj(list)) return 0;
+    NSString *cn = ObjClassName(list); int c = 0;
+    if ([cn hasSuffix:@"[]"]) {
+        long long n = 0; if (!SafeRead((char *)list + 0x18, &n, 8) || n <= 0) return 0;
+        for (long long i = 0; i < n && c < max; i++) { void *e = ArrAt(list, i); if (e) items[c++] = e; }
+        return c;
+    }
+    void *arr = NULL; int size = 0;
+    for (NSArray *f in FieldList(list)) {
+        const char *fn = [f[0] UTF8String]; int off = [f[2] intValue];
+        if (!strcmp(fn, "_items")) SafeRead((char *)list + off, &arr, 8); else if (!strcmp(fn, "_size")) SafeRead((char *)list + off, &size, 4);
+    }
+    if (!arr || size <= 0 || !SafeObj(arr)) return 0;
+    for (int i = 0; i < size && c < max; i++) { void *e = ArrAt(arr, i); if (e) items[c++] = e; }
+    return c;
+}
+static int DevPools(DevPoolE *out, int max) {
+    void *pm = DevPoolMgr(); if (!pm) return 0;
+    void *list = NULL;
+    for (NSArray *f in FieldList(pm)) if (!strcmp([f[0] UTF8String], "objSettings")) SafeRead((char *)pm + [f[2] intValue], &list, 8);
+    void *items[256]; int n = DevRefList(list, items, 256), c = 0;
+    for (int i = 0; i < n && c < max; i++) {
+        void *e = items[i]; if (!SafeObj(e)) continue;
+        DevPoolE *o = &out[c]; memset(o, 0, sizeof *o);
+        for (NSArray *f in FieldList(e)) {
+            const char *fn = [f[0] UTF8String]; int off = [f[2] intValue], tt = [f[1] intValue];
+            if (tt == 14 && !strcmp(fn, "poolName")) { void *s = NULL; if (SafeRead((char *)e + off, &s, 8) && s) { NSString *r = ReadMStr(s); if (r) strlcpy(o->name, r.UTF8String, sizeof o->name); } }
+            else if (tt == 18 && !strcmp(fn, "prefab")) SafeRead((char *)e + off, &o->prefab, 8);
+            else if (tt == 2 && !strcmp(fn, "isMob")) { unsigned char b = 0; SafeRead((char *)e + off, &b, 1); o->isMob = b; }
+        }
+        if (o->name[0]) c++;
+    }
+    return c;
+}
+static void *DevResLoad(const char *path) {
+    void *args[1] = { gIL2.string_new(path) };
+    return Inv(MethodOn("UnityEngine", "UnityEngine", "Resources", "Load", 1), NULL, args);
+}
+static BOOL DevHasPV(void *prefabGO) {
+    void *t = GOTransform(prefabGO); void *arr = NULL; if (!t) return NO;
+    if (CompsInChildren(t, "Assembly-CSharp", "", "PhotonView", &arr)) return YES;
+    return CompsInChildren(t, "Assembly-CSharp-firstpass", "", "PhotonView", &arr) > 0;
+}
+// The obfuscated PhotonNetwork class' Instantiate(string, Vector3, Quaternion, int).
+static void *DevPunInstantiate(void) {
+    static void *m; static BOOL tried; if (tried) return m; tried = YES;
+    if (!IL2XReady() || !gX.image_get_class_count || !gX.image_get_class) return NULL;
+    const char *asms[2] = { "Assembly-CSharp-firstpass", "Assembly-CSharp" };
+    for (int a = 0; a < 2; a++) {
+        void *img = IL2Image(asms[a]); if (!img) continue;
+        unsigned long cnt = gX.image_get_class_count(img);
+        for (unsigned long ci = 0; ci < cnt; ci++) {
+            void *k = gX.image_get_class(img, ci); if (!k) continue;
+            void *it = NULL, *fi; BOOL has = NO;
+            while ((fi = gIL2.class_get_fields(k, &it))) { const char *fn = gIL2.field_get_name(fi); if (fn && !strcmp(fn, "InstantiateInRoomOnly")) { has = YES; break; } }
+            if (!has) continue;
+            it = NULL; void *mm;
+            while ((mm = gIL2.class_get_methods(k, &it))) {
+                if (gIL2.method_get_param_count(mm) != 4) continue;
+                if (gIL2.type_get_type(gX.method_get_param(mm, 0)) == 14 && gIL2.type_get_type(gX.method_get_param(mm, 1)) == 17 &&
+                    gIL2.type_get_type(gX.method_get_param(mm, 2)) == 17 && gIL2.type_get_type(gX.method_get_param(mm, 3)) == 8) { m = mm; return m; }
+            }
+        }
+    }
+    return NULL;
+}
+// key = "dog" / "bear" / "human": the pool entry whose name contains it. Spawns `count` NPCs a few metres in front of you.
+// If the prefab carries a PhotonView the game's networked Instantiate is tried first (others can then see it); otherwise it is a local-only copy.
+static NSString *DevSpawnMob(const char *key, int count) {
+    if (gVer != 656 || !IL2Ready()) return @"Dev Panel needs the 6.5.6 build";
+    void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    DevPoolE pools[64]; int np = DevPools(pools, 64); void *prefab = NULL; char pname[48] = {0};
+    for (int pass = 0; pass < 2 && !prefab; pass++) for (int i = 0; i < np; i++) {
+        if (!pools[i].prefab || !strcasestr(pools[i].name, key) || (pass == 0 && !pools[i].isMob)) continue;
+        prefab = pools[i].prefab; strlcpy(pname, pools[i].name, sizeof pname); break;
+    }
+    if (!prefab) {   // not in the pool list: try the Resources folder the IPA lists (enemies/enemydog, enemies/enemyhuman ...)
+        char path[64]; snprintf(path, sizeof path, "enemies/enemy%s", key); void *o = DevResLoad(path);
+        if (o && SafeObj(o)) { prefab = o; strlcpy(pname, path, sizeof pname); }
+    }
+    if (!prefab) return [NSString stringWithFormat:@"No '%s' NPC prefab found (pool list has %d entries) - Dev diagnostics", key, np];
+    count = MIN(MAX(count, 1), 20);
+    ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
+    V3 pp = GetPos(pt); Q4 rot = GetRot(pt);
+    V3 f = { 2 * (rot.x * rot.z + rot.w * rot.y), 0, 1 - 2 * (rot.x * rot.x + rot.y * rot.y) };
+    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) { f.x = 0; f.z = 1; fl = 1; }
+    f.x /= fl; f.z /= fl; V3 side = { f.z, 0, -f.x };
+    BOOL pv = DevHasPV(prefab); void *pun = pv ? DevPunInstantiate() : NULL;
+    if (!gDevMobs) gDevMobs = [NSMutableArray array];
+    int net = 0, loc = 0;
+    for (int i = 0; i < count; i++) {
+        float lat = (i - (count - 1) * 0.5f) * 1.6f;
+        V3 pos = { pp.x + f.x * 3.f + side.x * lat, pp.y + 0.5f, pp.z + f.z * 3.f + side.z * lat };
+        void *go = NULL;
+        if (pun) {
+            NSString *cands[2] = { [@"enemies/" stringByAppendingString:[NSString stringWithUTF8String:pname]], [NSString stringWithUTF8String:pname] };
+            for (int c = 0; c < 2 && !go; c++) {
+                int grp = 0; void *args[4] = { gIL2.string_new(cands[c].UTF8String), &pos, &rot, &grp }, *exc = NULL;
+                void *r = gIL2.runtime_invoke(pun, NULL, args, &exc); if (!exc && r && SafeObj(r)) go = r;
+            }
+            if (go) net++;
+        }
+        if (!go) {
+            go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
+            if (go && SafeObj(go)) { loc++; void *k = NULL; SafeRead(go, &k, 8); [gDevMobs addObject:@[[NSValue valueWithPointer:go], [NSValue valueWithPointer:k]]]; }
+        }
+    }
+    if (!net && !loc) return [NSString stringWithFormat:@"Spawn of '%s' failed (instantiate returned nothing)", pname];
+    return [NSString stringWithFormat:@"Spawned %d x %s: %d networked (PhotonView %@), %d local-only", net + loc, pname, net, pv ? (pun ? @"yes" : @"yes, but no network Instantiate found") : @"no", loc];
+}
+static NSString *DevClearMobs(void) {
+    int n = 0;
+    for (NSArray *e in gDevMobs) { void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL; if (UAlive(o) && SafeRead(o, &k2, 8) && k2 == k) { ObjDestroy(o); n++; } }
+    [gDevMobs removeAllObjects];
+    return [NSString stringWithFormat:@"Removed %d NPC(s) you spawned (networked ones are not touched)", n];
+}
+static NSString *DevSig(void *m) {   // "(3 2 17 12 12 2)" = the il2cpp type codes of the parameters
+    NSMutableString *s = [NSMutableString stringWithString:@"("];
+    for (unsigned i = 0; i < gIL2.method_get_param_count(m); i++) [s appendFormat:@"%d ", gIL2.type_get_type(gX.method_get_param(m, i))];
+    return [s stringByAppendingString:@")"];
+}
+static NSString *DevDiag(void) {
+    if (gVer != 656 || !IL2Ready() || !IL2XReady()) return @"Dev diagnostics: 6.5.6 + reflection needed";
+    NSMutableString *s = [NSMutableString string];
+    void *bm = DevBonusMgr();
+    [s appendFormat:@"bonuseManager: %s", bm ? "FOUND" : "NOT FOUND"];
+    if (bm) {
+        void *k = gIL2.object_get_class(bm), *it = NULL, *m;
+        [s appendString:@" | methods: "];
+        while ((m = gIL2.class_get_methods(k, &it))) {
+            const char *n = gIL2.method_get_name(m);
+            if (n && (strcasestr(n, "CreateBonuse") || strcasestr(n, "DropBonuse") || strcasestr(n, "GenerateBonuses") || strcasestr(n, "InstantBonuse") || strcasestr(n, "InstantLocal")))
+                [s appendFormat:@"%s%@, ", n, DevSig(m)];
+        }
+    }
+    DevPoolE pools[64]; int np = DevPools(pools, 64);
+    [s appendFormat:@"| PoolManager: %s, %d entries: ", DevPoolMgr() ? "FOUND" : "NOT FOUND", np];
+    for (int i = 0; i < np && i < 40; i++) [s appendFormat:@"%s%s%s, ", pools[i].name, pools[i].isMob ? "[mob]" : "", pools[i].prefab ? (DevHasPV(pools[i].prefab) ? "[PV]" : "") : "[no prefab]"];
+    [s appendFormat:@"| network Instantiate: %s", DevPunInstantiate() ? "found" : "NOT found"];
+    return s;
+}
+static void DevTick(void) {   // 0.1 s tick from Enforce: "keep dropping" toggle
+    if (!gDevRepeat || gDevLast < 0 || gVer != 656) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gDevAt < 1.0) return; gDevAt = now;
+    if (!MyPlayer()) return;
+    DevDrop(gDevLast, gDevCount);
+}
+
+
 static void OEEmoteTick(void);
 static void Enforce(void) {
     static int tick;
@@ -2582,6 +2814,7 @@ static void Enforce(void) {
     BroadcastTick();
     PhotonHostTick(); PhChatTick();   // v21.9
     OEEmoteTick();
+    DevTick();   // v22.0
 }
 
 static NSString *NewMsg(NSString *n, BOOL on) {
@@ -3490,13 +3723,13 @@ static void OEEmoteTick(void) {   // 0.1 s
     if (now - last > 0.5) { last = now; WatchFriends(); }
 }
 
-#define NPAGES 9
+#define NPAGES 10
 #define HDR_H 42
 #define TAB_H 46
 #define PILL_Y 7
 #define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 8, 5, 6 };   // tab slot -> page (Crosshair (8) right after Emotes (4))
-static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab slot
+static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 8, 9, 5, 6 };   // tab slot -> page (Dev Panel (9) right after Crosshair (8))
+static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> tab slot
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
@@ -3580,8 +3813,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -3856,6 +4089,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
         [sv8 addSubview:applyBtn]; [_boxes addObject:applyBtn]; [_stepBtns addObject:applyBtn];
         _cy[8] = y + 40; sv8.contentSize = CGSizeMake(_cw, _cy[8] + 8);
     }
+    [self buildDevPanel];   // v22.0
     // ==== Settings (pg:5): theme picker + custom hex + close ====
     [self header:@"THEME" pg:5];
     for (int i = 0; i < NTHEMES; i++) {
@@ -3894,10 +4128,33 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 7, 8, 4, 6 };   // page -> tab
     _logStart = _cy[6];
     [self buildPhotonPage];
     [self applyTheme];
-    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8) ? sp : 0]; }
+    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9) ? sp : 0]; }
     return self;
 }
 #import "oe_photon_ui.inc"
+// ===== v22.0 Dev Panel tab (page 9) =====
+- (void)buildDevPanel {
+    __unsafe_unretained OEPanel *me = self;
+    [self header:@"DROPS AT YOUR FEET" pg:9];
+    [self slider:@"Amount per tap (x items)" pg:9 min:1.f max:25.f def:1.f tmax:100.f act:^(float v) {
+        gDevCount = MIN(MAX((int)lroundf(v), 1), 100); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d", gDevCount]]; }];
+    [self action:@"Drop cash" pg:9 act:^{ gDevLast = BK_MONEY; [me setInfo:DevDrop(BK_MONEY, gDevCount)]; }];
+    [self action:@"Drop health" pg:9 act:^{ gDevLast = BK_HEALTH; [me setInfo:DevDrop(BK_HEALTH, gDevCount)]; }];
+    [self action:@"Drop ammo" pg:9 act:^{ gDevLast = BK_AMMO; [me setInfo:DevDrop(BK_AMMO, gDevCount)]; }];
+    [self action:@"Drop jetpack" pg:9 act:^{ gDevLast = BK_JETPACK; [me setInfo:DevDrop(BK_JETPACK, gDevCount)]; }];
+    [self action:@"Drop everything (like dying)" pg:9 act:^{ gDevLast = 0; [me setInfo:DevDrop(0, gDevCount)]; }];
+    [self check:@"Keep dropping the last choice every second" pg:9 on:NO act:^(BOOL on) {
+        gDevRepeat = on; gDevAt = 0;
+        [me setInfo:on ? (gDevLast >= 0 ? [NSString stringWithFormat:@"Repeating: %s", DevKindName(gDevLast)] : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
+    [self header:@"NPCS (SINGLE PLAYER)" pg:9];
+    [self action:@"Spawn dog" pg:9 act:^{ [me setInfo:DevSpawnMob("dog", gDevCount)]; }];
+    [self action:@"Spawn bear" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
+    [self action:@"Spawn human" pg:9 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
+    [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
+    [self header:@"DIAGNOSTICS" pg:9];
+    [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
+}
+
 - (void)setThemeIndex:(int)idx {
     gTheme = idx;
     for (int j = 0; j < NTHEMES; j++) { OEBtn *o = _themeChecks[j]; o.selected = (j == idx); [self styleCheck:o]; }

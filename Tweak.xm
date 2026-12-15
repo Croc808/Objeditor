@@ -1,3 +1,4 @@
+// v21.9: Broadcast name repeats every 0.1 s instead of 5 s.
 // v21.8: Infinite currency removed entirely (K_CASH_VALUE, gCash, CashTick, FindSettingsObj, CashFieldTick, setCash, ECONOMY row).
 // v21.7b: LivePlayers uses UAlive; Silent aim / Melee range restore originals when off; Hide controls/crosshair use NGUI alpha (rescan 0.5 s) instead of disabling; 10 crosshair styles.
 // v21.7: Hide controls/crosshair target NGUI UISprite (scan once); custom crosshair overlay + Crosshair tab; Melee soft aim = melee weapons' own range field; Silent aim = gun range field (no kill code);
@@ -1467,10 +1468,10 @@ static NSString *IL2BroadcastName(void) {
     if (err) return [@"Broadcast error: " stringByAppendingString:err];
     return called ? [NSString stringWithFormat:@"Broadcast sent (%d method(s))", called] : @"No sync/send method found";
 }
-static void BroadcastTick(void) {   // every 5 s while the toggle is on
+static void BroadcastTick(void) {   // v21.9: every 0.1 s (every Enforce tick) while the toggle is on
     if (!gBroadcast) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gBroadcastAt < 5.0) return;
+    if (now - gBroadcastAt < 0.1) return;
     gBroadcastAt = now; IL2BroadcastName();
 }
 

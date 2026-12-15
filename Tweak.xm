@@ -1,3 +1,4 @@
+// v22.1: Dev Panel uses InstantLocalBonuse(kind, pos) for drops, spiral spread, 8 drop kinds, alternate-numbering toggle, bunny spawn.
 // v22.0: Dev Panel tab (death drops via the game's bonuseManager, single-player NPC spawns, diagnostics).
 // v21.12: Infinite ammo and Anti-godmode removed (UpdateFiredFlag shot detection removed with it).
 // v21.11: Fast reload, character motion blur toggle and Smooth frames removed.
@@ -2570,13 +2571,38 @@ static void PlayerScaleTick(void) {
 //     (pool names like enemydog / enemybear / enemyhuman).
 //   * The game's Photon "PhotonNetwork" class is obfuscated; it is found at runtime as the class that has a static field called InstantiateInRoomOnly, and its
 //     4-argument Instantiate (string, Vector3, Quaternion, int) is found by signature.
-#define BK_AMMO 1
-#define BK_HEALTH 2
-#define BK_MONEY 4
-#define BK_JETPACK 8
-static BOOL gDevRepeat; static int gDevLast = -1, gDevCount = 1; static CFAbsoluteTime gDevAt;
+// v22.1: diagnostics confirmed real bonuseManager signatures. CreateBonuseType only exists at 8/9 parameters -
+// the old 6-param call was landing on a real but DIFFERENT 6-param overload with an int where a float was sent,
+// which is the likely cause of inconsistent spawns. InstantLocalBonuse(17 17) is an exact match for
+// (BonusKind, Vector3) - an instant, local, exact-position spawn - and is now the only call this uses.
+// The enum's real integer values are not confirmed from the IPA; BK_* below are 0-based in request order
+// (a common C# enum layout). gDevLegacyNumbering flips to the old bit-flag guess if 0-based turns out wrong -
+// "Dev diagnostics" reports which scheme is active.
+#define BK_AMMO 0
+#define BK_HEALTH 1
+#define BK_MONEY 2
+#define BK_JETPACK 3
+#define BK_STAR 4
+#define BK_XP 5
+#define BK_NITRO 6
+#define BK_CHEST 7
+#define BK_EVERYTHING (-1)
+static BOOL gDevRepeat; static int gDevLast = -99, gDevCount = 1; static CFAbsoluteTime gDevAt;
+static BOOL gDevLegacyNumbering;
 static NSMutableArray *gDevMobs;   // locally spawned NPCs: @[pointer, class]
-static const char *DevKindName(int k) { switch (k) { case BK_AMMO: return "ammo"; case BK_HEALTH: return "health"; case BK_MONEY: return "cash"; case BK_JETPACK: return "jetpack"; default: return "everything (death drop)"; } }
+static int DevKindValue(int kind) {
+    if (kind < 0) return -1;
+    if (!gDevLegacyNumbering) return kind;
+    static const int legacy[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    return (kind >= 0 && kind < 8) ? legacy[kind] : kind;
+}
+static const char *DevKindName(int k) {
+    switch (k) {
+        case BK_AMMO: return "ammo"; case BK_HEALTH: return "health"; case BK_MONEY: return "cash"; case BK_JETPACK: return "jetpack";
+        case BK_STAR: return "star"; case BK_XP: return "XP"; case BK_NITRO: return "nitro"; case BK_CHEST: return "chest";
+        default: return "everything (death drop)";
+    }
+}
 
 // First live (active, else any) script of a class, cached.
 static void *DevFindLive(const char *cls, void **cache, void **cacheK, CFAbsoluteTime *at) {
@@ -2625,20 +2651,26 @@ static BOOL DevCall(void *obj, const char *mname, int pc, NSArray *vals, NSStrin
     return YES;
 }
 
-// kind = BK_* flag, or 0 = everything a dying player leaves (the game's own GenerateBonusesForKillingPlayer). Drops land where YOU stand.
+// kind = BK_* value, or BK_EVERYTHING = everything a dying player leaves (the game's own GenerateBonusesForKillingPlayer).
+// Drops are spread in a small spiral around you (not stacked on one exact point) so count > 1 actually produces
+// that many separate, visible items instead of overlapping copies that can look like a failed/duplicate spawn.
 static NSString *DevDrop(int kind, int count) {
     if (gVer != 656 || !IL2Ready()) return @"Dev Panel needs the 6.5.6 build";
     void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
     void *bm = DevBonusMgr(); if (!bm) return @"bonuseManager not found - is a match/map loaded? (Dev diagnostics)";
-    V3 pos = GetPos(pt); NSData *pd = [NSData dataWithBytes:&pos length:sizeof pos];
     count = MIN(MAX(count, 1), 100); int ok = 0; NSString *why = nil;
+    V3 base = GetPos(pt);
     for (int i = 0; i < count; i++) {
-        BOOL r = kind == 0 ? DevCall(bm, "GenerateBonusesForKillingPlayer", 2, @[pd, @NO], &why)
-                           : DevCall(bm, "CreateBonuseType", 6, @[@(kind), @NO, pd, @(0.6f), @(0.5f), @YES], &why);
+        float ang = (float)i * 2.399963f;   // golden-angle spiral: spreads items instead of stacking them
+        float rad = count > 1 ? 0.4f + 0.25f * sqrtf((float)i) : 0.f;
+        V3 pos = { base.x + cosf(ang) * rad, base.y + 0.3f, base.z + sinf(ang) * rad };
+        NSData *pd = [NSData dataWithBytes:&pos length:sizeof pos];
+        BOOL r = kind < 0 ? DevCall(bm, "GenerateBonusesForKillingPlayer", 2, @[pd, @NO], &why)
+                          : DevCall(bm, "InstantLocalBonuse", 2, @[@(DevKindValue(kind)), pd], &why);
         if (r) ok++; else break;
     }
     if (!ok) return [NSString stringWithFormat:@"Drop failed: %@", why ?: @"unknown"];
-    return [NSString stringWithFormat:@"Dropped %d x %s at your feet%@", ok, DevKindName(kind), ok < count ? [NSString stringWithFormat:@" (stopped: %@)", why] : @""];
+    return [NSString stringWithFormat:@"Dropped %d x %s around your feet%@", ok, DevKindName(kind), ok < count ? [NSString stringWithFormat:@" (stopped: %@)", why] : @""];
 }
 
 // ---- NPC pool list ----
@@ -2767,7 +2799,7 @@ static NSString *DevSig(void *m) {   // "(3 2 17 12 12 2)" = the il2cpp type cod
 }
 static NSString *DevDiag(void) {
     if (gVer != 656 || !IL2Ready() || !IL2XReady()) return @"Dev diagnostics: 6.5.6 + reflection needed";
-    NSMutableString *s = [NSMutableString string];
+    NSMutableString *s = [NSMutableString stringWithFormat:@"numbering: %s | ", gDevLegacyNumbering ? "legacy bit-flags (1/2/4/8/16/32/64/128)" : "sequential (0-7)"];
     void *bm = DevBonusMgr();
     [s appendFormat:@"bonuseManager: %s", bm ? "FOUND" : "NOT FOUND"];
     if (bm) {
@@ -2786,7 +2818,7 @@ static NSString *DevDiag(void) {
     return s;
 }
 static void DevTick(void) {   // 0.1 s tick from Enforce: "keep dropping" toggle
-    if (!gDevRepeat || gDevLast < 0 || gVer != 656) return;
+    if (!gDevRepeat || gDevLast == -99 || gVer != 656) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gDevAt < 1.0) return; gDevAt = now;
     if (!MyPlayer()) return;
     DevDrop(gDevLast, gDevCount);
@@ -4132,24 +4164,31 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     return self;
 }
 #import "oe_photon_ui.inc"
-// ===== v22.0 Dev Panel tab (page 9) =====
+// ===== v22.1 Dev Panel tab (page 9) =====
 - (void)buildDevPanel {
     __unsafe_unretained OEPanel *me = self;
     [self header:@"DROPS AT YOUR FEET" pg:9];
     [self slider:@"Amount per tap (x items)" pg:9 min:1.f max:25.f def:1.f tmax:100.f act:^(float v) {
-        gDevCount = MIN(MAX((int)lroundf(v), 1), 100); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d", gDevCount]]; }];
+        gDevCount = MIN(MAX((int)lroundf(v), 1), 100); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d, spread around you", gDevCount]]; }];
     [self action:@"Drop cash" pg:9 act:^{ gDevLast = BK_MONEY; [me setInfo:DevDrop(BK_MONEY, gDevCount)]; }];
     [self action:@"Drop health" pg:9 act:^{ gDevLast = BK_HEALTH; [me setInfo:DevDrop(BK_HEALTH, gDevCount)]; }];
     [self action:@"Drop ammo" pg:9 act:^{ gDevLast = BK_AMMO; [me setInfo:DevDrop(BK_AMMO, gDevCount)]; }];
     [self action:@"Drop jetpack" pg:9 act:^{ gDevLast = BK_JETPACK; [me setInfo:DevDrop(BK_JETPACK, gDevCount)]; }];
-    [self action:@"Drop everything (like dying)" pg:9 act:^{ gDevLast = 0; [me setInfo:DevDrop(0, gDevCount)]; }];
+    [self action:@"Drop star" pg:9 act:^{ gDevLast = BK_STAR; [me setInfo:DevDrop(BK_STAR, gDevCount)]; }];
+    [self action:@"Drop XP" pg:9 act:^{ gDevLast = BK_XP; [me setInfo:DevDrop(BK_XP, gDevCount)]; }];
+    [self action:@"Drop nitro" pg:9 act:^{ gDevLast = BK_NITRO; [me setInfo:DevDrop(BK_NITRO, gDevCount)]; }];
+    [self action:@"Drop chest" pg:9 act:^{ gDevLast = BK_CHEST; [me setInfo:DevDrop(BK_CHEST, gDevCount)]; }];
+    [self action:@"Drop everything (like dying)" pg:9 act:^{ gDevLast = BK_EVERYTHING; [me setInfo:DevDrop(BK_EVERYTHING, gDevCount)]; }];
     [self check:@"Keep dropping the last choice every second" pg:9 on:NO act:^(BOOL on) {
         gDevRepeat = on; gDevAt = 0;
-        [me setInfo:on ? (gDevLast >= 0 ? [NSString stringWithFormat:@"Repeating: %s", DevKindName(gDevLast)] : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
+        [me setInfo:on ? (gDevLast != -99 ? [NSString stringWithFormat:@"Repeating: %s", DevKindName(gDevLast)] : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
+    [self check:@"Use alternate item numbering (if the wrong item spawns)" pg:9 on:NO act:^(BOOL on) {
+        gDevLegacyNumbering = on; [me setInfo:on ? @"Alternate numbering ON (bit-flag guess: 1/2/4/8/16/32/64/128)" : @"Numbering reset to sequential (0-7)"]; }];
     [self header:@"NPCS (SINGLE PLAYER)" pg:9];
     [self action:@"Spawn dog" pg:9 act:^{ [me setInfo:DevSpawnMob("dog", gDevCount)]; }];
-    [self action:@"Spawn bear" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
     [self action:@"Spawn human" pg:9 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
+    [self action:@"Spawn bunny" pg:9 act:^{ [me setInfo:DevSpawnMob("bunny", gDevCount)]; }];
+    [self action:@"Spawn bear" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
     [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];

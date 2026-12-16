@@ -1,3 +1,4 @@
+// v22.4: Dev Panel kinds follow the real flags enum (Boost/Armor/Respect/Item added); PhotonNetwork found by name via the PhotonView's image (no class enumeration).
 // v22.3: Dev Panel rewrite - enum values resolved BY NAME at runtime, drops verified + placed at your feet, star/XP via reward methods, PUN finder fixed.
 // v22.2: cash/health/ammo/jetpack/star/XP drops instantiate the pickup prefab from the game's pool list over PUN (visible to others); nitro/chest/everything stay local.
 // v22.1: Dev Panel uses InstantLocalBonuse(kind, pos) for drops, spiral spread, 8 drop kinds, alternate-numbering toggle, bunny spawn.
@@ -2584,10 +2585,12 @@ static const DevKind kDK[] = {
     { "jetpack", { "jetpack", "jet", NULL } },
     { "star",    { "star", "stars", NULL } },
     { "XP",      { "experience", "exp", "xp", NULL } },
-    { "nitro",   { "nitro", "nos", "turbo", NULL } },
-    { "chest",   { "chest", "gift", "crate", NULL } },
+    { "nitro",   { "boost", "nitro", "nos", "turbo", NULL } },
+    { "armor",   { "armor", "armour", NULL } },
+    { "respect", { "respect", NULL } },
+    { "item",    { "item", "chest", "gift", "crate", NULL } },
 };
-#define NDK 8
+#define NDK 10
 #define DK_STAR 4
 #define DK_XP 5
 
@@ -2887,36 +2890,34 @@ static void *gDevPun; static NSString *gDevPunWhy = @"not searched yet"; static 
 static void *DevPunInstantiate(void) {
     if (gDevPun) return gDevPun;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gDevPunAt < 3.0) return NULL; gDevPunAt = now;
-    if (!IL2XReady() || !gX.image_get_class_count || !gX.image_get_class) { gDevPunWhy = @"class enumeration exports missing"; return NULL; }
-    void *images[96]; int ni = 0;
-    static void **(*getAsms)(void *, size_t *); static BOOL ld;
-    if (!ld) { ld = YES; *(void **)&getAsms = dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies"); }
-    if (getAsms) { size_t n = 0; void **as = getAsms(gIL2.domain_get(), &n); for (size_t i = 0; as && i < n && ni < 96; i++) { void *im = gIL2.assembly_get_image(as[i]); if (im) images[ni++] = im; } }
-    if (!ni) { const char *nm[3] = { "Assembly-CSharp-firstpass", "Assembly-CSharp", "UnityEngine" }; for (int i = 0; i < 3; i++) { void *im = IL2Image(nm[i]); if (im) images[ni++] = im; } }
-    static unsigned (*mflags)(void *, unsigned *); static BOOL ld2;
-    if (!ld2) { ld2 = YES; *(void **)&mflags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
-    unsigned long total = 0; void *fallback = NULL; const char *fbClass = NULL;
-    for (int pass = 0; pass < 2; pass++) for (int a = 0; a < ni; a++) {
-        unsigned long cnt = gX.image_get_class_count(images[a]);
-        for (unsigned long ci = 0; ci < cnt; ci++) {
-            void *k = gX.image_get_class(images[a], ci); if (!k) continue;
-            if (pass == 0) total++;
-            void *it = NULL, *fi; BOOL has = NO;
-            if (pass == 0) { while ((fi = gIL2.class_get_fields(k, &it))) { const char *fn = gIL2.field_get_name(fi); if (fn && !strcmp(fn, "InstantiateInRoomOnly")) { has = YES; break; } } if (!has) continue; }
-            it = NULL; void *mm;
-            while ((mm = gIL2.class_get_methods(k, &it))) {
-                if (gIL2.method_get_param_count(mm) != 4) continue;
-                if (mflags) { unsigned ifl = 0; if (!(mflags(mm, &ifl) & 0x10)) continue; }   // static only
-                if (gIL2.type_get_type(gX.method_get_param(mm, 0)) == 14 && gIL2.type_get_type(gX.method_get_param(mm, 1)) == 17 &&
-                    gIL2.type_get_type(gX.method_get_param(mm, 2)) == 17 && gIL2.type_get_type(gX.method_get_param(mm, 3)) == 8) {
-                    if (pass == 0) { gDevPun = mm; gDevPunWhy = [NSString stringWithFormat:@"found in class %s (field match)", gIL2.class_get_name(k)]; return mm; }
-                    if (!fallback) { fallback = mm; fbClass = gIL2.class_get_name(k); }
-                }
+    if (!IL2XReady()) { gDevPunWhy = @"reflection exports missing"; return NULL; }
+    void *images[4]; int ni = 0;
+    void *p = MyPlayer();
+    if (p && gX.class_get_image) {   // image that contains PhotonView = image that contains PhotonNetwork
+        void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "PhotonView", &arr);
+        if (!n) n = CompsInChildren(GetTransform(p), "Assembly-CSharp-firstpass", "", "PhotonView", &arr);
+        void *pv = n ? ArrAt(arr, 0) : NULL;
+        if (pv && SafeObj(pv)) { void *im = gX.class_get_image(gIL2.object_get_class(pv)); if (im) images[ni++] = im; }
+    }
+    void *a = IL2Image("Assembly-CSharp-firstpass"); if (a) images[ni++] = a;
+    void *b = IL2Image("Assembly-CSharp"); if (b) images[ni++] = b;
+    if (!ni) { gDevPunWhy = @"no assembly image found"; return NULL; }
+    static unsigned (*mflags)(void *, unsigned *); static BOOL ld;
+    if (!ld) { ld = YES; *(void **)&mflags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
+    static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
+    for (int i = 0; i < ni; i++) for (int j = 0; names[j]; j++) {
+        void *k = gIL2.class_from_name(images[i], "", names[j]); if (!k) continue;
+        void *it = NULL, *mm;
+        while ((mm = gIL2.class_get_methods(k, &it))) {
+            if (gIL2.method_get_param_count(mm) != 4) continue;
+            if (mflags) { unsigned ifl = 0; if (!(mflags(mm, &ifl) & 0x10)) continue; }   // static only
+            if (gIL2.type_get_type(gX.method_get_param(mm, 0)) == 14 && gIL2.type_get_type(gX.method_get_param(mm, 1)) == 17 &&
+                gIL2.type_get_type(gX.method_get_param(mm, 2)) == 17 && gIL2.type_get_type(gX.method_get_param(mm, 3)) == 8) {
+                gDevPun = mm; gDevPunWhy = [NSString stringWithFormat:@"found %s.%s (image %d)", names[j], gIL2.method_get_name(mm), i]; return mm;
             }
         }
-        if (pass == 1 && fallback) { gDevPun = fallback; gDevPunWhy = [NSString stringWithFormat:@"found in class %s (signature match only)", fbClass]; return fallback; }
     }
-    gDevPunWhy = [NSString stringWithFormat:@"not found: scanned %d images / %lu classes", ni, total];
+    gDevPunWhy = [NSString stringWithFormat:@"class 'PhotonNetwork' not found in %d image(s) - this build renamed it; networked NPC spawns are not possible from here", ni];
     return NULL;
 }
 // Spawns `count` NPCs a few metres in front of you. The pool entry whose name contains `key` is used.

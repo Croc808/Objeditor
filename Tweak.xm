@@ -1,3 +1,4 @@
+// v22.6: spawned-NPC size slider (applied to the spawned object, networked or local); Emote RPC diagnostics (lists the player's animation/emote/RPC-like methods).
 // v22.5: drops try the NON-local bonuseManager methods first (visible to other players) with a toggle; PhotonNetwork found by .NET reflection (type with an InstantiateInRoomOnly field).
 // v22.4: Dev Panel kinds follow the real flags enum (Boost/Armor/Respect/Item added); PhotonNetwork found by name via the PhotonView's image (no class enumeration).
 // v22.3: Dev Panel rewrite - enum values resolved BY NAME at runtime, drops verified + placed at your feet, star/XP via reward methods, PUN finder fixed.
@@ -2575,7 +2576,7 @@ static void PlayerScaleTick(void) {
 //   GenerateBonusesForKillingPlayer(Vector3,bool)
 // The IPA does not tell us the enum's integer values, so v22.3 reads the enum's member NAMES from the live game (il2cpp) and converts name -> value
 // with System.Enum.Parse. Every drop is then VERIFIED (count of live BonuseItem objects before/after) and any new pickup is moved to your feet.
-static BOOL gDevRepeat; static int gDevCount = 1, gDevLastIdx = -99; static float gDevAmount = 100.f; static CFAbsoluteTime gDevAt;
+static BOOL gDevRepeat; static int gDevCount = 1, gDevLastIdx = -99; static float gDevAmount = 100.f, gDevMobScale = 1.f; static CFAbsoluteTime gDevAt;
 static NSMutableArray *gDevMobs;   // locally spawned NPCs: @[pointer, class]
 static BOOL gDevNetDrops = YES;    // v22.5: prefer the non-local bonuseManager methods (other players can see those pickups)
 static void *gDevGoodMp; static int gDevGoodMode; static BOOL gDevGoodLocal; static const char *gDevGoodName;   // the method that last produced a pickup
@@ -3033,7 +3034,7 @@ static NSString *DevSpawnMob(const char *key, int count) {
     int net = 0, loc = 0; NSString *err = nil;
     for (int i = 0; i < count; i++) {
         float lat = (i - (count - 1) * 0.5f) * 1.6f;
-        V3 pos = { pp.x + f.x * 3.f + side.x * lat, pp.y + 0.5f, pp.z + f.z * 3.f + side.z * lat };
+        V3 pos = { pp.x + f.x * 3.f + side.x * lat, pp.y + 0.5f * MAX(gDevMobScale, 1.f), pp.z + f.z * 3.f + side.z * lat };
         void *go = NULL;
         if (pun && resName) {
             int grp = 0; void *args[4] = { gIL2.string_new(resName.UTF8String), &pos, &rot, &grp }, *exc = NULL;
@@ -3045,11 +3046,14 @@ static NSString *DevSpawnMob(const char *key, int count) {
             go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
             if (go && SafeObj(go)) { loc++; void *k = NULL; SafeRead(go, &k, 8); [gDevMobs addObject:@[[NSValue valueWithPointer:go], [NSValue valueWithPointer:k]]]; }
         }
+        if (go && SafeObj(go) && fabsf(gDevMobScale - 1.f) > 0.001f) {   // v22.6: size slider (networked objects keep it only if the game syncs scale)
+            void *gt = GOTransform(go); if (gt) { V3 s0 = GetScale(gt); V3 s1 = { s0.x * gDevMobScale, s0.y * gDevMobScale, s0.z * gDevMobScale }; SetScale(gt, s1); }
+        }
     }
     if (!net && !loc) return [NSString stringWithFormat:@"Spawn of '%s' failed (instantiate returned nothing)", pname];
     NSString *why = pv ? (!pun ? [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy] : (!resName ? @"prefab not found in Resources under any name" : (err ? [@"PUN error: " stringByAppendingString:err] : @"")))
                        : @"this prefab has no PhotonView, so it cannot be networked";
-    return [NSString stringWithFormat:@"Spawned %d x %s: %d visible to others, %d local-only%@%@", net + loc, pname, net, loc, loc && why.length ? @" - " : @"", loc ? why : @""];
+    return [NSString stringWithFormat:@"Spawned %d x %s (size x%.2f): %d visible to others, %d local-only%@%@", net + loc, pname, gDevMobScale, net, loc, loc && why.length ? @" - " : @"", loc ? why : @""];
 }
 static NSString *DevClearMobs(void) {
     int n = 0;
@@ -3065,6 +3069,29 @@ static NSString *DevSig(void *m) {   // value-type / class params show their cla
         else [s appendFormat:@"%d ", tt];
     }
     return [s stringByAppendingString:@")"];
+}
+// v22.6: which methods on your player's scripts look like animation / emote / RPC entry points (to find a way to show emotes to other players)
+static NSString *DevEmoteDiag(void) {
+    if (gVer != 656 || !IL2Ready() || !IL2XReady()) return @"Emote diagnostics: 6.5.6 + reflection needed";
+    void *p = MyPlayer(); if (!p) return @"Emote diagnostics: join a match first";
+    static const char *keys[] = { "emote", "anim", "dance", "gest", "taunt", "trigger", "rpc", "play", NULL };
+    NSMutableString *s = [NSMutableString string]; NSMutableSet *seen = [NSMutableSet set];
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "MonoBehaviour", &arr);
+    for (long long i = 0; i < n && arr && s.length < 3500; i++) {
+        void *o = ArrAt(arr, i); if (!o || !UAlive(o)) continue;
+        for (void *k = gIL2.object_get_class(o); k && s.length < 3500; k = gIL2.class_get_parent(k)) {
+            NSValue *kv = [NSValue valueWithPointer:k]; if ([seen containsObject:kv]) break; [seen addObject:kv];
+            const char *cn = gIL2.class_get_name(k); if (!cn || !strcmp(cn, "MonoBehaviour") || !strcmp(cn, "Behaviour") || !strcmp(cn, "Component") || !strcmp(cn, "Object")) break;
+            void *it = NULL, *m; NSMutableString *ms = [NSMutableString string];
+            while ((m = gIL2.class_get_methods(k, &it))) {
+                const char *mn = gIL2.method_get_name(m); if (!mn) continue;
+                BOOL hit = NO; for (int j = 0; keys[j]; j++) if (strcasestr(mn, keys[j])) hit = YES;
+                if (hit) [ms appendFormat:@"%s%@, ", mn, DevSig(m)];
+            }
+            if (ms.length) [s appendFormat:@"%s: %@| ", cn, ms];
+        }
+    }
+    return s.length ? s : @"Emote diagnostics: no animation/emote/RPC-like methods found on your player's scripts";
 }
 static NSString *DevDiag(void) {
     if (gVer != 656 || !IL2Ready() || !IL2XReady()) return @"Dev diagnostics: 6.5.6 + reflection needed";
@@ -4460,6 +4487,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self action:@"Give stars now" pg:9 act:^{ [me setInfo:DevReward(1)]; }];
     [self action:@"Reward diagnostics" pg:9 act:^{ [me logStr:DevRewardDiag()]; [me setInfo:@"Reward diagnostics - see Log tab"]; }];
     [self header:@"NPCS" pg:9];
+    [self slider:@"Spawned NPC size (x)" pg:9 min:0.1f max:10.f def:1.f tmax:20.f log:YES act:^(float v) {
+        gDevMobScale = v; [me setInfo:[NSString stringWithFormat:@"NPCs spawn at x%.2f size", v]]; }];
     [self action:@"Spawn human (visible to others)" pg:9 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
     [self action:@"Spawn dog" pg:9 act:^{ [me setInfo:DevSpawnMob("dog", gDevCount)]; }];
     [self action:@"Spawn bunny" pg:9 act:^{ [me setInfo:DevSpawnMob("bunny", gDevCount)]; }];
@@ -4467,6 +4496,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
+    [self action:@"Emote RPC diagnostics" pg:9 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];
 }
 
 - (void)setThemeIndex:(int)idx {

@@ -1,3 +1,4 @@
+// v22.2: cash/health/ammo/jetpack/star/XP drops instantiate the pickup prefab from the game's pool list over PUN (visible to others); nitro/chest/everything stay local.
 // v22.1: Dev Panel uses InstantLocalBonuse(kind, pos) for drops, spiral spread, 8 drop kinds, alternate-numbering toggle, bunny spawn.
 // v22.0: Dev Panel tab (death drops via the game's bonuseManager, single-player NPC spawns, diagnostics).
 // v21.12: Infinite ammo and Anti-godmode removed (UpdateFiredFlag shot detection removed with it).
@@ -2589,6 +2590,7 @@ static void PlayerScaleTick(void) {
 #define BK_EVERYTHING (-1)
 static BOOL gDevRepeat; static int gDevLast = -99, gDevCount = 1; static CFAbsoluteTime gDevAt;
 static BOOL gDevLegacyNumbering;
+static const char *const *gDevLastKeys; static int gDevLastN; static NSString *gDevLastLabel = @"";   // v22.2: last networked drop (pool-name keywords)
 static NSMutableArray *gDevMobs;   // locally spawned NPCs: @[pointer, class]
 static int DevKindValue(int kind) {
     if (kind < 0) return -1;
@@ -2742,6 +2744,32 @@ static void *DevPunInstantiate(void) {
     }
     return NULL;
 }
+// ---- v22.2: bonus pickups via the game's own pool list + networked Instantiate (same technique as NPC spawns). bonuseManager's own methods
+//   only reliably network when YOU are the Photon Master Client, so calling them directly only showed the drop on your own screen.
+//   Instantiating the pickup PREFAB over PUN works from any client. ----
+static NSString *DevDropKind(const char *const *keys, int nk, int count) {
+    if (gVer != 656 || !IL2Ready()) return @"Dev Panel needs the 6.5.6 build";
+    void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    DevPoolE pools[64]; int np = DevPools(pools, 64); void *prefab = NULL; char pname[48] = {0};
+    for (int i = 0; i < np && !prefab; i++) for (int j = 0; j < nk && !prefab; j++)
+        if (pools[i].prefab && strcasestr(pools[i].name, keys[j])) { prefab = pools[i].prefab; strlcpy(pname, pools[i].name, sizeof pname); }
+    if (!prefab) return [NSString stringWithFormat:@"No matching pickup prefab in the pool list (%d entries) - Dev diagnostics", np];
+    count = MIN(MAX(count, 1), 50);
+    ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
+    V3 pp = GetPos(pt); Q4 rot = GetRot(pt); BOOL pv = DevHasPV(prefab); void *pun = pv ? DevPunInstantiate() : NULL;
+    int net = 0, loc = 0;
+    for (int i = 0; i < count; i++) {
+        void *go = NULL;
+        if (pun) {
+            int grp = 0; void *args[4] = { gIL2.string_new(pname), &pp, &rot, &grp }, *exc = NULL;
+            void *r = gIL2.runtime_invoke(pun, NULL, args, &exc); if (!exc && r && SafeObj(r)) go = r;
+            if (go) net++;
+        }
+        if (!go) { go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pp, &rot); if (go && SafeObj(go)) loc++; }
+    }
+    if (!net && !loc) return [NSString stringWithFormat:@"Spawn of '%s' failed", pname];
+    return [NSString stringWithFormat:@"Dropped %d x %s: %d networked%@, %d local-only (others won't see these)", net + loc, pname, net, pv ? @"" : @" (prefab has no PhotonView - can't be networked)", loc];
+}
 // key = "dog" / "bear" / "human": the pool entry whose name contains it. Spawns `count` NPCs a few metres in front of you.
 // If the prefab carries a PhotonView the game's networked Instantiate is tried first (others can then see it); otherwise it is a local-only copy.
 static NSString *DevSpawnMob(const char *key, int count) {
@@ -2818,10 +2846,10 @@ static NSString *DevDiag(void) {
     return s;
 }
 static void DevTick(void) {   // 0.1 s tick from Enforce: "keep dropping" toggle
-    if (!gDevRepeat || gDevLast == -99 || gVer != 656) return;
+    if (!gDevRepeat || (!gDevLastKeys && gDevLast == -99) || gVer != 656) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gDevAt < 1.0) return; gDevAt = now;
     if (!MyPlayer()) return;
-    DevDrop(gDevLast, gDevCount);
+    if (gDevLastKeys) DevDropKind(gDevLastKeys, gDevLastN, gDevCount); else DevDrop(gDevLast, gDevCount);
 }
 
 
@@ -4170,18 +4198,24 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self header:@"DROPS AT YOUR FEET" pg:9];
     [self slider:@"Amount per tap (x items)" pg:9 min:1.f max:25.f def:1.f tmax:100.f act:^(float v) {
         gDevCount = MIN(MAX((int)lroundf(v), 1), 100); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d, spread around you", gDevCount]]; }];
-    [self action:@"Drop cash" pg:9 act:^{ gDevLast = BK_MONEY; [me setInfo:DevDrop(BK_MONEY, gDevCount)]; }];
-    [self action:@"Drop health" pg:9 act:^{ gDevLast = BK_HEALTH; [me setInfo:DevDrop(BK_HEALTH, gDevCount)]; }];
-    [self action:@"Drop ammo" pg:9 act:^{ gDevLast = BK_AMMO; [me setInfo:DevDrop(BK_AMMO, gDevCount)]; }];
-    [self action:@"Drop jetpack" pg:9 act:^{ gDevLast = BK_JETPACK; [me setInfo:DevDrop(BK_JETPACK, gDevCount)]; }];
-    [self action:@"Drop star" pg:9 act:^{ gDevLast = BK_STAR; [me setInfo:DevDrop(BK_STAR, gDevCount)]; }];
-    [self action:@"Drop XP" pg:9 act:^{ gDevLast = BK_XP; [me setInfo:DevDrop(BK_XP, gDevCount)]; }];
-    [self action:@"Drop nitro" pg:9 act:^{ gDevLast = BK_NITRO; [me setInfo:DevDrop(BK_NITRO, gDevCount)]; }];
-    [self action:@"Drop chest" pg:9 act:^{ gDevLast = BK_CHEST; [me setInfo:DevDrop(BK_CHEST, gDevCount)]; }];
-    [self action:@"Drop everything (like dying)" pg:9 act:^{ gDevLast = BK_EVERYTHING; [me setInfo:DevDrop(BK_EVERYTHING, gDevCount)]; }];
+    static const char *kMoneyKeys[] = {"money","cash","coin"};
+    static const char *kHealthKeys[] = {"health","hp","medkit"};
+    static const char *kAmmoKeys[] = {"ammo","bullet"};
+    static const char *kJetKeys[] = {"jetpack","jet"};
+    static const char *kStarKeys[] = {"star"};
+    static const char *kXPKeys[] = {"xp","exp","experience"};
+    [self action:@"Drop cash" pg:9 act:^{ gDevLastKeys = kMoneyKeys; gDevLastN = 3; gDevLastLabel = @"cash"; [me setInfo:DevDropKind(kMoneyKeys, 3, gDevCount)]; }];
+    [self action:@"Drop health" pg:9 act:^{ gDevLastKeys = kHealthKeys; gDevLastN = 3; gDevLastLabel = @"health"; [me setInfo:DevDropKind(kHealthKeys, 3, gDevCount)]; }];
+    [self action:@"Drop ammo" pg:9 act:^{ gDevLastKeys = kAmmoKeys; gDevLastN = 2; gDevLastLabel = @"ammo"; [me setInfo:DevDropKind(kAmmoKeys, 2, gDevCount)]; }];
+    [self action:@"Drop jetpack" pg:9 act:^{ gDevLastKeys = kJetKeys; gDevLastN = 2; gDevLastLabel = @"jetpack"; [me setInfo:DevDropKind(kJetKeys, 2, gDevCount)]; }];
+    [self action:@"Drop star" pg:9 act:^{ gDevLastKeys = kStarKeys; gDevLastN = 1; gDevLastLabel = @"star"; [me setInfo:DevDropKind(kStarKeys, 1, gDevCount)]; }];
+    [self action:@"Drop XP" pg:9 act:^{ gDevLastKeys = kXPKeys; gDevLastN = 3; gDevLastLabel = @"XP"; [me setInfo:DevDropKind(kXPKeys, 3, gDevCount)]; }];
+    [self action:@"Drop nitro (local only)" pg:9 act:^{ gDevLastKeys = NULL; gDevLast = BK_NITRO; gDevLastLabel = @"nitro (local only)"; [me setInfo:DevDrop(BK_NITRO, gDevCount)]; }];
+    [self action:@"Drop chest (local only)" pg:9 act:^{ gDevLastKeys = NULL; gDevLast = BK_CHEST; gDevLastLabel = @"chest (local only)"; [me setInfo:DevDrop(BK_CHEST, gDevCount)]; }];
+    [self action:@"Drop everything (like dying, local only)" pg:9 act:^{ gDevLastKeys = NULL; gDevLast = BK_EVERYTHING; gDevLastLabel = @"everything (local only)"; [me setInfo:DevDrop(BK_EVERYTHING, gDevCount)]; }];
     [self check:@"Keep dropping the last choice every second" pg:9 on:NO act:^(BOOL on) {
         gDevRepeat = on; gDevAt = 0;
-        [me setInfo:on ? (gDevLast != -99 ? [NSString stringWithFormat:@"Repeating: %s", DevKindName(gDevLast)] : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
+        [me setInfo:on ? (gDevLastLabel.length ? [NSString stringWithFormat:@"Repeating: %@", gDevLastLabel] : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
     [self check:@"Use alternate item numbering (if the wrong item spawns)" pg:9 on:NO act:^(BOOL on) {
         gDevLegacyNumbering = on; [me setInfo:on ? @"Alternate numbering ON (bit-flag guess: 1/2/4/8/16/32/64/128)" : @"Numbering reset to sequential (0-7)"]; }];
     [self header:@"NPCS (SINGLE PLAYER)" pg:9];

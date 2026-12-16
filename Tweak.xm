@@ -1,3 +1,4 @@
+// v22.5: drops try the NON-local bonuseManager methods first (visible to other players) with a toggle; PhotonNetwork found by .NET reflection (type with an InstantiateInRoomOnly field).
 // v22.4: Dev Panel kinds follow the real flags enum (Boost/Armor/Respect/Item added); PhotonNetwork found by name via the PhotonView's image (no class enumeration).
 // v22.3: Dev Panel rewrite - enum values resolved BY NAME at runtime, drops verified + placed at your feet, star/XP via reward methods, PUN finder fixed.
 // v22.2: cash/health/ammo/jetpack/star/XP drops instantiate the pickup prefab from the game's pool list over PUN (visible to others); nitro/chest/everything stay local.
@@ -2576,7 +2577,8 @@ static void PlayerScaleTick(void) {
 // with System.Enum.Parse. Every drop is then VERIFIED (count of live BonuseItem objects before/after) and any new pickup is moved to your feet.
 static BOOL gDevRepeat; static int gDevCount = 1, gDevLastIdx = -99; static float gDevAmount = 100.f; static CFAbsoluteTime gDevAt;
 static NSMutableArray *gDevMobs;   // locally spawned NPCs: @[pointer, class]
-static int gDevGoodM = -1;         // index of the bonuseManager method that last produced a visible pickup
+static BOOL gDevNetDrops = YES;    // v22.5: prefer the non-local bonuseManager methods (other players can see those pickups)
+static void *gDevGoodMp; static int gDevGoodMode; static BOOL gDevGoodLocal; static const char *gDevGoodName;   // the method that last produced a pickup
 typedef struct { const char *label; const char *names[5]; } DevKind;
 static const DevKind kDK[] = {
     { "cash",    { "money", "cash", "coin", "coins", NULL } },
@@ -2715,29 +2717,69 @@ static V3 DevSpiral(V3 base, int i, int count) {   // golden-angle spiral around
     float ang = (float)i * 2.399963f, rad = count > 1 ? 0.4f + 0.25f * sqrtf((float)i) : 0.f;
     V3 p = { base.x + cosf(ang) * rad, base.y + 0.3f, base.z + sinf(ang) * rad }; return p;
 }
-// bonuseManager methods tried in order until one produces a pickup; the first that works is remembered
-static const char *kDevM[]  = { "InstantLocalBonuse", "InstantBonuse", "CreateBonuseType", "CreateBonuseType" };
-static const int   kDevPC[] = { 2, 6, 6, 6 };
-#define NDM 4
-static NSArray *DevArgs(int m, int ev, NSData *pd) {
-    switch (m) {
-        case 0: return @[@(ev), pd];
-        case 1: return @[@(ev), @NO, pd, @1, @0.3f, @YES];
-        case 2: return @[@(ev), @NO, pd, @1, @0.3f, @YES];
-        default: return @[@(ev), @NO, pd, @1, @0.3f, @NO];
+// v22.5: candidate drop methods are read from the live game: every overload of InstantBonuse / CreateBonuseType (network) and InstantLocalBonuse (local)
+// that has exactly one enum + one Vector3 parameter (plus any bool/int/float). Arguments are filled by parameter TYPE, so no overload count is assumed.
+typedef struct { void *m; int pc; BOOL local; const char *name; } DevBM;
+static BOOL DevIsClassNamed(void *ty, const char *nm) { void *k = DevClassFromType(ty); const char *n = k ? gIL2.class_get_name(k) : NULL; return n && !strcmp(n, nm); }
+static int DevBMCands(void *bm, BOOL networkFirst, DevBM *out, int max) {
+    static const char *netN[] = { "InstantBonuse", "CreateBonuseType", NULL };
+    static const char *locN[] = { "InstantLocalBonuse", NULL };
+    int c = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (!networkFirst && pass == 1) break;
+        BOOL local = networkFirst ? pass == 1 : YES; const char **names = local ? locN : netN;
+        for (int ni = 0; names[ni]; ni++) for (void *k = gIL2.object_get_class(bm); k; k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *m;
+            while (c < max && (m = gIL2.class_get_methods(k, &it))) {
+                const char *mn = gIL2.method_get_name(m); if (!mn || strcmp(mn, names[ni])) continue;
+                int pc = gIL2.method_get_param_count(m); if (pc < 2 || pc > 10) continue;
+                int nEnum = 0, nV3 = 0; BOOL ok = YES;
+                for (int i = 0; i < pc; i++) {
+                    void *pt = gX.method_get_param(m, (unsigned)i); int tt = pt ? gIL2.type_get_type(pt) : 0;
+                    if (tt == 17) { if (DevIsClassNamed(pt, "Vector3")) nV3++; else nEnum++; }
+                    else if (tt != 2 && tt != 8 && tt != 12) ok = NO;
+                }
+                if (!ok || nEnum != 1 || nV3 != 1) continue;
+                out[c].m = m; out[c].pc = pc; out[c].local = local; out[c].name = names[ni]; c++;
+            }
+        }
     }
+    return c;
+}
+// boolMode 0: first bool NO, later bools YES; boolMode 1: all bools NO. ints = 1, floats = 0.3
+static BOOL DevCallM(void *obj, const DevBM *b, int ev, V3 pos, int boolMode, NSString **why) {
+    void *args[16]; DevArg st[16]; memset(st, 0, sizeof st); int nb = 0;
+    for (int i = 0; i < b->pc && i < 16; i++) {
+        void *pt = gX.method_get_param(b->m, (unsigned)i); int tt = pt ? gIL2.type_get_type(pt) : 0;
+        if (tt == 2) { st[i].b = (nb++ == 0) ? 0 : (boolMode == 0 ? 1 : 0); args[i] = &st[i].b; }
+        else if (tt == 8) { st[i].i = 1; args[i] = &st[i].i; }
+        else if (tt == 12) { st[i].f = 0.3f; args[i] = &st[i].f; }
+        else if (DevIsClassNamed(pt, "Vector3")) { st[i].v = pos; args[i] = &st[i].v; }
+        else { st[i].i = ev; args[i] = &st[i].i; }
+    }
+    void *exc = NULL; gIL2.runtime_invoke(b->m, obj, args, &exc);
+    if (exc) {
+        void *gm = IL2MethodUp(gIL2.object_get_class(exc), "get_Message", 0), *e2 = NULL;
+        NSString *msg = gm ? ReadMStr(gIL2.runtime_invoke(gm, exc, NULL, &e2)) : nil;
+        if (why) *why = [NSString stringWithFormat:@"%s threw: %@", b->name, msg ?: @"unknown"]; return NO;
+    }
+    return YES;
 }
 static int DevTryMethods(void *bm, int ev, V3 pos, NSString **why, int *ran) {
-    NSData *pd = [NSData dataWithBytes:&pos length:sizeof pos];
-    int start = gDevGoodM >= 0 ? gDevGoodM : 0, end = gDevGoodM >= 0 ? gDevGoodM + 1 : NDM;
-    for (int m = start; m < end; m++) {
-        NSSet *before = DevBonusItems(); NSString *w = nil;
-        if (!DevCall(bm, kDevM[m], kDevPC[m], DevArgs(m, ev, pd), &w)) { *why = w; continue; }
-        (*ran)++;
-        int n = DevPlaceNew(before, pos);
-        if (n > 0) { gDevGoodM = m; return n; }
+    DevBM c[24]; int nc = DevBMCands(bm, gDevNetDrops, c, 24);
+    if (!nc) { *why = @"no usable bonuseManager drop method found - Dev diagnostics"; return 0; }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < nc; i++) for (int md = 0; md < 2; md++) {
+            if (pass == 0 && gDevGoodMp && (c[i].m != gDevGoodMp || md != gDevGoodMode)) continue;
+            NSSet *before = DevBonusItems(); NSString *w = nil;
+            if (!DevCallM(bm, &c[i], ev, pos, md, &w)) { *why = w; continue; }
+            (*ran)++;
+            int n = DevPlaceNew(before, pos);
+            if (n > 0) { gDevGoodMp = c[i].m; gDevGoodMode = md; gDevGoodLocal = c[i].local; gDevGoodName = c[i].name; return n; }
+        }
+        if (pass == 0 && !gDevGoodMp) break;   // nothing remembered: that pass already tried every candidate
+        gDevGoodMp = NULL;                     // the remembered one stopped working: probe everything again
     }
-    if (gDevGoodM >= 0) gDevGoodM = -1;   // the remembered method stopped producing pickups: probe all of them again next time
     return 0;
 }
 
@@ -2831,7 +2873,7 @@ static NSString *DevDropIdx(int idx, int count) {
         } else items += DevTryMethods(bm, ev, pos, &why, &ran);
     }
     const char *lab = idx < 0 ? "everything" : kDK[idx].label;
-    if (items) return [NSString stringWithFormat:@"Dropped %d x %s at your feet (%@%@)", items, lab, idx < 0 ? @"death drop" : @(kDevM[MAX(gDevGoodM, 0)]), mem ? [@", enum " stringByAppendingString:mem] : @""];
+    if (items) return [NSString stringWithFormat:@"Dropped %d x %s at your feet (%@%@)", items, lab, idx < 0 ? @"death drop" : [NSString stringWithFormat:@"%s%s", gDevGoodName ?: "?", gDevGoodLocal ? " - LOCAL, other players cannot see it" : " - network method"], mem ? [@", enum " stringByAppendingString:mem] : @""];
     if ((idx == DK_STAR || idx == DK_XP)) return DevReward(idx == DK_STAR ? 1 : 0);   // no pickup appeared: give it directly instead
     if (ran) return [NSString stringWithFormat:@"Game accepted the %s call %d time(s) but no pickup object appeared (applied instantly, or the map's cap for it is full) - Dev diagnostics", lab, ran];
     return [NSString stringWithFormat:@"Drop failed: %@", why ?: @"unknown"];
@@ -2887,16 +2929,49 @@ static BOOL DevHasPV(void *prefabGO) {
 // v22.3: v22.2 cached a FAILURE forever (static "tried") and only looked in two assemblies by name. Now: every assembly in the domain is scanned,
 // a failure is retried every 3 s, and the reason is kept in gDevPunWhy for Dev diagnostics.
 static void *gDevPun; static NSString *gDevPunWhy = @"not searched yet"; static CFAbsoluteTime gDevPunAt;
+// v22.5: PhotonNetwork is obfuscated in this build and classes cannot be listed, so go through .NET reflection instead:
+// PhotonView's System.Type -> Assembly -> GetTypes() -> the one type with an InstantiateInRoomOnly field and a static (string, Vector3, Quaternion, int) method.
+static void *DevPunSigMethod(void *k) {
+    static unsigned (*mflags)(void *, unsigned *); static BOOL ld;
+    if (!ld) { ld = YES; *(void **)&mflags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
+    void *it = NULL, *mm;
+    while ((mm = gIL2.class_get_methods(k, &it))) {
+        if (gIL2.method_get_param_count(mm) != 4) continue;
+        if (mflags) { unsigned ifl = 0; if (!(mflags(mm, &ifl) & 0x10)) continue; }   // static only
+        if (gIL2.type_get_type(gX.method_get_param(mm, 0)) == 14 && gIL2.type_get_type(gX.method_get_param(mm, 1)) == 17 &&
+            gIL2.type_get_type(gX.method_get_param(mm, 2)) == 17 && gIL2.type_get_type(gX.method_get_param(mm, 3)) == 8) return mm;
+    }
+    return NULL;
+}
+static void *DevPunByReflection(void *pv, NSString **why) {
+    if (!pv || !SafeObj(pv)) { *why = @"no live PhotonView to start from"; return NULL; }
+    void *k = gIL2.object_get_class(pv), *ty = gIL2.class_get_type(k), *to = ty ? gIL2.type_get_object(ty) : NULL;
+    if (!to) { *why = @"no System.Type for PhotonView"; return NULL; }
+    void *gA = IL2MethodUp(gIL2.object_get_class(to), "get_Assembly", 0), *asmO = gA ? Inv(gA, to, NULL) : NULL;
+    if (!asmO) { *why = @"Type.Assembly unavailable"; return NULL; }
+    void *gT = IL2MethodUp(gIL2.object_get_class(asmO), "GetTypes", 0), *arr = gT ? Inv(gT, asmO, NULL) : NULL;
+    long long n = 0; if (!arr || !SafeObj(arr) || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0 || n > 200000) { *why = @"Assembly.GetTypes() unavailable"; return NULL; }
+    for (long long i = 0; i < n; i++) {
+        void *tobj = ArrAt(arr, i), *tp = NULL; if (!tobj || !SafeRead((char *)tobj + 0x10, &tp, 8) || !tp) continue;
+        void *kk = DevClassFromType(tp); if (!kk) continue;
+        void *it = NULL, *fi; BOOL has = NO;
+        while ((fi = gIL2.class_get_fields(kk, &it))) { const char *fn = gIL2.field_get_name(fi); if (fn && !strcmp(fn, "InstantiateInRoomOnly")) { has = YES; break; } }
+        if (!has) continue;
+        void *mm = DevPunSigMethod(kk);
+        if (mm) { *why = [NSString stringWithFormat:@"found via reflection: class %s.%s (of %lld types)", gIL2.class_get_name(kk), gIL2.method_get_name(mm), n]; return mm; }
+    }
+    *why = [NSString stringWithFormat:@"scanned %lld types - none has InstantiateInRoomOnly + a 4-arg Instantiate", n]; return NULL;
+}
 static void *DevPunInstantiate(void) {
     if (gDevPun) return gDevPun;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gDevPunAt < 3.0) return NULL; gDevPunAt = now;
     if (!IL2XReady()) { gDevPunWhy = @"reflection exports missing"; return NULL; }
-    void *images[4]; int ni = 0;
+    void *images[4]; int ni = 0; void *pvObj = NULL;
     void *p = MyPlayer();
     if (p && gX.class_get_image) {   // image that contains PhotonView = image that contains PhotonNetwork
         void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "PhotonView", &arr);
         if (!n) n = CompsInChildren(GetTransform(p), "Assembly-CSharp-firstpass", "", "PhotonView", &arr);
-        void *pv = n ? ArrAt(arr, 0) : NULL;
+        void *pv = n ? ArrAt(arr, 0) : NULL; if (pv && SafeObj(pv)) pvObj = pv;
         if (pv && SafeObj(pv)) { void *im = gX.class_get_image(gIL2.object_get_class(pv)); if (im) images[ni++] = im; }
     }
     void *a = IL2Image("Assembly-CSharp-firstpass"); if (a) images[ni++] = a;
@@ -2917,7 +2992,10 @@ static void *DevPunInstantiate(void) {
             }
         }
     }
-    gDevPunWhy = [NSString stringWithFormat:@"class 'PhotonNetwork' not found in %d image(s) - this build renamed it; networked NPC spawns are not possible from here", ni];
+    if (!pvObj) { void *la = NULL; long long ln = LiveAll(&la); for (long long i = 0; i < ln && la && !pvObj; i++) { void *o = ArrAt(la, i); if (o && UAlive(o) && KindOf(o, "PhotonView")) pvObj = o; } }
+    NSString *rw = nil; void *rm = DevPunByReflection(pvObj, &rw);
+    if (rm) { gDevPun = rm; gDevPunWhy = rw; return rm; }
+    gDevPunWhy = [NSString stringWithFormat:@"class 'PhotonNetwork' not found by name in %d image(s); reflection: %@", ni, rw];
     return NULL;
 }
 // Spawns `count` NPCs a few metres in front of you. The pool entry whose name contains `key` is used.
@@ -2996,7 +3074,7 @@ static NSString *DevDiag(void) {
     void *ek = DevBonusEnum();
     [s appendFormat:@" | bonus enum: %s", ek ? gIL2.class_get_name(ek) : "NOT RESOLVED"];
     if (ek) { [s appendString:@" members: "]; for (NSString *n in DevEnumNames(ek)) { int v = 0; if (DevEnumParse(ek, n, &v)) [s appendFormat:@"%@=%d, ", n, v]; else [s appendFormat:@"%@=?, ", n]; } }
-    [s appendFormat:@"| working drop method: %s | live BonuseItems: %lu", gDevGoodM >= 0 ? kDevM[gDevGoodM] : "none yet", (unsigned long)DevBonusItems().count];
+    [s appendFormat:@"| working drop method: %s | live BonuseItems: %lu", gDevGoodMp ? gDevGoodName : "none yet", (unsigned long)DevBonusItems().count];
     if (bm) {
         void *k = gIL2.object_get_class(bm), *it = NULL, *m;
         [s appendString:@" | methods: "];
@@ -4375,6 +4453,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self check:@"Keep dropping the last choice every second" pg:9 on:NO act:^(BOOL on) {
         gDevRepeat = on; gDevAt = 0;
         [me setInfo:on ? (gDevLastIdx != -99 ? @"Repeating the last drop" : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
+    [self check:@"Drops visible to other players (network methods first)" pg:9 on:YES act:^(BOOL on) {
+        gDevNetDrops = on; gDevGoodMp = NULL; [me setInfo:on ? @"Network drop methods first (falls back to local if they do nothing)" : @"Local-only drops (only you see them)"]; }];
     [self header:@"REWARDS (DIRECT)" pg:9];
     [self action:@"Give XP now" pg:9 act:^{ [me setInfo:DevReward(0)]; }];
     [self action:@"Give stars now" pg:9 act:^{ [me setInfo:DevReward(1)]; }];

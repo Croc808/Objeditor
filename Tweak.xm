@@ -1,3 +1,4 @@
+// v22.11: visual vehicle spawner grid (tap a car picture to spawn it); garage cars tried under four folder spellings; icons copied via render texture.
 // v22.10: vehicle spawner (Resources cars/* and privatecars/*, Photon-spawned when the prefab has a PhotonView, else local; optional get-in).
 // v22.9: networked-prefab finder (mobtypes/* and enemies/* tested for a PhotonView), 'Spawn dog/bunny (tries network)' with local fallback, Scan + cycle buttons.
 // v22.8: NPC buttons say 'only you see it' (dog/bunny cannot be networked); Pixelmon trigger lifts maxCountPixelmonOnScene; diag no longer misprints list fields; 'bring all existing Pixelmon' button.
@@ -3148,36 +3149,92 @@ static const char *kVeh[] = {
     "privatecars/_car_dodje_chelendjerrace", "privatecars/_car_tank_leopardfree", "privatecars/_carescaladecadillacrace", "privatecars/_carsedanrace",
     "privatecars/_cartankfree", "privatecars/_cartankt70free", "privatecars/_santacarrace",
     "privatecars/titanic_01", "privatecars/titanic_02", "privatecars/titanic_03", "privatecars/titanic_04", NULL };
-static NSMutableArray *gVehList; static int gVehSel;   // entries: @[path, @(hasPhotonView)]
+static NSMutableArray *gVehList; static BOOL gVehBuilt;   // entries: @[path, @(hasPhotonView), usedLoadPath or NSNull]
+static NSMutableDictionary *gVehIcons;                    // name -> UIImage or NSNull
+static void OEVehMenuToggle(void);                         // defined after the OEPanel implementation
+static void *DevVehLoad(const char *path, NSString **used) {
+    NSString *p = @(path); NSArray *variants;
+    if ([p hasPrefix:@"privatecars/"]) {
+        NSString *n = [p substringFromIndex:12];
+        variants = @[p, [@"PrivateCars/" stringByAppendingString:n], [@"Cars/PrivateCars/" stringByAppendingString:n], [@"cars/privatecars/" stringByAppendingString:n]];
+    } else variants = @[p];
+    for (NSString *v in variants) { void *o = DevResLoad(v.UTF8String); if (o && SafeObj(o)) { if (used) *used = v; return o; } }
+    return NULL;
+}
 static void DevVehBuild(void) {
-    if (gVehList.count || !IL2Ready()) return;
-    gVehList = [NSMutableArray array];
+    if (gVehBuilt || !IL2Ready()) return;
+    gVehBuilt = YES; gVehList = [NSMutableArray array];
     for (int i = 0; kVeh[i]; i++) {
-        void *o = DevResLoad(kVeh[i]); if (!o || !SafeObj(o)) continue;
-        [gVehList addObject:@[@(kVeh[i]), @(DevHasPV(o))]];
+        NSString *used = nil; void *o = DevVehLoad(kVeh[i], &used);
+        [gVehList addObject:@[@(kVeh[i]), @(o ? DevHasPV(o) : NO), o ? (id)used : (id)NSNull.null]];
     }
 }
-static NSString *DevVehLabel(void) {
-    DevVehBuild(); if (!gVehList.count) return @"No vehicle prefabs could be loaded";
-    NSArray *e = gVehList[gVehSel % gVehList.count];
-    return [NSString stringWithFormat:@"Vehicle %d/%lu: %@ [%@]", gVehSel % (int)gVehList.count + 1, (unsigned long)gVehList.count, e[0], [e[1] boolValue] ? @"networked" : @"local only"];
-}
-static void DevVehStep(int d) {
-    DevVehBuild(); if (!gVehList.count) return;
-    int n = (int)gVehList.count; gVehSel = ((gVehSel + d) % n + n) % n;
-}
 static NSString *DevVehScan(void) {
-    gVehList = nil; DevVehBuild();
-    int pv = 0; NSMutableString *no = [NSMutableString string];
-    for (NSArray *e in gVehList) { if ([e[1] boolValue]) pv++; else [no appendFormat:@"%@, ", e[0]]; }
-    return [NSString stringWithFormat:@"Loaded %lu of %d vehicle prefabs | with PhotonView (networked): %d | WITHOUT (local only): %@",
-            (unsigned long)gVehList.count, (int)(sizeof kVeh / sizeof *kVeh) - 1, pv, no.length ? no : @"none"];
+    gVehBuilt = NO; gVehList = nil; DevVehBuild();
+    int ok = 0, pv = 0; NSMutableString *no = [NSMutableString string], *via = [NSMutableString string];
+    for (NSArray *e in gVehList) {
+        if (e[2] == NSNull.null) { [no appendFormat:@"%@, ", e[0]]; continue; }
+        ok++; if ([e[1] boolValue]) pv++;
+        if (![e[2] isEqualToString:e[0]] && via.length < 120) [via appendFormat:@"%@, ", e[2]];
+    }
+    return [NSString stringWithFormat:@"Loadable: %d of %lu | networked (PhotonView): %d | loaded via other spelling: %@ | NOT loadable: %@",
+            ok, (unsigned long)gVehList.count, pv, via.length ? via : @"none", no.length ? no : @"none"];
 }
-static NSString *DevVehSpawn(BOOL getIn) {
+// ---- icon: draw the game's own picture into a 128x128 render texture, read it back, encode PNG ----
+static void *DevBlitM(void) {
+    static void *m; static BOOL tried; if (tried) return m; tried = YES;
+    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+    void *k = img ? gIL2.class_from_name(img, "UnityEngine", "Graphics") : NULL, *it = NULL, *mm;
+    while (k && IL2XReady() && (mm = gIL2.class_get_methods(k, &it))) {
+        const char *n = gIL2.method_get_name(mm); if (!n || strcmp(n, "Blit") || gIL2.method_get_param_count(mm) != 2) continue;
+        void *pk = DevClassFromType(gX.method_get_param(mm, 1)); const char *pn = pk ? gIL2.class_get_name(pk) : NULL;
+        if (pn && !strcmp(pn, "RenderTexture")) { m = mm; break; }
+    }
+    return m;
+}
+static UIImage *DevTexImage(void *tex) {
+    if (!tex || !IL2XReady()) return nil;
+    NSString *cn = ObjClassName(tex);
+    if ([cn isEqualToString:@"Sprite"]) { tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), tex, NULL); if (!tex) return nil; cn = ObjClassName(tex); }
+    if (![cn isEqualToString:@"Texture2D"]) return nil;
+    static void *(*objNew)(void *); static BOOL ld; if (!ld) { ld = YES; *(void **)&objNew = dlsym(RTLD_DEFAULT, "il2cpp_object_new"); }
+    void *blit = DevBlitM(), *getTmp = MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "GetTemporary", 3);
+    void *relTmp = MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "ReleaseTemporary", 1), *setAct = MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "set_active", 1);
+    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+    void *t2k = img ? gIL2.class_from_name(img, "UnityEngine", "Texture2D") : NULL;
+    void *ctor = t2k ? IL2FindMethod(t2k, ".ctor", 2) : NULL, *readM = t2k ? IL2FindMethod(t2k, "ReadPixels", 3) : NULL, *encM = t2k ? IL2FindMethod(t2k, "EncodeToPNG", 0) : NULL;
+    if (!blit || !getTmp || !relTmp || !setAct || !objNew || !ctor || !readM || !encM) return nil;
+    int W = 128, H = 128, depth = 0; void *ga[3] = { &W, &H, &depth };
+    void *rt = Inv(getTmp, NULL, ga); if (!rt) return nil;
+    void *ba[2] = { tex, rt }; Inv(blit, NULL, ba);
+    void *sa[1] = { rt }; Inv(setAct, NULL, sa);
+    UIImage *out = nil; void *t2 = objNew(t2k); int w2 = W, h2 = H; void *ca[2] = { &w2, &h2 }, *exc = NULL;
+    if (t2) gIL2.runtime_invoke(ctor, t2, ca, &exc);
+    if (t2 && !exc) {
+        struct { float x, y, w, h; } rc = { 0, 0, (float)W, (float)H }; int z = 0; void *ra[3] = { &rc, &z, &z };
+        Inv(readM, t2, ra);
+        void *bytes = Inv(encM, t2, NULL); long long n = 0;
+        if (bytes && SafeRead((char *)bytes + 0x18, &n, 8) && n > 16 && n < 4000000)
+            out = [UIImage imageWithData:[NSData dataWithBytes:(char *)bytes + 0x20 length:(NSUInteger)n]];
+    }
+    void *na[1] = { NULL }; Inv(setAct, NULL, na);
+    void *rr[1] = { rt }; Inv(relTmp, NULL, rr);
+    if (t2) ObjDestroy(t2);
+    return out;
+}
+static UIImage *DevVehIcon(NSString *vpath) {
+    NSString *name = vpath.lastPathComponent;
+    for (NSString *p in @[[@"shopcars/" stringByAppendingString:name], [@"cars/lobbycars/" stringByAppendingString:name]]) {
+        void *o = DevResLoad(p.UTF8String); if (!o || !SafeObj(o)) continue;
+        UIImage *im = DevTexImage(o); if (im) return im;
+    }
+    return nil;
+}
+static NSString *DevVehSpawnEntry(NSArray *e, BOOL getIn) {
     if (gVer != 656 || !IL2Ready()) return @"Vehicles need the 6.5.6 build";
     void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
-    DevVehBuild(); if (!gVehList.count) return @"No vehicle prefabs could be loaded";
-    NSArray *e = gVehList[gVehSel % gVehList.count]; const char *path = [e[0] UTF8String]; BOOL hasPV = [e[1] boolValue];
+    if (e[2] == NSNull.null) return [NSString stringWithFormat:@"%@ is not in the game's loadable files (it is probably download-only)", e[0]];
+    const char *path = [e[2] UTF8String]; BOOL hasPV = [e[1] boolValue];
     void *prefab = DevResLoad(path); if (!prefab || !SafeObj(prefab)) return [NSString stringWithFormat:@"'%s' could not be loaded", path];
     V3 pp = GetPos(pt); Q4 rot = GetRot(pt);
     V3 f = { 2 * (rot.x * rot.z + rot.w * rot.y), 0, 1 - 2 * (rot.x * rot.x + rot.y * rot.y) };
@@ -3190,16 +3247,15 @@ static NSString *DevVehSpawn(BOOL getIn) {
         if (pun) {
             int grp = 0; void *args[4] = { gIL2.string_new(path), &pos, &rot, &grp }, *exc = NULL;
             void *r = gIL2.runtime_invoke(pun, NULL, args, &exc);
-            if (!exc && r && SafeObj(r)) { go = r; net = YES; }
-            else why = @"Photon refused it";
+            if (!exc && r && SafeObj(r)) { go = r; net = YES; } else why = @"Photon refused it";
         } else why = [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
     } else why = @"no PhotonView";
-    if (!go) {   // fallback: local copy
+    if (!go) {
         ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
         go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
         if (!go || !SafeObj(go)) return [NSString stringWithFormat:@"Spawn of '%s' failed (%@)", path, why];
     }
-    if (getIn && gGetInCarAddr) {   // sit in it once its scripts have started
+    if (getIn && gGetInCarAddr) {
         void *goc = go;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             void *pl = MyPlayer(); if (!pl || !UAlive(goc)) return;
@@ -3209,8 +3265,8 @@ static NSString *DevVehSpawn(BOOL getIn) {
             ((void (*)(void *, void *))G(gGetInCarAddr))(pl, NULL);
         });
     }
-    return net ? [NSString stringWithFormat:@"Spawned %s over Photon - drivable and visible to others%@", path, getIn ? @" (getting in...)" : @""]
-               : [NSString stringWithFormat:@"Spawned %s LOCAL ONLY (%@)%@", path, why, getIn ? @" (getting in...)" : @""];
+    return net ? [NSString stringWithFormat:@"Spawned %@ - networked, drivable%@", e[0], getIn ? @" (getting in...)" : @""]
+               : [NSString stringWithFormat:@"Spawned %@ LOCAL ONLY (%@)%@", e[0], why, getIn ? @" (getting in...)" : @""];
 }
 // ===== v22.7 PIXELMON =====
 static const char *kPx[] = { "busalbaur", "butaz", "buttlyfer", "chadenmarr", "eve", "pachiku", "pedige", "squitrel", "swokpole", "tarata" };
@@ -4790,9 +4846,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
         [self action:[NSString stringWithFormat:@"Pixelmon: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirect(idx, gDevCount)]; }];
     }
     [self header:@"VEHICLES" pg:9];
-    [self stepper:@"Vehicle - / +" pg:9 minus:^{ DevVehStep(-1); [me setInfo:DevVehLabel()]; } plus:^{ DevVehStep(1); [me setInfo:DevVehLabel()]; }];
-    [self action:@"Spawn selected vehicle" pg:9 act:^{ [me setInfo:DevVehSpawn(NO)]; }];
-    [self action:@"Spawn selected vehicle and get in" pg:9 act:^{ [me setInfo:DevVehSpawn(YES)]; }];
+    [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
     [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
@@ -5502,6 +5556,118 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     BoxSet(gCollider, "UnityEngine.BoxCollider::INTERNAL_set_center", c);
 }
 @end
+
+// ===== v22.11 VEHICLE GRID MENU =====
+@interface OEVehGrid : UIView <UITextFieldDelegate>
++ (instancetype)shared;
+- (void)toggle;
+@end
+@implementation OEVehGrid {
+    UIScrollView *_sv; UITextField *_search; UILabel *_status, *_title; NSMutableArray *_tiles, *_queue; BOOL _getIn, _pumping; int _tab;
+    OEBtn *_tabB[3]; OEBtn *_inBtn; UIView *_head; OEBtn *_closeB;
+}
++ (instancetype)shared {
+    static OEVehGrid *m; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        CGRect b = gWin.bounds; CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height);
+        CGFloat pw = MIN(W * 0.62, 600), ph = MIN(H * 0.9, 430);
+        m = [[OEVehGrid alloc] initWithFrame:CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph)];
+    });
+    return m;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if (!(self = [super initWithFrame:f])) return nil;
+    __unsafe_unretained OEVehGrid *me = self; CGFloat W = f.size.width, H = f.size.height;
+    self.layer.cornerRadius = 18; self.layer.borderWidth = 1; self.clipsToBounds = YES; self.layer.zPosition = 1100;
+    _tiles = [NSMutableArray array]; _queue = [NSMutableArray array];
+    if (!gVehIcons) gVehIcons = [NSMutableDictionary dictionary];
+    _head = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 38)]; [self addSubview:_head];
+    [_head addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    _title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, W - 70, 38)]; _title.text = @"Vehicle Spawner"; _title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy]; [_head addSubview:_title];
+    _closeB = [OEBtn buttonWithType:UIButtonTypeCustom]; _closeB.frame = CGRectMake(W - 38, 5, 28, 28); _closeB.layer.cornerRadius = 14;
+    [_closeB setTitle:@"×" forState:UIControlStateNormal]; _closeB.titleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    _closeB.act = ^{ [me toggle]; }; [_closeB addTarget:_closeB action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [_head addSubview:_closeB];
+    NSArray *tn = @[@"All", @"Public", @"Garage"]; CGFloat tw = 66;
+    for (int i = 0; i < 3; i++) {
+        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(10 + i * (tw + 6), 42, tw, 28); b.layer.cornerRadius = 10;
+        [b setTitle:tn[i] forState:UIControlStateNormal]; b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        int idx = i; b.act = ^{ me->_tab = idx; [me reload]; }; [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:b]; _tabB[i] = b;
+    }
+    _inBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; _inBtn.frame = CGRectMake(W - 150, 42, 140, 28); _inBtn.layer.cornerRadius = 10;
+    [_inBtn setTitle:@"Get in: OFF" forState:UIControlStateNormal]; _inBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    _inBtn.act = ^{ me->_getIn = !me->_getIn; [me->_inBtn setTitle:me->_getIn ? @"Get in: ON" : @"Get in: OFF" forState:UIControlStateNormal]; [me restyle]; };
+    [_inBtn addTarget:_inBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [self addSubview:_inBtn];
+    _search = [[UITextField alloc] initWithFrame:CGRectMake(10, 76, W - 20, 30)]; _search.placeholder = @"Search"; _search.font = [UIFont systemFontOfSize:13];
+    _search.layer.cornerRadius = 10; _search.layer.borderWidth = 1; _search.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)]; _search.leftViewMode = UITextFieldViewModeAlways;
+    _search.autocorrectionType = UITextAutocorrectionTypeNo; _search.autocapitalizationType = UITextAutocapitalizationTypeNone; _search.returnKeyType = UIReturnKeyDone; _search.delegate = self;
+    [_search addTarget:self action:@selector(reload) forControlEvents:UIControlEventEditingChanged]; [self addSubview:_search];
+    _sv = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 112, W, H - 112 - 44)]; _sv.alwaysBounceVertical = YES; [self addSubview:_sv];
+    _status = [[UILabel alloc] initWithFrame:CGRectMake(12, H - 42, W - 24, 38)]; _status.numberOfLines = 2; _status.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; [self addSubview:_status];
+    [self restyle]; return self;
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)t { [t resignFirstResponder]; return YES; }
+- (void)drag:(UIPanGestureRecognizer *)g {
+    CGPoint p = [g translationInView:self.superview]; self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y); [g setTranslation:CGPointZero inView:self.superview];
+}
+- (void)restyle {
+    self.backgroundColor = cBg(); self.layer.borderColor = [cTxt() colorWithAlphaComponent:0.25].CGColor; _head.backgroundColor = cSide();
+    _title.textColor = ContrastOn(cBg()); _closeB.backgroundColor = [cTxt() colorWithAlphaComponent:0.15]; [_closeB setTitleColor:cTxt() forState:UIControlStateNormal];
+    for (int i = 0; i < 3; i++) { BOOL on = i == _tab; _tabB[i].backgroundColor = on ? cAccent() : cBox(); [_tabB[i] setTitleColor:on ? ContrastOn(cAccent()) : cTxt() forState:UIControlStateNormal]; }
+    _inBtn.backgroundColor = _getIn ? cAccent() : cBox(); [_inBtn setTitleColor:_getIn ? ContrastOn(cAccent()) : cTxt() forState:UIControlStateNormal];
+    _search.backgroundColor = cBox(); _search.textColor = ContrastOn(cBg()); _search.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor;
+    _status.textColor = cTxt();
+}
+- (void)reload {
+    [self restyle];
+    for (NSDictionary *t in _tiles) [t[@"b"] removeFromSuperview];
+    [_tiles removeAllObjects]; [_queue removeAllObjects];
+    DevVehBuild();
+    if (!gVehList.count) { _status.text = @"Vehicle list is empty - join a match first"; return; }
+    NSString *q = _search.text.lowercaseString; int cols = 5; CGFloat gap = 6, tw = (_sv.bounds.size.width - gap * (cols + 1)) / cols, th = tw + 18, y = gap; int n = 0;
+    __unsafe_unretained OEVehGrid *me = self;
+    for (NSArray *e in gVehList) {
+        NSString *path = e[0];
+        if (_tab == 1 && ![path hasPrefix:@"cars/"]) continue;
+        if (_tab == 2 && ![path hasPrefix:@"privatecars/"]) continue;
+        if (q.length && ![path.lowercaseString containsString:q]) continue;
+        int col = n % cols, row = n / cols; n++;
+        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(gap + col * (tw + gap), gap + row * (th + gap), tw, th);
+        b.layer.cornerRadius = 10; b.backgroundColor = cBox(); b.layer.borderWidth = 1; b.layer.borderColor = [cTxt() colorWithAlphaComponent:0.12].CGColor;
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(4, 4, tw - 8, tw - 8)]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.userInteractionEnabled = NO; [b addSubview:iv];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(2, tw - 2, tw - 4, 16)]; l.text = path.lastPathComponent; l.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold];
+        l.textAlignment = NSTextAlignmentCenter; l.textColor = cTxt(); l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; l.userInteractionEnabled = NO; [b addSubview:l];
+        if (e[2] == NSNull.null) b.alpha = 0.35;
+        b.act = ^{ me->_status.text = DevVehSpawnEntry(e, me->_getIn); };
+        [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [_sv addSubview:b];
+        id cached = gVehIcons[path.lastPathComponent];
+        if ([cached isKindOfClass:UIImage.class]) iv.image = cached;
+        else if (!cached) [_queue addObject:@{ @"iv": iv, @"name": path.lastPathComponent, @"path": path }];
+        [_tiles addObject:@{ @"b": b }]; y = gap + (row + 1) * (th + gap);
+    }
+    _sv.contentSize = CGSizeMake(_sv.bounds.size.width, y + 6);
+    int missing = 0; for (NSArray *e in gVehList) if (e[2] == NSNull.null) missing++;
+    _status.text = [NSString stringWithFormat:@"%d shown | %lu of %lu vehicles are loadable%@ | tap a picture to spawn", n, gVehList.count - missing, (unsigned long)gVehList.count, missing ? @" (greyed = download-only)" : @""];
+    [self pump];
+}
+- (void)pump { if (_pumping) return; _pumping = YES; [self pumpStep]; }
+- (void)pumpStep {
+    if (!self.superview || !_queue.count) { _pumping = NO; return; }
+    for (int i = 0; i < 2 && _queue.count; i++) {
+        NSDictionary *t = _queue.firstObject; [_queue removeObjectAtIndex:0];
+        NSString *name = t[@"name"]; id cached = gVehIcons[name]; UIImage *im = [cached isKindOfClass:UIImage.class] ? cached : nil;
+        if (!cached) { im = DevVehIcon(t[@"path"]); gVehIcons[name] = im ?: (id)NSNull.null; }
+        if (im) ((UIImageView *)t[@"iv"]).image = im;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self pumpStep]; });
+}
+- (void)toggle {
+    if (self.superview) { [self endEditing:YES]; [self removeFromSuperview]; return; }
+    [gWin addSubview:self]; [self reload];
+}
+@end
+static void OEVehMenuToggle(void) { [[OEVehGrid shared] toggle]; }
 
 @interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end
 @implementation OEOpener

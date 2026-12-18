@@ -1,3 +1,4 @@
+// v22.9: networked-prefab finder (mobtypes/* and enemies/* tested for a PhotonView), 'Spawn dog/bunny (tries network)' with local fallback, Scan + cycle buttons.
 // v22.8: NPC buttons say 'only you see it' (dog/bunny cannot be networked); Pixelmon trigger lifts maxCountPixelmonOnScene; diag no longer misprints list fields; 'bring all existing Pixelmon' button.
 // v22.7: Pixelmon spawns (game trigger + per-species direct), dog uses the Resources copy when it has a PhotonView, Dog/bunny network check.
 // v22.6: spawned-NPC size slider (applied to the spawned object, networked or local); Emote RPC diagnostics (lists the player's animation/emote/RPC-like methods).
@@ -3068,6 +3069,65 @@ static NSString *DevClearMobs(void) {
     [gDevMobs removeAllObjects];
     return [NSString stringWithFormat:@"Removed %d NPC(s) you spawned (networked ones are not touched)", n];
 }
+// ===== v22.9 NETWORKED PREFAB FINDER =====
+static const char *kNetCand[] = {
+    "mobtypes/dog", "mobtypes/bunny", "enemies/enemydog", "enemies/enemyhuman",
+    "mobtypes/beachguysciv", "mobtypes/beachguysciv 1", "mobtypes/beachguyspas2", "mobtypes/casualciv", "mobtypes/casualciv1", "mobtypes/casualciv2",
+    "mobtypes/chineeseciv", "mobtypes/chineeseciv 1", "mobtypes/chineeseciv 2", "mobtypes/citypas 1", "mobtypes/citypas 2", "mobtypes/citypas 3",
+    "mobtypes/crazysanta 1", "mobtypes/crazysanta 2", "mobtypes/crazysanta 3", "mobtypes/crazysantazombie 1",
+    "mobtypes/firemanpol 1", "mobtypes/firemanpol 2", "mobtypes/italianpas 1", "mobtypes/italianpas 2", "mobtypes/italianpas 3",
+    "mobtypes/latinospas 1", "mobtypes/latinospas 2", "mobtypes/latinospas 3", "mobtypes/mexican 1", "mobtypes/mexican 2", "mobtypes/mexican 3",
+    "mobtypes/militaryagr 2", "mobtypes/militaryagr 3", "mobtypes/militaryagr 4", "mobtypes/militaryagr 5", "mobtypes/militarypas 1",
+    "mobtypes/nycasualciv 1", "mobtypes/nycasualciv 2", "mobtypes/nycasualciv 3", "mobtypes/piratsagr 3", "mobtypes/piratspas 1", "mobtypes/piratspol 2",
+    "mobtypes/police 1", "mobtypes/police 2", "mobtypes/russianagr 1", "mobtypes/russianagr 2", "mobtypes/russianagr 3",
+    "mobtypes/seamanciv", "mobtypes/seamanciv 1", "mobtypes/seamanciv 2", "mobtypes/sportsmenciv", "mobtypes/sportsmenpas 1", "mobtypes/sportsmenpas 2",
+    "mobtypes/yakuzapas 1", "mobtypes/yakuzapas 2", "mobtypes/yakuzapas 3", "mobtypes/zombieagr 1", "mobtypes/zombieagr 2", "mobtypes/zombieagr 3",
+    "mobtypes/zombieagr 4", "mobtypes/zombiemexicans", NULL };
+static NSMutableArray *gNetFound; static int gNetNext;
+static NSString *DevNetScan(void) {
+    if (gVer != 656 || !IL2Ready()) return @"Scan needs the 6.5.6 build";
+    if (!gNetFound) gNetFound = [NSMutableArray array];
+    [gNetFound removeAllObjects]; gNetNext = 0;
+    int total = 0, loaded = 0; NSMutableString *with = [NSMutableString string], *without = [NSMutableString string];
+    for (int i = 0; kNetCand[i]; i++) {
+        total++; void *o = DevResLoad(kNetCand[i]); if (!o || !SafeObj(o)) continue; loaded++;
+        if (DevHasPV(o)) { [gNetFound addObject:@(kNetCand[i])]; [with appendFormat:@"%s, ", kNetCand[i]]; }
+        else if (i < 4) [without appendFormat:@"%s, ", kNetCand[i]];
+    }
+    return [NSString stringWithFormat:@"Loaded %d of %d candidates | WITH PhotonView (can be shown to others): %@ | key prefabs WITHOUT: %@",
+            loaded, total, with.length ? with : @"none", without.length ? without : @"-"];
+}
+static NSString *DevNetSpawn(const char *path, int count) {
+    if (gVer != 656 || !IL2Ready()) return @"Needs the 6.5.6 build";
+    void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    void *prefab = DevResLoad(path); if (!prefab || !SafeObj(prefab)) return [NSString stringWithFormat:@"'%s' not found in Resources", path];
+    if (!DevHasPV(prefab)) return [NSString stringWithFormat:@"'%s' has no PhotonView - Photon cannot show it to other players", path];
+    void *pun = DevPunInstantiate(); if (!pun) return [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
+    count = MIN(MAX(count, 1), 20);
+    V3 pp = GetPos(pt); Q4 rot = GetRot(pt);
+    V3 f = { 2 * (rot.x * rot.z + rot.w * rot.y), 0, 1 - 2 * (rot.x * rot.x + rot.y * rot.y) };
+    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) { f.x = 0; f.z = 1; fl = 1; }
+    f.x /= fl; f.z /= fl; V3 side = { f.z, 0, -f.x };
+    int net = 0; NSString *err = nil;
+    for (int i = 0; i < count; i++) {
+        float lat = (i - (count - 1) * 0.5f) * 1.6f;
+        V3 pos = { pp.x + f.x * 3.f + side.x * lat, pp.y + 0.5f, pp.z + f.z * 3.f + side.z * lat };
+        int grp = 0; void *args[4] = { gIL2.string_new(path), &pos, &rot, &grp }, *exc = NULL;
+        void *r = gIL2.runtime_invoke(pun, NULL, args, &exc);
+        if (exc) { void *gm = IL2MethodUp(gIL2.object_get_class(exc), "get_Message", 0), *e2 = NULL; err = gm ? ReadMStr(gIL2.runtime_invoke(gm, exc, NULL, &e2)) : @"exception"; continue; }
+        if (r && SafeObj(r)) {
+            net++;
+            if (fabsf(gDevMobScale - 1.f) > 0.001f) { void *gt = GOTransform(r); if (gt) { V3 s0 = GetScale(gt); V3 s1 = { s0.x * gDevMobScale, s0.y * gDevMobScale, s0.z * gDevMobScale }; SetScale(gt, s1); } }
+        }
+    }
+    if (!net) return [NSString stringWithFormat:@"Photon refused '%s'%@", path, err ? [@": " stringByAppendingString:err] : @""];
+    return [NSString stringWithFormat:@"Spawned %d x %s over Photon - other players should see it (the size slider only changes your own view)", net, path];
+}
+static NSString *DevNetNext(void) {
+    if (!gNetFound.count) { NSString *r = DevNetScan(); if (!gNetFound.count) return [@"Nothing to spawn. " stringByAppendingString:r]; }
+    NSString *path = gNetFound[gNetNext % gNetFound.count]; gNetNext++;
+    return DevNetSpawn(path.UTF8String, gDevCount);
+}
 // ===== v22.7 PIXELMON =====
 static const char *kPx[] = { "busalbaur", "butaz", "buttlyfer", "chadenmarr", "eve", "pachiku", "pedige", "squitrel", "swokpole", "tarata" };
 #define NPX 10
@@ -4631,8 +4691,10 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self slider:@"Spawned NPC size (x)" pg:9 min:0.1f max:10.f def:1.f tmax:20.f log:YES act:^(float v) {
         gDevMobScale = v; [me setInfo:[NSString stringWithFormat:@"NPCs spawn at x%.2f size", v]]; }];
     [self action:@"Spawn human (visible to others)" pg:9 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
-    [self action:@"Spawn dog (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("dog", gDevCount)]; }];
-    [self action:@"Spawn bunny (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("bunny", gDevCount)]; }];
+    [self action:@"Spawn dog (tries network)" pg:9 act:^{ NSString *r = DevNetSpawn("mobtypes/dog", gDevCount); if ([r hasPrefix:@"'"] || [r hasPrefix:@"Photon refused"] || [r hasPrefix:@"PUN"]) r = [r stringByAppendingString:@" | local copy: "]; [me setInfo:[r containsString:@"local copy"] ? [r stringByAppendingString:DevSpawnMob("dog", gDevCount)] : r]; }];
+    [self action:@"Spawn bunny (tries network)" pg:9 act:^{ NSString *r = DevNetSpawn("mobtypes/bunny", gDevCount); if ([r hasPrefix:@"'"] || [r hasPrefix:@"Photon refused"] || [r hasPrefix:@"PUN"]) r = [r stringByAppendingString:@" | local copy: "]; [me setInfo:[r containsString:@"local copy"] ? [r stringByAppendingString:DevSpawnMob("bunny", gDevCount)] : r]; }];
+    [self action:@"Scan which mobs can be networked" pg:9 act:^{ [me logStr:DevNetScan()]; [me setInfo:@"Network scan - see Log tab"]; }];
+    [self action:@"Spawn next networked mob (cycles)" pg:9 act:^{ [me setInfo:DevNetNext()]; }];
     [self action:@"Spawn bear (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
     [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
     [self header:@"PIXELMON" pg:9];

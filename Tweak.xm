@@ -1,3 +1,4 @@
+// v22.10: vehicle spawner (Resources cars/* and privatecars/*, Photon-spawned when the prefab has a PhotonView, else local; optional get-in).
 // v22.9: networked-prefab finder (mobtypes/* and enemies/* tested for a PhotonView), 'Spawn dog/bunny (tries network)' with local fallback, Scan + cycle buttons.
 // v22.8: NPC buttons say 'only you see it' (dog/bunny cannot be networked); Pixelmon trigger lifts maxCountPixelmonOnScene; diag no longer misprints list fields; 'bring all existing Pixelmon' button.
 // v22.7: Pixelmon spawns (game trigger + per-species direct), dog uses the Resources copy when it has a PhotonView, Dog/bunny network check.
@@ -3128,6 +3129,89 @@ static NSString *DevNetNext(void) {
     NSString *path = gNetFound[gNetNext % gNetFound.count]; gNetNext++;
     return DevNetSpawn(path.UTF8String, gDevCount);
 }
+// ===== v22.10 VEHICLES =====
+static const char *kVeh[] = {
+    "cars/carsedan", "cars/carpolice", "cars/carjeep", "cars/carbus", "cars/carbtr", "cars/carescaladecadillac", "cars/carfireengine", "cars/carhummer_zombie",
+    "cars/carloader", "cars/carmoto1", "cars/carmoto2", "cars/carsnowmobilewhite", "cars/car_ambulator_new", "cars/car_buldozer", "cars/car_tank_leopard2", "cars/cartank",
+    "cars/boat_razved_kater_millitary", "cars/boatkater", "cars/boatkater2", "cars/boatlittle", "cars/boatpolice",
+    "cars/helicopter_g_amni", "cars/helicopter_g_psni", "cars/helicopter_military", "cars/quadcopter",
+    "privatecars/car_bmwm3", "privatecars/car_buggi", "privatecars/car_cadillac_one", "privatecars/car_challengerhemi", "privatecars/car_countryman",
+    "privatecars/car_deathcar", "privatecars/car_dodje_chelendjer", "privatecars/car_ferrary", "privatecars/car_gelendewagen", "privatecars/car_hearse",
+    "privatecars/car_manta", "privatecars/car_monstertruck", "privatecars/car_nascar", "privatecars/car_policejeep", "privatecars/car_ram_pickup",
+    "privatecars/car_schoolmonster", "privatecars/car_taxi", "privatecars/car_truk", "privatecars/car_vaz2104", "privatecars/carbentley", "privatecars/carbunny",
+    "privatecars/carcamaro", "privatecars/carcube", "privatecars/carevergreen", "privatecars/carhotrod", "privatecars/carhummer", "privatecars/carhummer_ny",
+    "privatecars/carmini", "privatecars/carmustang", "privatecars/carporshe_911", "privatecars/carsport", "privatecars/carsubaru", "privatecars/carveyron",
+    "privatecars/carveyrontutor", "privatecars/santacar", "privatecars/santasleigh_ny", "privatecars/cartruck_ny", "privatecars/carwarrior_ny",
+    "privatecars/carmoto_obey", "privatecars/carmoto_polise", "privatecars/carmoto_skullbike", "privatecars/carmoto_suzetti", "privatecars/carsnowmobileblue",
+    "privatecars/armata", "privatecars/cartank_t_72", "privatecars/cartank_tos-1", "privatecars/cartankabrams", "privatecars/cartankleopardnew",
+    "privatecars/cartankmammoth", "privatecars/cartankt34", "privatecars/cartankt70", "privatecars/cartankwarrior",
+    "privatecars/_car_dodje_chelendjerrace", "privatecars/_car_tank_leopardfree", "privatecars/_carescaladecadillacrace", "privatecars/_carsedanrace",
+    "privatecars/_cartankfree", "privatecars/_cartankt70free", "privatecars/_santacarrace",
+    "privatecars/titanic_01", "privatecars/titanic_02", "privatecars/titanic_03", "privatecars/titanic_04", NULL };
+static NSMutableArray *gVehList; static int gVehSel;   // entries: @[path, @(hasPhotonView)]
+static void DevVehBuild(void) {
+    if (gVehList.count || !IL2Ready()) return;
+    gVehList = [NSMutableArray array];
+    for (int i = 0; kVeh[i]; i++) {
+        void *o = DevResLoad(kVeh[i]); if (!o || !SafeObj(o)) continue;
+        [gVehList addObject:@[@(kVeh[i]), @(DevHasPV(o))]];
+    }
+}
+static NSString *DevVehLabel(void) {
+    DevVehBuild(); if (!gVehList.count) return @"No vehicle prefabs could be loaded";
+    NSArray *e = gVehList[gVehSel % gVehList.count];
+    return [NSString stringWithFormat:@"Vehicle %d/%lu: %@ [%@]", gVehSel % (int)gVehList.count + 1, (unsigned long)gVehList.count, e[0], [e[1] boolValue] ? @"networked" : @"local only"];
+}
+static void DevVehStep(int d) {
+    DevVehBuild(); if (!gVehList.count) return;
+    int n = (int)gVehList.count; gVehSel = ((gVehSel + d) % n + n) % n;
+}
+static NSString *DevVehScan(void) {
+    gVehList = nil; DevVehBuild();
+    int pv = 0; NSMutableString *no = [NSMutableString string];
+    for (NSArray *e in gVehList) { if ([e[1] boolValue]) pv++; else [no appendFormat:@"%@, ", e[0]]; }
+    return [NSString stringWithFormat:@"Loaded %lu of %d vehicle prefabs | with PhotonView (networked): %d | WITHOUT (local only): %@",
+            (unsigned long)gVehList.count, (int)(sizeof kVeh / sizeof *kVeh) - 1, pv, no.length ? no : @"none"];
+}
+static NSString *DevVehSpawn(BOOL getIn) {
+    if (gVer != 656 || !IL2Ready()) return @"Vehicles need the 6.5.6 build";
+    void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    DevVehBuild(); if (!gVehList.count) return @"No vehicle prefabs could be loaded";
+    NSArray *e = gVehList[gVehSel % gVehList.count]; const char *path = [e[0] UTF8String]; BOOL hasPV = [e[1] boolValue];
+    void *prefab = DevResLoad(path); if (!prefab || !SafeObj(prefab)) return [NSString stringWithFormat:@"'%s' could not be loaded", path];
+    V3 pp = GetPos(pt); Q4 rot = GetRot(pt);
+    V3 f = { 2 * (rot.x * rot.z + rot.w * rot.y), 0, 1 - 2 * (rot.x * rot.x + rot.y * rot.y) };
+    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) { f.x = 0; f.z = 1; fl = 1; }
+    f.x /= fl; f.z /= fl;
+    V3 pos = { pp.x + f.x * 7.f, pp.y + 1.5f, pp.z + f.z * 7.f };
+    void *go = NULL; BOOL net = NO; NSString *why = @"";
+    if (hasPV) {
+        void *pun = DevPunInstantiate();
+        if (pun) {
+            int grp = 0; void *args[4] = { gIL2.string_new(path), &pos, &rot, &grp }, *exc = NULL;
+            void *r = gIL2.runtime_invoke(pun, NULL, args, &exc);
+            if (!exc && r && SafeObj(r)) { go = r; net = YES; }
+            else why = @"Photon refused it";
+        } else why = [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
+    } else why = @"no PhotonView";
+    if (!go) {   // fallback: local copy
+        ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
+        go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
+        if (!go || !SafeObj(go)) return [NSString stringWithFormat:@"Spawn of '%s' failed (%@)", path, why];
+    }
+    if (getIn && gGetInCarAddr) {   // sit in it once its scripts have started
+        void *goc = go;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            void *pl = MyPlayer(); if (!pl || !UAlive(goc)) return;
+            void *arr = NULL; long long n = CompsInChildren(GOTransform(goc), "Assembly-CSharp", "", "CarBehavior", &arr);
+            void *car = n ? ArrAt(arr, 0) : NULL; if (!car) return;
+            *(void **)((char *)pl + OFF_NEARCAR) = car; *(void **)((char *)pl + OFF_WANTCAR) = car;
+            ((void (*)(void *, void *))G(gGetInCarAddr))(pl, NULL);
+        });
+    }
+    return net ? [NSString stringWithFormat:@"Spawned %s over Photon - drivable and visible to others%@", path, getIn ? @" (getting in...)" : @""]
+               : [NSString stringWithFormat:@"Spawned %s LOCAL ONLY (%@)%@", path, why, getIn ? @" (getting in...)" : @""];
+}
 // ===== v22.7 PIXELMON =====
 static const char *kPx[] = { "busalbaur", "butaz", "buttlyfer", "chadenmarr", "eve", "pachiku", "pedige", "squitrel", "swokpole", "tarata" };
 #define NPX 10
@@ -4705,6 +4789,11 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
         int idx = i;
         [self action:[NSString stringWithFormat:@"Pixelmon: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirect(idx, gDevCount)]; }];
     }
+    [self header:@"VEHICLES" pg:9];
+    [self stepper:@"Vehicle - / +" pg:9 minus:^{ DevVehStep(-1); [me setInfo:DevVehLabel()]; } plus:^{ DevVehStep(1); [me setInfo:DevVehLabel()]; }];
+    [self action:@"Spawn selected vehicle" pg:9 act:^{ [me setInfo:DevVehSpawn(NO)]; }];
+    [self action:@"Spawn selected vehicle and get in" pg:9 act:^{ [me setInfo:DevVehSpawn(YES)]; }];
+    [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
     [self action:@"Emote RPC diagnostics" pg:9 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];

@@ -1,3 +1,4 @@
+// v22.7: Pixelmon spawns (game trigger + per-species direct), dog uses the Resources copy when it has a PhotonView, Dog/bunny network check.
 // v22.6: spawned-NPC size slider (applied to the spawned object, networked or local); Emote RPC diagnostics (lists the player's animation/emote/RPC-like methods).
 // v22.5: drops try the NON-local bonuseManager methods first (visible to other players) with a toggle; PhotonNetwork found by .NET reflection (type with an InstantiateInRoomOnly field).
 // v22.4: Dev Panel kinds follow the real flags enum (Boost/Armor/Respect/Item added); PhotonNetwork found by name via the PhotonView's image (no class enumeration).
@@ -3021,7 +3022,12 @@ static NSString *DevSpawnMob(const char *key, int count) {
     V3 f = { 2 * (rot.x * rot.z + rot.w * rot.y), 0, 1 - 2 * (rot.x * rot.x + rot.y * rot.y) };
     float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) { f.x = 0; f.z = 1; fl = 1; }
     f.x /= fl; f.z /= fl; V3 side = { f.z, 0, -f.x };
-    BOOL pv = DevHasPV(prefab); void *pun = pv ? DevPunInstantiate() : NULL;
+    BOOL pv = DevHasPV(prefab);
+    if (!pv) {   // the pool copy has no PhotonView: the Resources copy (what PUN would load) may have one
+        char rp[64]; snprintf(rp, sizeof rp, "enemies/enemy%s", key); void *ro = DevResLoad(rp);
+        if (ro && SafeObj(ro) && DevHasPV(ro)) { prefab = ro; strlcpy(pname, rp, sizeof pname); pv = YES; }
+    }
+    void *pun = pv ? DevPunInstantiate() : NULL;
     // PUN loads by Resources path: use the first candidate name that Resources.Load can actually find
     NSString *resName = nil;
     if (pun) {
@@ -3061,6 +3067,123 @@ static NSString *DevClearMobs(void) {
     [gDevMobs removeAllObjects];
     return [NSString stringWithFormat:@"Removed %d NPC(s) you spawned (networked ones are not touched)", n];
 }
+// ===== v22.7 PIXELMON =====
+static const char *kPx[] = { "busalbaur", "butaz", "buttlyfer", "chadenmarr", "eve", "pachiku", "pedige", "squitrel", "swokpole", "tarata" };
+#define NPX 10
+static NSSet *DevPxLive(void) {
+    NSMutableSet *s = [NSMutableSet set]; void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, YES);
+    for (long long i = 0; i < n && arr; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "PixelmonBehaviour")) [s addObject:[NSValue valueWithPointer:o]]; }
+    return s;
+}
+static void *gPxC, *gPxCk; static CFAbsoluteTime gPxCat;
+static void *DevPxCtl(void) { return DevFindLive("PixelmonController", &gPxC, &gPxCk, &gPxCat); }
+static BOOL DevPxHas(void *prefabGO) {   // does this prefab carry a PixelmonBehaviour?
+    void *t = GOTransform(prefabGO), *arr = NULL; return t && CompsInChildren(t, "Assembly-CSharp", "", "PixelmonBehaviour", &arr) > 0;
+}
+static void *DevPxPrefab(const char *nm, NSString **path) {   // prefers whichever twin really has the PixelmonBehaviour
+    char a[80], b[80]; snprintf(a, sizeof a, "pixelmon/%sobject", nm); snprintf(b, sizeof b, "pixelmon/%s", nm);
+    const char *tries[2] = { a, b }; void *any = NULL; NSString *anyP = nil;
+    for (int i = 0; i < 2; i++) {
+        void *o = DevResLoad(tries[i]); if (!o || !SafeObj(o)) continue;
+        if (DevPxHas(o)) { if (path) *path = @(tries[i]); return o; }
+        if (!any) { any = o; anyP = @(tries[i]); }
+    }
+    if (path) *path = anyP; return any;
+}
+static int DevPxMove(NSSet *before, V3 base, int slot, int count) {   // new PixelmonBehaviour objects -> a spiral at your feet
+    NSSet *after = DevPxLive(); int n = 0;
+    for (NSValue *v in after) {
+        if ([before containsObject:v]) continue;
+        void *o = v.pointerValue, *t = GetTransform(o); if (!t) continue;
+        SetPos(t, DevSpiral(base, slot + n, MAX(count, 2))); n++;
+    }
+    return n;
+}
+// The game's own spawn step: the two parameter-less PixelmonController methods that pick a random spawn point and publish it in the room properties.
+static NSString *DevPxTrigger(int count) {
+    if (gVer != 656 || !IL2XReady()) return @"Pixelmon needs the 6.5.6 build";
+    void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    void *ctl = DevPxCtl(); if (!ctl) return @"No PixelmonController - join a Pixelmon match first";
+    void *ms[160]; int nms = 0, it2 = 0; void *itp = NULL, *m;
+    for (void *k = gIL2.object_get_class(ctl); k && nms == 0; k = gIL2.class_get_parent(k)) {   // the class that really owns the methods
+        const char *cn = gIL2.class_get_name(k); if (!cn || strcmp(cn, "PixelmonController")) continue;
+        itp = NULL; while ((m = gIL2.class_get_methods(k, &itp)) && nms < 160) ms[nms++] = m; (void)it2;
+    }
+    static const int ord[2] = { 47, 53 };
+    V3 base = GetPos(pt); count = MIN(MAX(count, 1), 10); int moved = 0, ran = 0;
+    for (int c = 0; c < count; c++) for (int j = 0; j < 2; j++) {
+        if (ord[j] >= nms) continue;
+        void *mm = ms[ord[j]];
+        if (gIL2.method_get_param_count(mm) != 0) continue;
+        NSSet *before = DevPxLive(); void *exc = NULL; gIL2.runtime_invoke(mm, ctl, NULL, &exc);
+        if (exc) continue; ran++;
+        int n = DevPxMove(before, base, moved, count); moved += n; if (n) break;   // this one worked: stop after it for this round
+    }
+    if (moved) return [NSString stringWithFormat:@"Game spawn trigger ran %d time(s): %d Pixelmon moved to your feet", ran, moved];
+    return ran ? @"Game spawn trigger ran but no new Pixelmon appeared (only the MASTER client publishes spawns, or the scene is at its max count) - use the direct species buttons"
+               : @"Spawn trigger could not run (method layout differs in this build) - Pixelmon diagnostics";
+}
+// Direct: instantiate the species prefab at your feet (idx -1 = random species).
+static NSString *DevPxDirect(int idx, int count) {
+    if (gVer != 656 || !IL2Ready()) return @"Pixelmon needs the 6.5.6 build";
+    void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
+    count = MIN(MAX(count, 1), 20); V3 base = GetPos(pt); Q4 rot = GetRot(pt); int ok = 0, hasPx = 0; NSString *last = nil;
+    if (!gDevMobs) gDevMobs = [NSMutableArray array];
+    for (int i = 0; i < count; i++) {
+        int s = idx >= 0 ? idx : (int)(arc4random_uniform(NPX)); NSString *path = nil; void *prefab = DevPxPrefab(kPx[s], &path);
+        if (!prefab) { last = [NSString stringWithFormat:@"prefab '%s' not found", kPx[s]]; continue; }
+        V3 pos = DevSpiral(base, i, count);
+        void *go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
+        if (!go || !SafeObj(go)) continue;
+        ok++; if (DevPxHas(go)) hasPx++; last = path;
+        void *k = NULL; SafeRead(go, &k, 8); [gDevMobs addObject:@[[NSValue valueWithPointer:go], [NSValue valueWithPointer:k]]];
+        if (fabsf(gDevMobScale - 1.f) > 0.001f) { void *gt = GOTransform(go); if (gt) { V3 s0 = GetScale(gt); V3 s1 = { s0.x * gDevMobScale, s0.y * gDevMobScale, s0.z * gDevMobScale }; SetScale(gt, s1); } }
+    }
+    if (!ok) return [NSString stringWithFormat:@"Pixelmon spawn failed: %@", last ?: @"instantiate returned nothing"];
+    return [NSString stringWithFormat:@"Spawned %d Pixelmon (%@) at your feet - local to you%@", ok, last ?: @"?", hasPx ? @"" : @" - WARNING: that prefab has no PixelmonBehaviour, it may be just a model"];
+}
+static NSString *DevPxDiag(void) {
+    if (gVer != 656 || !IL2XReady()) return @"Pixelmon diagnostics: 6.5.6 + reflection needed";
+    NSMutableString *s = [NSMutableString string]; void *ctl = DevPxCtl();
+    [s appendFormat:@"PixelmonController: %s | live PixelmonBehaviour: %lu | species prefabs: ", ctl ? "FOUND" : "NOT FOUND (join a Pixelmon match)", (unsigned long)DevPxLive().count];
+    for (int i = 0; i < NPX; i++) { NSString *pa = nil; void *o = DevPxPrefab(kPx[i], &pa); [s appendFormat:@"%s=%@%s, ", kPx[i], o ? pa : @"MISSING", (o && DevPxHas(o)) ? "[PB]" : (o ? "[no PB]" : "")]; }
+    if (ctl) {
+        void *itp = NULL, *m; int i = 0; [s appendString:@"| controller methods (ordinal:params): "];
+        for (void *k = gIL2.object_get_class(ctl); k; k = gIL2.class_get_parent(k)) {
+            const char *cn = gIL2.class_get_name(k); if (!cn || strcmp(cn, "PixelmonController")) continue;
+            while ((m = gIL2.class_get_methods(k, &itp))) { if (i == 47 || i == 53) [s appendFormat:@"%d:%u* ", i, gIL2.method_get_param_count(m)]; i++; }
+            [s appendFormat:@"(total %d) ", i]; break;
+        }
+        for (NSArray *f in FieldList(ctl)) {   // plain numeric fields: spawn timing / caps
+            NSString *n = f[0]; if (!([n hasPrefix:@"time"] || [n hasPrefix:@"max"] || [n hasPrefix:@"actual"])) continue;
+            int raw = 0; SafeRead((char *)ctl + [f[2] intValue], &raw, 4);
+            if ([f[1] intValue] == 12) { float fv; memcpy(&fv, &raw, 4); [s appendFormat:@"%@=%.3g, ", n, fv]; } else [s appendFormat:@"%@=%d, ", n, raw];
+        }
+    }
+    return s;
+}
+// Can the dog / bunny be shown to other players?
+static NSString *DevNetCheck(void) {
+    if (gVer != 656 || !IL2Ready()) return @"Network check: 6.5.6 + reflection needed";
+    NSMutableString *s = [NSMutableString string]; DevPoolE pools[64]; int np = DevPools(pools, 64);
+    static const char *keys[2] = { "dog", "bunny" };
+    for (int k = 0; k < 2; k++) {
+        void *pp = NULL; char pn[48] = {0};
+        for (int i = 0; i < np; i++) if (pools[i].prefab && strcasestr(pools[i].name, keys[k])) { pp = pools[i].prefab; strlcpy(pn, pools[i].name, sizeof pn); break; }
+        [s appendFormat:@"%s: pool '%s' %s; ", keys[k], pp ? pn : "-", pp ? (DevHasPV(pp) ? "HAS PhotonView" : "no PhotonView") : "not found"];
+        const char *suf[4] = { "", "_mecanim", "_Mecanim", "mecanim" };
+        BOOL found = NO;
+        for (int j = 0; j < 4 && !found; j++) {
+            char path[80]; snprintf(path, sizeof path, "enemies/enemy%s%s", keys[k], suf[j]); void *o = DevResLoad(path);
+            if (o && SafeObj(o)) { found = YES; [s appendFormat:@"Resources '%s' %s; ", path, DevHasPV(o) ? "HAS PhotonView -> can be networked" : "no PhotonView"]; }
+        }
+        if (!found) [s appendString:@"not in Resources -> PUN cannot spawn it; "];
+    }
+    [s appendFormat:@"| PUN Instantiate: %s (%@)", DevPunInstantiate() ? "found" : "NOT found", gDevPunWhy];
+    return s;
+}
+
 static NSString *DevSig(void *m) {   // value-type / class params show their class name, the rest their il2cpp type code (2 bool, 8 int, 12 float)
     NSMutableString *s = [NSMutableString stringWithString:@"("];
     for (unsigned i = 0; i < gIL2.method_get_param_count(m); i++) {
@@ -4494,9 +4617,18 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self action:@"Spawn bunny" pg:9 act:^{ [me setInfo:DevSpawnMob("bunny", gDevCount)]; }];
     [self action:@"Spawn bear" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
     [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
+    [self header:@"PIXELMON" pg:9];
+    [self action:@"Pixelmon: game spawn trigger (to my feet)" pg:9 act:^{ [me setInfo:DevPxTrigger(gDevCount)]; }];
+    [self action:@"Pixelmon: random species at my feet" pg:9 act:^{ [me setInfo:DevPxDirect(-1, gDevCount)]; }];
+    for (int i = 0; i < NPX; i++) {
+        int idx = i;
+        [self action:[NSString stringWithFormat:@"Pixelmon: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirect(idx, gDevCount)]; }];
+    }
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
     [self action:@"Emote RPC diagnostics" pg:9 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];
+    [self action:@"Pixelmon diagnostics" pg:9 act:^{ [me logStr:DevPxDiag()]; [me setInfo:@"Pixelmon diagnostics - see Log tab"]; }];
+    [self action:@"Dog / bunny network check" pg:9 act:^{ [me logStr:DevNetCheck()]; [me setInfo:@"Network check - see Log tab"]; }];
 }
 
 - (void)setThemeIndex:(int)idx {

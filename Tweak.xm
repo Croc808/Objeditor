@@ -1,3 +1,4 @@
+// v22.8: NPC buttons say 'only you see it' (dog/bunny cannot be networked); Pixelmon trigger lifts maxCountPixelmonOnScene; diag no longer misprints list fields; 'bring all existing Pixelmon' button.
 // v22.7: Pixelmon spawns (game trigger + per-species direct), dog uses the Resources copy when it has a PhotonView, Dog/bunny network check.
 // v22.6: spawned-NPC size slider (applied to the spawned object, networked or local); Emote RPC diagnostics (lists the player's animation/emote/RPC-like methods).
 // v22.5: drops try the NON-local bonuseManager methods first (visible to other players) with a toggle; PhotonNetwork found by .NET reflection (type with an InstantiateInRoomOnly field).
@@ -3111,6 +3112,11 @@ static NSString *DevPxTrigger(int count) {
     }
     static const int ord[2] = { 47, 53 };
     V3 base = GetPos(pt); count = MIN(MAX(count, 1), 10); int moved = 0, ran = 0;
+    for (NSArray *f in FieldList(ctl)) {   // v22.8: lift the game's own "max Pixelmon on scene" cap so its spawn step is not refused
+        if (![f[0] isEqualToString:@"maxCountPixelmonOnScene"] || [f[1] intValue] != 8) continue;
+        int cur = 0, off = [f[2] intValue];
+        if (SafeRead((char *)ctl + off, &cur, 4) && cur > 0 && cur < 200) *(int *)((char *)ctl + off) = 200;
+    }
     for (int c = 0; c < count; c++) for (int j = 0; j < 2; j++) {
         if (ord[j] >= nms) continue;
         void *mm = ms[ord[j]];
@@ -3158,10 +3164,22 @@ static NSString *DevPxDiag(void) {
         for (NSArray *f in FieldList(ctl)) {   // plain numeric fields: spawn timing / caps
             NSString *n = f[0]; if (!([n hasPrefix:@"time"] || [n hasPrefix:@"max"] || [n hasPrefix:@"actual"])) continue;
             int raw = 0; SafeRead((char *)ctl + [f[2] intValue], &raw, 4);
-            if ([f[1] intValue] == 12) { float fv; memcpy(&fv, &raw, 4); [s appendFormat:@"%@=%.3g, ", n, fv]; } else [s appendFormat:@"%@=%d, ", n, raw];
+            int ft = [f[1] intValue];
+            if (ft == 12) { float fv; memcpy(&fv, &raw, 4); [s appendFormat:@"%@=%.3g, ", n, fv]; }
+            else if (ft == 8) [s appendFormat:@"%@=%d, ", n, raw];
+            else [s appendFormat:@"%@=(list/object), ", n];
         }
     }
     return s;
+}
+// Moves every Pixelmon that already exists in the match to a spiral at your feet. Local to your screen.
+static NSString *DevPxBringAll(void) {
+    if (gVer != 656 || !IL2XReady()) return @"Pixelmon needs the 6.5.6 build";
+    void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    NSSet *all = DevPxLive(); if (!all.count) return @"No Pixelmon in this match (join a Pixelmon game)";
+    V3 base = GetPos(pt); int i = 0, n = (int)all.count;
+    for (NSValue *v in all) { void *t = GetTransform(v.pointerValue); if (!t) continue; SetPos(t, DevSpiral(base, i++, MAX(n, 2))); }
+    return [NSString stringWithFormat:@"Moved %d Pixelmon to your feet", i];
 }
 // Can the dog / bunny be shown to other players?
 static NSString *DevNetCheck(void) {
@@ -4613,12 +4631,13 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self slider:@"Spawned NPC size (x)" pg:9 min:0.1f max:10.f def:1.f tmax:20.f log:YES act:^(float v) {
         gDevMobScale = v; [me setInfo:[NSString stringWithFormat:@"NPCs spawn at x%.2f size", v]]; }];
     [self action:@"Spawn human (visible to others)" pg:9 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
-    [self action:@"Spawn dog" pg:9 act:^{ [me setInfo:DevSpawnMob("dog", gDevCount)]; }];
-    [self action:@"Spawn bunny" pg:9 act:^{ [me setInfo:DevSpawnMob("bunny", gDevCount)]; }];
-    [self action:@"Spawn bear" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
+    [self action:@"Spawn dog (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("dog", gDevCount)]; }];
+    [self action:@"Spawn bunny (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("bunny", gDevCount)]; }];
+    [self action:@"Spawn bear (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
     [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
     [self header:@"PIXELMON" pg:9];
     [self action:@"Pixelmon: game spawn trigger (to my feet)" pg:9 act:^{ [me setInfo:DevPxTrigger(gDevCount)]; }];
+    [self action:@"Pixelmon: bring all existing to my feet" pg:9 act:^{ [me setInfo:DevPxBringAll()]; }];
     [self action:@"Pixelmon: random species at my feet" pg:9 act:^{ [me setInfo:DevPxDirect(-1, gDevCount)]; }];
     for (int i = 0; i < NPX; i++) {
         int idx = i;

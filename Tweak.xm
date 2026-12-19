@@ -1,3 +1,4 @@
+// v23.1: vehicle pictures via GetPixels32 / Metal read (Blit is stripped); layered car entry (DevForceEnter); richer icon + garage diagnostics.
 // v23 (v22.16 NPC skins): NPC spawner grid menu from the mobtypes/ + enemies/ scans; menu version is now v23 (shown on the login screen).
 // v22.16: Sky tab fix. Skybox texture filled via Texture2D.LoadImage (PNG) because SetPixels32 is stripped from this build; read back + verified before it is applied (no more grey sky).
 //   Sun strength = directional Light.intensity (halo/flare setters are stripped). Fog on/off = density 0 + far start/end. Flat ambient only. Scene change = main camera changes.
@@ -108,6 +109,7 @@
 #import <dlfcn.h>
 #import <stdlib.h>
 #import "oe_btn.h"
+#import <Metal/Metal.h>   // v23.1
 
 typedef struct { float x, y, z; } V3;
 typedef struct { float x, y, z, w; } Q4;
@@ -734,6 +736,7 @@ static long long LiveActive(void **arr);
 static BOOL IL2Ready(void);
 static void StealPrepCar(void *car);
 static void ShowGetInCarButton(void);
+static void DevForceEnter(void *car);
 static void *FindNearestCar(void) {
     void *p = MyPlayer(); if (!p || !IL2Ready()) return NULL;
     void *pt = GetTransform(p); if (!pt) return NULL;
@@ -774,7 +777,7 @@ static NSString *EnterNearestCar(void) {
     *(void **)((char *)p + OFF_NEARCAR) = nc;
     *(void **)((char *)p + OFF_WANTCAR) = nc;
     StealPrepCar(nc);
-    ((void (*)(void *, void *))G(gGetInCarAddr))(p, NULL); // PlayerBehavior::GetInCar()
+    DevForceEnter(nc);
     return @"Tried to enter the nearest car";
 }
 // Car offset scanner: lists player/car fields that point at Car* or RCC* objects, with their byte offsets.
@@ -3228,7 +3231,7 @@ static void *DevBlitM(void) {
     }
     return m;
 }
-static UIImage *DevTexImage(void *tex) {
+static UIImage *DevTexImageBlit(void *tex) {
     if (!tex || !IL2XReady()) return nil;
     NSString *cn = ObjClassName(tex);
     if ([cn isEqualToString:@"Sprite"]) { tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), tex, NULL); if (!tex) return nil; cn = ObjClassName(tex); }
@@ -3257,6 +3260,69 @@ static UIImage *DevTexImage(void *tex) {
     void *rr[1] = { rt }; Inv(relTmp, NULL, rr);
     if (t2) ObjDestroy(t2);
     return out;
+}
+static NSString *gTexWhy = @"";
+static UIImage *DevRGBA(const unsigned char *src, int W, int H, BOOL bgra) {   // src rows are bottom-up (Unity) -> flipped; premultiplied for CoreGraphics
+    if (W < 1 || H < 1 || W > 2048 || H > 2048) return nil;
+    NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)W * H * 4]; unsigned char *o = d.mutableBytes;
+    for (int y = 0; y < H; y++) {
+        const unsigned char *s = src + (size_t)y * W * 4; unsigned char *t = o + (size_t)(H - 1 - y) * W * 4;
+        for (int x = 0; x < W; x++, s += 4, t += 4) {
+            unsigned r = bgra ? s[2] : s[0], g = s[1], b = bgra ? s[0] : s[2], a = s[3];
+            t[0] = (unsigned char)(r * a / 255); t[1] = (unsigned char)(g * a / 255); t[2] = (unsigned char)(b * a / 255); t[3] = (unsigned char)a;
+        }
+    }
+    CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)d); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef ci = CGImageCreate(W, H, 8, 32, (size_t)W * 4, cs, kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast, dp, NULL, false, kCGRenderingIntentDefault);
+    UIImage *im = ci ? [UIImage imageWithCGImage:ci] : nil;
+    if (ci) CGImageRelease(ci); CGColorSpaceRelease(cs); CGDataProviderRelease(dp);
+    return im;
+}
+// Route 1: Texture2D.GetPixels32() (Color32[], 4 bytes per pixel). Throws inside Unity for non-readable textures -> Inv returns NULL.
+static UIImage *DevTexPixels(void *tex, NSMutableString *why) {
+    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+    void *tk = img ? gIL2.class_from_name(img, "UnityEngine", "Texture2D") : NULL, *m = tk ? IL2FindMethod(tk, "GetPixels32", 0) : NULL;
+    if (!m) { [why appendString:@"GetPixels32 stripped; "]; return nil; }
+    void *arr = Inv(m, tex, NULL); long long n = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n < 4) { [why appendString:@"GetPixels32 refused (texture not readable); "]; return nil; }
+    int side = (int)lround(sqrt((double)n));
+    if ((long long)side * side != n) { [why appendFormat:@"GetPixels32 gave %lld pixels (not square); ", n]; return nil; }
+    return DevRGBA((const unsigned char *)arr + 0x20, side, side, NO);
+}
+// Route 2: the GPU texture itself. On iOS Metal, GetNativeTexturePtr is the id<MTLTexture>; uncompressed RGBA8 can be copied out with getBytes.
+static UIImage *DevTexMetal(void *tex, NSMutableString *why) {
+    void *gn = MethodOn("UnityEngine", "UnityEngine", "Texture", "GetNativeTexturePtr", 0);
+    if (!gn) { [why appendString:@"GetNativeTexturePtr stripped; "]; return nil; }
+    void *r = Inv(gn, tex, NULL); uintptr_t p = 0;
+    if (!r || !SafeRead((char *)r + 0x10, &p, 8)) { [why appendString:@"GetNativeTexturePtr failed; "]; return nil; }
+    if (p < 0x100000000ULL) { [why appendFormat:@"native pointer %lu is a GL texture name, not Metal; ", (unsigned long)p]; return nil; }
+    void *isa = NULL; if (!SafeRead((void *)p, &isa, 8) || !isa) { [why appendString:@"native pointer unreadable; "]; return nil; }
+    UIImage *out = nil;
+    @try {
+        id obj = (__bridge id)(void *)p;
+        if (![obj conformsToProtocol:@protocol(MTLTexture)]) { [why appendString:@"native object is not an MTLTexture; "]; return nil; }
+        id<MTLTexture> mt = (id<MTLTexture>)obj; NSUInteger W = mt.width, H = mt.height;
+        BOOL bgra = mt.pixelFormat == MTLPixelFormatBGRA8Unorm || mt.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+        BOOL rgba = mt.pixelFormat == MTLPixelFormatRGBA8Unorm || mt.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB;
+        if (!bgra && !rgba) { [why appendFormat:@"Metal pixel format %lu is not 8-bit RGBA; ", (unsigned long)mt.pixelFormat]; return nil; }
+        if (W < 1 || H < 1 || W > 1024 || H > 1024) { [why appendFormat:@"Metal texture size %lux%lu out of range; ", (unsigned long)W, (unsigned long)H]; return nil; }
+        NSMutableData *buf = [NSMutableData dataWithLength:W * H * 4];
+        [mt getBytes:buf.mutableBytes bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        out = DevRGBA(buf.bytes, (int)W, (int)H, bgra);
+        if (!out) [why appendString:@"Metal bytes could not be turned into an image; "];
+    } @catch (NSException *e) { [why appendFormat:@"Metal read threw (%@); ", e.reason ?: e.name]; return nil; }
+    return out;
+}
+static UIImage *DevTexImage(void *tex) {
+    if (!tex || !IL2XReady()) return nil;
+    NSString *cn = ObjClassName(tex);
+    if ([cn isEqualToString:@"Sprite"]) { tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), tex, NULL); if (!tex) return nil; cn = ObjClassName(tex); }
+    if (![cn isEqualToString:@"Texture2D"]) { gTexWhy = [NSString stringWithFormat:@"object is a %@, not Texture2D", cn]; return nil; }
+    NSMutableString *why = [NSMutableString string]; UIImage *im;
+    if ((im = DevTexPixels(tex, why))) { gTexWhy = @"GetPixels32 worked"; return im; }
+    if ((im = DevTexMetal(tex, why))) { gTexWhy = @"Metal read worked"; return im; }
+    if ((im = DevTexImageBlit(tex))) { gTexWhy = @"render-texture route worked"; return im; }
+    [why appendString:@"render-texture route unavailable (stripped)"]; gTexWhy = why; return nil;
 }
 static NSMutableArray *gOwnCars;   // spawned cars: @[CarBehavior pointer, its class]
 static const char *kVehIcon[][2] = {
@@ -3291,35 +3357,45 @@ static UIImage *DevVehIcon(NSString *vpath) {
     return nil;
 }
 // What the picture pipeline sees: asset class of an ag_ image and whether each Unity call it needs was found.
+static NSString *DevIconDiag(void) { ... }  function with:
 static NSString *DevIconDiag(void) {
     if (gVer != 656 || !IL2XReady()) return @"Icon diagnostics: 6.5.6 + reflection needed";
     NSMutableString *s = [NSMutableString string];
-    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
-    void *t2k = img ? gIL2.class_from_name(img, "UnityEngine", "Texture2D") : NULL;
-    [s appendFormat:@"Blit %s, GetTemporary %s, ReleaseTemporary %s, set_active %s, Texture2D ctor %s, ReadPixels %s, EncodeToPNG %s, il2cpp_object_new %s | ",
-        DevBlitM() ? "ok" : "MISSING", MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "GetTemporary", 3) ? "ok" : "MISSING",
-        MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "ReleaseTemporary", 1) ? "ok" : "MISSING", MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "set_active", 1) ? "ok" : "MISSING",
-        (t2k && IL2FindMethod(t2k, ".ctor", 2)) ? "ok" : "MISSING", (t2k && IL2FindMethod(t2k, "ReadPixels", 3)) ? "ok" : "MISSING",
-        (t2k && IL2FindMethod(t2k, "EncodeToPNG", 0)) ? "ok" : "MISSING", dlsym(RTLD_DEFAULT, "il2cpp_object_new") ? "ok" : "MISSING"];
-    const char *tests[] = { "atlasgame/ag_car_hearse", "atlasgame/ag_tank", "atlasgame/ag_titanic_01", "shopcars/car_hearse", NULL };
+    const char *tests[] = { "atlasgame/ag_car_hearse", "atlasgame/ag_tank", "atlasgame/ag_titanic_01", NULL };
     for (int i = 0; tests[i]; i++) {
         void *o = DevResLoad(tests[i]);
-        if (!o || !SafeObj(o)) { [s appendFormat:@"%s: not found; ", tests[i]]; continue; }
-        UIImage *im = DevTexImage(o);
-        [s appendFormat:@"%s: class %@, picture %@; ", tests[i], ObjClassName(o), im ? [NSString stringWithFormat:@"OK %.0fx%.0f", im.size.width, im.size.height] : @"FAILED"];
+        if (!o || !SafeObj(o)) { [s appendFormat:@"%s: not found | ", tests[i]]; continue; }
+        gTexWhy = @""; UIImage *im = DevTexImage(o);
+        [s appendFormat:@"%s: %@ -> %@ | ", tests[i], im ? [NSString stringWithFormat:@"PICTURE OK %.0fx%.0f", im.size.width, im.size.height] : @"NO PICTURE", gTexWhy];
     }
     return s;
 }
 // What the garage-car claim sees: PrivateCarManager fields and the nearest spawned car.
+static NSString *gEnterMsg = @"no enter attempt yet";
+static NSString *DevSig(void *m);
+static NSString *DevOwnDiag(void) { ... }  function with this one (adds the car's real fields + entry methods + last enter result):
 static NSString *DevOwnDiag(void) {
     if (gVer != 656 || !IL2Ready()) return @"6.5.6 only";
     NSMutableString *s = [NSMutableString string]; static void *pm, *pmk; static CFAbsoluteTime at; at = 0;
     void *mgr = DevFindLive("PrivateCarManager", &pm, &pmk, &at);
-    [s appendFormat:@"PrivateCarManager: %s | spawned cars remembered: %lu | gGetInCarAddr: %s", mgr ? "FOUND" : "not found", (unsigned long)gOwnCars.count, gGetInCarAddr ? "set" : "MISSING"];
-    for (NSArray *f in FieldList(mgr)) [s appendFormat:@" | %@(t%@)", f[0], f[1]];
+    [s appendFormat:@"PrivateCarManager: %s | spawned cars remembered: %lu | gGetInCarAddr: %s | last enter: %@", mgr ? "FOUND" : "not found", (unsigned long)gOwnCars.count, gGetInCarAddr ? "set" : "MISSING", gEnterMsg];
     void *p = MyPlayer(); void *nc = NULL, *wc = NULL;
     if (p) { SafeRead((char *)p + OFF_NEARCAR, &nc, 8); SafeRead((char *)p + OFF_WANTCAR, &wc, 8); }
     [s appendFormat:@" | player.nearestCar=%@ carIWantGet=%@", nc ? ObjClassName(nc) : @"null", wc ? ObjClassName(wc) : @"null"];
+    void *car = NULL;
+    if (gOwnCars.count) car = [gOwnCars.lastObject[0] pointerValue];
+    if (!car) car = FindNearestCar();
+    if (car && UAlive(car)) {
+        [s appendFormat:@" | CAR %@ bool fields: ", ObjClassName(car)];
+        for (NSArray *f in FieldList(car)) if ([f[1] intValue] == 2) { unsigned char v = 9; SafeRead((char *)car + [f[2] intValue], &v, 1); [s appendFormat:@"%@=%d, ", f[0], v]; }
+        [s appendString:@" | CAR entry-style methods: "];
+        for (void *k = gIL2.object_get_class(car); k; k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *m;
+            while ((m = gIL2.class_get_methods(k, &it))) { const char *mn = gIL2.method_get_name(m);
+                if (mn && (strcasestr(mn, "getin") || strcasestr(mn, "enter") || strcasestr(mn, "driver") || strcasestr(mn, "owner") || strcasestr(mn, "lock") || strcasestr(mn, "sit")))
+                    [s appendFormat:@"%s%@, ", mn, DevSig(m)]; }
+        }
+    } else [s appendString:@" | no spawned car nearby to inspect - spawn one first, stand next to it, then run this again"];
     return s;
 }
 static void DevVehClaim(void *car, void *go) {   // best effort: point PrivateCarManager._tempCar at the new car when the field type fits
@@ -3338,6 +3414,38 @@ static void DevVehClaim(void *car, void *go) {   // best effort: point PrivateCa
             return;
         }
     }
+}
+static BOOL InCarNow(void) { void *p = MyPlayer(), *cur = NULL; return p && L.carJumpBase > 0 && SafeRead((char *)p + L.carJumpBase, &cur, 8) && cur; }
+static void DevForceEnter(void *car) {
+    void *pl = MyPlayer(); if (!pl || !car || gVer != 656 || !IL2Ready()) return;
+    StealPrepCar(car);
+    *(void **)((char *)pl + OFF_NEARCAR) = car; *(void **)((char *)pl + OFF_WANTCAR) = car;
+    if (gGetInCarAddr) ((void (*)(void *, void *))G(gGetInCarAddr))(pl, NULL);   // layer a: the game's own GetInCar()
+    void *carc = car;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{   // layer b
+        void *p2 = MyPlayer(); if (!p2 || !UAlive(carc)) return;
+        if (InCarNow()) { gEnterMsg = @"GetInCar worked - you are in the car"; return; }
+        NSMutableString *tried = [NSMutableString string];
+        for (void *k = gIL2.object_get_class(carc); k; k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *m;
+            while ((m = gIL2.class_get_methods(k, &it))) {
+                const char *mn = gIL2.method_get_name(m); if (!mn) continue;
+                if (!strcasestr(mn, "getin") && !strcasestr(mn, "enter") && !strcasestr(mn, "setdriver") && strcasecmp(mn, "sit")) continue;
+                if (strcasestr(mn, "exit") || strcasestr(mn, "getout")) continue;
+                unsigned pc = gIL2.method_get_param_count(m); void *exc = NULL;
+                if (pc == 0) gIL2.runtime_invoke(m, carc, NULL, &exc);
+                else if (pc == 1 && gX.method_get_param) {
+                    void *pt = gX.method_get_param(m, 0); if (!pt || gIL2.type_get_type(pt) != 18) continue;
+                    void *pk = DevClassFromType(pt); const char *pn = pk ? gIL2.class_get_name(pk) : NULL;
+                    if (!pn || !strcasestr(pn, "Player")) continue;
+                    void *a[1] = { p2 }; gIL2.runtime_invoke(m, carc, a, &exc);
+                } else continue;
+                [tried appendFormat:@"%s/%u%s, ", mn, pc, exc ? "(threw)" : ""];
+                if (InCarNow()) { gEnterMsg = [NSString stringWithFormat:@"GetInCar did nothing; car method %s put you in the car", mn]; return; }
+            }
+        }
+        gEnterMsg = tried.length ? [NSString stringWithFormat:@"still not in the car. Tried: %@", tried] : @"still not in the car and the car has no GetIn/Enter-style method I can call - send the Log";
+    });
 }
 static NSString *DevVehSpawnEntry(NSArray *e, BOOL getIn) {
     if (gVer != 656 || !IL2Ready()) return @"Vehicles need the 6.5.6 build";
@@ -3368,16 +3476,13 @@ static NSString *DevVehSpawnEntry(NSArray *e, BOOL getIn) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{   // after the car's own scripts have started
         void *pl = MyPlayer(); if (!pl || !UAlive(goc)) return;
         void *arr = NULL; long long n = CompsInChildren(GOTransform(goc), "Assembly-CSharp", "", "CarBehavior", &arr);
-        void *car = n ? ArrAt(arr, 0) : NULL; if (!car) return;
+        void *car = n ? ArrAt(arr, 0) : NULL; if (!car) { gEnterMsg = @"spawned object has no CarBehavior (it is not a car script)"; return; }
         void *k = NULL; SafeRead(car, &k, 8);
         if (!gOwnCars) gOwnCars = [NSMutableArray array];
         [gOwnCars addObject:@[[NSValue valueWithPointer:car], [NSValue valueWithPointer:k]]];
         DevVehClaim(car, goc);
         StealPrepCar(car);
-        if (gi && gGetInCarAddr) {
-            *(void **)((char *)pl + OFF_NEARCAR) = car; *(void **)((char *)pl + OFF_WANTCAR) = car;
-            ((void (*)(void *, void *))G(gGetInCarAddr))(pl, NULL);
-        }
+        if (gi) DevForceEnter(car);
     });
     return net ? [NSString stringWithFormat:@"Spawned %@ - networked, treated as yours: walk up and use the door button%@", e[0], getIn ? @" (getting in...)" : @""]
                : [NSString stringWithFormat:@"Spawned %@ LOCAL ONLY (%@), treated as yours%@", e[0], why, getIn ? @" (getting in...)" : @""];

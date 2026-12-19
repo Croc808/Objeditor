@@ -1,3 +1,4 @@
+// v22.14: networked Pixelmon spawns (pixelmon/<Capitalized> prefabs carry a PhotonView), 10 'Pixelmon net' buttons.
 // v22.13: folder scan via Resources.LoadAll (real names + PhotonView flags), 'spawn next found-with-PV' cycle button.
 // v22.12: vehicle pictures from atlasgame/ag_* (lookup table), spawned garage cars claimed as yours (nearest/want car + door button), Icon + garage diagnostics.
 // v22.11: visual vehicle spawner grid (tap a car picture to spawn it); garage cars tried under four folder spellings; icons copied via render texture.
@@ -3502,6 +3503,16 @@ static NSString *DevPxDiag(void) {
     }
     return s;
 }
+// ===== v22.14 PIXELMON NETWORKED SPAWN =====
+// v22.13's folder scan found a PhotonView-carrying prefab per species under the CAPITALIZED name with no 'object' suffix
+// (e.g. 'pixelmon/Busalbaur') - distinct from the lowercase '...object' prefab DevPxDirect spawns locally. This sends that
+// one through the same Photon Instantiate path DevNetSpawn already uses for mobs/cars, so other players can see it.
+static NSString *DevPxDirectNet(int idx, int count) {
+    if (idx < 0 || idx >= NPX) return @"Pick one specific species (not Random) for a networked spawn";
+    NSString *lo = @(kPx[idx]);
+    NSString *cap = [[lo substringToIndex:1].uppercaseString stringByAppendingString:[lo substringFromIndex:1]];
+    return DevNetSpawn([@"pixelmon/" stringByAppendingString:cap].UTF8String, count);
+}
 // Moves every Pixelmon that already exists in the match to a spiral at your feet. Local to your screen.
 static NSString *DevPxBringAll(void) {
     if (gVer != 656 || !IL2XReady()) return @"Pixelmon needs the 6.5.6 build";
@@ -4975,6 +4986,11 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     for (int i = 0; i < NPX; i++) {
         int idx = i;
         [self action:[NSString stringWithFormat:@"Pixelmon: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirect(idx, gDevCount)]; }];
+    }
+    [self header:@"PIXELMON (NETWORKED - VISIBLE TO OTHERS)" pg:9];
+    for (int i = 0; i < NPX; i++) {
+        int idx = i;
+        [self action:[NSString stringWithFormat:@"Pixelmon net: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirectNet(idx, gDevCount)]; }];
     }
     [self header:@"VEHICLES" pg:9];
     [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];

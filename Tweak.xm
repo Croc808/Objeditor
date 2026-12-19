@@ -1,3 +1,4 @@
+// v22.13: folder scan via Resources.LoadAll (real names + PhotonView flags), 'spawn next found-with-PV' cycle button.
 // v22.12: vehicle pictures from atlasgame/ag_* (lookup table), spawned garage cars claimed as yours (nearest/want car + door button), Icon + garage diagnostics.
 // v22.11: visual vehicle spawner grid (tap a car picture to spawn it); garage cars tried under four folder spellings; icons copied via render texture.
 // v22.10: vehicle spawner (Resources cars/* and privatecars/*, Photon-spawned when the prefab has a PhotonView, else local; optional get-in).
@@ -3131,6 +3132,36 @@ static NSString *DevNetNext(void) {
     NSString *path = gNetFound[gNetNext % gNetFound.count]; gNetNext++;
     return DevNetSpawn(path.UTF8String, gDevCount);
 }
+// ===== v22.13 FOLDER SCAN: real Resources.LoadAll instead of guessed names =====
+// Resources.LoadAll(folder, typeof(GameObject)) returns every GameObject Unity actually has in that Resources
+// subfolder, with its REAL name - no guessing. Anything with a PhotonView is genuinely spawnable to other players.
+static NSMutableArray *gFolderFound; static int gFolderNext; static NSString *gFolderLast;
+static NSString *DevFolderScan(const char *folder) {
+    if (gVer != 656 || !IL2Ready()) return @"Scan needs the 6.5.6 build";
+    void *ty = TypeObj("UnityEngine", "UnityEngine", "GameObject");
+    void *m = MethodOn("UnityEngine", "UnityEngine", "Resources", "LoadAll", 2);
+    if (!ty || !m) return @"Resources.LoadAll(string,Type) not found";
+    void *args[2] = { gIL2.string_new(folder), ty };
+    void *arr = Inv(m, NULL, args); long long n = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0)
+        return [NSString stringWithFormat:@"'%s': nothing found (empty folder, or not a real Resources path in this build)", folder];
+    if (!gFolderFound) gFolderFound = [NSMutableArray array];
+    [gFolderFound removeAllObjects]; gFolderNext = 0; gFolderLast = @(folder);
+    int pv = 0; NSMutableString *names = [NSMutableString string];
+    for (long long i = 0; i < n; i++) {
+        void *go = ArrAt(arr, i); if (!go || !SafeObj(go)) continue;
+        NSString *nm = NameOf(go); BOOL has = DevHasPV(go);
+        if (has) { pv++; [gFolderFound addObject:@[nm, [NSString stringWithFormat:@"%s/%@", folder, nm]]]; }
+        if (names.length < 700) [names appendFormat:@"%@%s, ", nm, has ? "[PV]" : ""];
+    }
+    return [NSString stringWithFormat:@"'%s': %lld real object(s), %d with PhotonView (spawnable to others): %@", folder, n, pv, names.length ? names : @"(none)"];
+}
+static NSString *DevFolderNext(void) {
+    if (!gFolderFound.count) return @"Run a folder scan above first (nothing found yet, or that folder has no networked objects)";
+    NSArray *e = gFolderFound[gFolderNext % gFolderFound.count]; gFolderNext++;
+    return DevNetSpawn([e[1] UTF8String], gDevCount);
+}
+
 // ===== v22.10 VEHICLES =====
 static const char *kVeh[] = {
     "cars/carsedan", "cars/carpolice", "cars/carjeep", "cars/carbus", "cars/carbtr", "cars/carescaladecadillac", "cars/carfireengine", "cars/carhummer_zombie",
@@ -4949,6 +4980,16 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
     [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
     [self action:@"Icon + garage diagnostics" pg:9 act:^{ [me logStr:DevIconDiag()]; [me logStr:DevOwnDiag()]; [me setInfo:@"Icon + garage diagnostics - see Log tab"]; }];
+    [self header:@"MORE NETWORKED SPAWNS (real scan, not guessed)" pg:9];
+    {
+        static const char *kScanFolders[] = { "mobtypes", "enemies", "pixelmon", "titans", "effects", "cars", "privatecars", "mapobjects" };
+        for (int i = 0; i < 8; i++) {
+            const char *folder = kScanFolders[i];
+            [self action:[NSString stringWithFormat:@"Scan '%s/' (lists real names + [PV])", folder] pg:9 act:^{
+                [me logStr:DevFolderScan(folder)]; [me setInfo:@"Scan done - see Log tab for the real names found"]; }];
+        }
+    }
+    [self action:@"Spawn next found-with-PV (cycles the last scan)" pg:9 act:^{ [me setInfo:DevFolderNext()]; }];
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
     [self action:@"Emote RPC diagnostics" pg:9 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];

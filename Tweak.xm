@@ -3264,7 +3264,7 @@ static UIImage *DevTexImageBlit(void *tex) {
 static NSString *gTexWhy = @"";
 static UIImage *DevRGBA(const unsigned char *src, int W, int H, BOOL bgra) {   // src rows are bottom-up (Unity) -> flipped; premultiplied for CoreGraphics
     if (W < 1 || H < 1 || W > 2048 || H > 2048) return nil;
-    NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)W * H * 4]; unsigned char *o = d.mutableBytes;
+    NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)W * H * 4]; unsigned char *o = (unsigned char *)d.mutableBytes;
     for (int y = 0; y < H; y++) {
         const unsigned char *s = src + (size_t)y * W * 4; unsigned char *t = o + (size_t)(H - 1 - y) * W * 4;
         for (int x = 0; x < W; x++, s += 4, t += 4) {
@@ -3308,7 +3308,7 @@ static UIImage *DevTexMetal(void *tex, NSMutableString *why) {
         if (W < 1 || H < 1 || W > 1024 || H > 1024) { [why appendFormat:@"Metal texture size %lux%lu out of range; ", (unsigned long)W, (unsigned long)H]; return nil; }
         NSMutableData *buf = [NSMutableData dataWithLength:W * H * 4];
         [mt getBytes:buf.mutableBytes bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
-        out = DevRGBA(buf.bytes, (int)W, (int)H, bgra);
+        out = DevRGBA((const unsigned char *)buf.bytes, (int)W, (int)H, bgra);
         if (!out) [why appendString:@"Metal bytes could not be turned into an image; "];
     } @catch (NSException *e) { [why appendFormat:@"Metal read threw (%@); ", e.reason ?: e.name]; return nil; }
     return out;
@@ -3357,7 +3357,6 @@ static UIImage *DevVehIcon(NSString *vpath) {
     return nil;
 }
 // What the picture pipeline sees: asset class of an ag_ image and whether each Unity call it needs was found.
-static NSString *DevIconDiag(void) { ... }  function with:
 static NSString *DevIconDiag(void) {
     if (gVer != 656 || !IL2XReady()) return @"Icon diagnostics: 6.5.6 + reflection needed";
     NSMutableString *s = [NSMutableString string];
@@ -3373,7 +3372,6 @@ static NSString *DevIconDiag(void) {
 // What the garage-car claim sees: PrivateCarManager fields and the nearest spawned car.
 static NSString *gEnterMsg = @"no enter attempt yet";
 static NSString *DevSig(void *m);
-static NSString *DevOwnDiag(void) { ... }  function with this one (adds the car's real fields + entry methods + last enter result):
 static NSString *DevOwnDiag(void) {
     if (gVer != 656 || !IL2Ready()) return @"6.5.6 only";
     NSMutableString *s = [NSMutableString string]; static void *pm, *pmk; static CFAbsoluteTime at; at = 0;

@@ -1,3 +1,4 @@
+// v23 (v22.16 NPC skins): NPC spawner grid menu from the mobtypes/ + enemies/ scans; menu version is now v23 (shown on the login screen).
 // v22.15: Sky tab (cloud.fill): fog (enabled/mode/colour/density/start/end) re-applied in EVERY scene, ambient Sky/Equator/Ground (trilight) + reflections,
 //   sun halo/flare strength, skybox texture rebuilt from your Sky/Equator/Ground colours, in-mod skybox image generator. All via il2cpp reflection (6.5.6, both builds).
 // v22.14: networked Pixelmon spawns (pixelmon/<Capitalized> prefabs carry a PhotonView), 10 'Pixelmon net' buttons.
@@ -3609,6 +3610,105 @@ static void DevTick(void) {   // 0.1 s tick from Enforce: "keep dropping" toggle
     DevDropIdx(gDevLastIdx, gDevCount);
 }
 
+// ===== v22.16 NPC SKINS (from your mobtypes/ and enemies/ folder scans - real names, not guessed) =====
+static const char *kNpc[] = {
+    "mobtypes/BeachguysCiv", "mobtypes/BeachguysCiv 1", "mobtypes/BeachguysPas2",
+    "mobtypes/CasualCiv", "mobtypes/CasualCiv1", "mobtypes/CasualCiv2",
+    "mobtypes/ChineeseCiv", "mobtypes/ChineeseCiv 1", "mobtypes/ChineeseCiv 2",
+    "mobtypes/CityPas 1", "mobtypes/CityPas 2", "mobtypes/CityPas 3",
+    "mobtypes/CrazySanta 1", "mobtypes/CrazySanta 2", "mobtypes/CrazySanta 3", "mobtypes/CrazySantaZombie 1",
+    "mobtypes/FiremanPol 1", "mobtypes/FiremanPol 2",
+    "mobtypes/ItalianPas 1", "mobtypes/ItalianPas 2", "mobtypes/ItalianPas 3",
+    "mobtypes/LatinosPas 1", "mobtypes/LatinosPas 2", "mobtypes/LatinosPas 3",
+    "mobtypes/Mexican 1", "mobtypes/Mexican 2", "mobtypes/Mexican 3",
+    "mobtypes/MilitaryAgr 2", "mobtypes/MilitaryAgr 3", "mobtypes/MilitaryAgr 4", "mobtypes/MilitaryAgr 5", "mobtypes/MilitaryPas 1",
+    "mobtypes/NyCasualCiv 1", "mobtypes/NyCasualCiv 2", "mobtypes/NyCasualCiv 3",
+    "mobtypes/PiratsAgr 3", "mobtypes/PiratsPas 1", "mobtypes/PiratsPol 2",
+    "mobtypes/Police 1", "mobtypes/Police 2",
+    "mobtypes/RussianAgr 1", "mobtypes/RussianAgr 2", "mobtypes/RussianAgr 3",
+    "mobtypes/SeamanCiv", "mobtypes/SeamanCiv 1", "mobtypes/SeamanCiv 2",
+    "mobtypes/SportsmenCiv", "mobtypes/SportsmenPas 1", "mobtypes/SportsmenPas 2",
+    "mobtypes/dog", "mobtypes/bunny",
+    "enemies/enemyHuman", "enemies/enemyDog",
+    NULL
+};
+static NSMutableArray *gNpcList; static BOOL gNpcBuilt;   // entries: @[path, @(hasPhotonView)]
+static NSMutableDictionary *gNpcIcons;                     // display name -> UIImage or NSNull
+static void OENpcMenuToggle(void);
+
+static void DevNpcBuild(void) {
+    if (gNpcBuilt || !IL2Ready()) return;
+    gNpcBuilt = YES; gNpcList = [NSMutableArray array];
+    for (int i = 0; kNpc[i]; i++) {
+        void *o = DevResLoad(kNpc[i]);
+        [gNpcList addObject:@[@(kNpc[i]), @(o && SafeObj(o) ? DevHasPV(o) : NO), @(o && SafeObj(o))]];
+    }
+}
+// Tries several real naming conventions for an NPC portrait, since (unlike the vehicles) no icon name has been confirmed from the IPA strings yet.
+// Whichever one Resources.Load actually finds wins; a tile with none found shows its file name instead.
+static UIImage *DevNpcIcon(NSString *path) {
+    NSString *name = path.lastPathComponent;
+    NSString *clean = [[name stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+    NSArray *tries = @[
+        [@"atlasgame/ag_" stringByAppendingString:clean],
+        [@"atlasgame/ag_npc_" stringByAppendingString:clean],
+        [@"atlasgame/ag_portrait_" stringByAppendingString:clean],
+        [@"atlasgame/ag_mob_" stringByAppendingString:clean],
+        [@"atlasnpc/ag_" stringByAppendingString:clean],
+        [@"atlasnpc/" stringByAppendingString:clean],
+        [@"portraits/" stringByAppendingString:clean],
+    ];
+    for (NSString *p in tries) {
+        void *o = DevResLoad(p.UTF8String); if (!o || !SafeObj(o)) continue;
+        UIImage *im = DevTexImage(o); if (im) return im;
+    }
+    return nil;
+}
+static NSString *DevNpcIconDiag(void) {
+    if (gVer != 656 || !IL2XReady()) return @"NPC icon diagnostics: 6.5.6 + reflection needed";
+    DevNpcBuild(); NSMutableString *s = [NSMutableString string]; int found = 0, tried = 0;
+    for (NSArray *e in gNpcList) {
+        tried++; UIImage *im = DevNpcIcon(e[0]);
+        if (im) { found++; if (s.length < 1500) [s appendFormat:@"%@ OK, ", [e[0] lastPathComponent]]; }
+    }
+    return [NSString stringWithFormat:@"%d of %d NPC portraits resolved: %@", found, tried, s.length ? s : @"none"];
+}
+static NSString *DevNpcSpawnEntry(NSArray *e, int count) {
+    if (gVer != 656 || !IL2Ready()) return @"NPCs need the 6.5.6 build";
+    void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
+    const char *path = [e[0] UTF8String]; BOOL hasPV = [e[1] boolValue];
+    void *prefab = DevResLoad(path); if (!prefab || !SafeObj(prefab)) return [NSString stringWithFormat:@"'%s' could not be loaded", path];
+    count = MIN(MAX(count, 1), 20);
+    V3 pp = GetPos(pt); Q4 rot = GetRot(pt);
+    V3 f = { 2 * (rot.x * rot.z + rot.w * rot.y), 0, 1 - 2 * (rot.x * rot.x + rot.y * rot.y) };
+    float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) { f.x = 0; f.z = 1; fl = 1; }
+    f.x /= fl; f.z /= fl; V3 side = { f.z, 0, -f.x };
+    void *pun = hasPV ? DevPunInstantiate() : NULL;
+    ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
+    if (!gDevMobs) gDevMobs = [NSMutableArray array];
+    int net = 0, loc = 0; NSString *err = nil;
+    for (int i = 0; i < count; i++) {
+        float lat = (i - (count - 1) * 0.5f) * 1.6f;
+        V3 pos = { pp.x + f.x * 3.f + side.x * lat, pp.y + 0.5f, pp.z + f.z * 3.f + side.z * lat };
+        void *go = NULL;
+        if (pun) {
+            int grp = 0; void *args[4] = { gIL2.string_new(path), &pos, &rot, &grp }, *exc = NULL;
+            void *r = gIL2.runtime_invoke(pun, NULL, args, &exc);
+            if (exc) { void *gm = IL2MethodUp(gIL2.object_get_class(exc), "get_Message", 0), *e2 = NULL; err = gm ? ReadMStr(gIL2.runtime_invoke(gm, exc, NULL, &e2)) : @"exception"; }
+            else if (r && SafeObj(r)) { go = r; net++; }
+        }
+        if (!go) {
+            go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
+            if (go && SafeObj(go)) { loc++; void *k = NULL; SafeRead(go, &k, 8); [gDevMobs addObject:@[[NSValue valueWithPointer:go], [NSValue valueWithPointer:k]]]; }
+        }
+    }
+    if (!net && !loc) return [NSString stringWithFormat:@"Spawn of '%s' failed", path];
+    NSString *name = [e[0] lastPathComponent];
+    if (net) return [NSString stringWithFormat:@"Spawned %d x %@ over Photon - other players should see it", net, name];
+    return [NSString stringWithFormat:@"Spawned %d x %@ LOCAL ONLY (this skin has no PhotonView, so it can't be shown to others)%@",
+            loc, name, err ? [@" - " stringByAppendingString:err] : @""];
+}
+
 // ===================== v22.15 SKY TAB ENGINE =====================
 // Everything goes through il2cpp reflection on UnityEngine.RenderSettings, so no per-build addresses are needed (works on both 6.5.6 builds).
 // Each group has a master switch. While it is ON its values are written every 0.1 s, so every scene you load gets them (all 38 fog scenes included).
@@ -5208,6 +5308,9 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
     [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
     [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
     [self action:@"Icon + garage diagnostics" pg:9 act:^{ [me logStr:DevIconDiag()]; [me logStr:DevOwnDiag()]; [me setInfo:@"Icon + garage diagnostics - see Log tab"]; }];
+    [self header:@"NPC SKINS" pg:9];
+    [self action:@"Open NPC spawner menu" pg:9 act:^{ OENpcMenuToggle(); [me setInfo:@"NPC spawner opened - close the SoftwareX menu if it covers the grid"]; }];
+    [self action:@"NPC icon diagnostics" pg:9 act:^{ [me logStr:DevNpcIconDiag()]; [me setInfo:@"NPC icon diagnostics - see Log tab"]; }];
     [self header:@"MORE NETWORKED SPAWNS (real scan, not guessed)" pg:9];
     {
         static const char *kScanFolders[] = { "mobtypes", "enemies", "pixelmon", "titans", "effects", "cars", "privatecars", "mapobjects" };
@@ -6108,6 +6211,102 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
     [gWin addSubview:self]; [self reload];
 }
 @end
+
+// ===== v22.16 NPC SKIN GRID MENU =====
+@interface OENpcGrid : UIView <UITextFieldDelegate>
++ (instancetype)shared;
+- (void)toggle;
+@end
+@implementation OENpcGrid {
+    UIScrollView *_sv; UITextField *_search; UILabel *_status, *_title; NSMutableArray *_tiles, *_queue; BOOL _pumping;
+    UIView *_head; OEBtn *_closeB;
+}
++ (instancetype)shared {
+    static OENpcGrid *m; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        CGRect b = gWin.bounds; CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height);
+        CGFloat pw = MIN(W * 0.62, 600), ph = MIN(H * 0.9, 430);
+        m = [[OENpcGrid alloc] initWithFrame:CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph)];
+    });
+    return m;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if (!(self = [super initWithFrame:f])) return nil;
+    __unsafe_unretained OENpcGrid *me = self; CGFloat W = f.size.width, H = f.size.height;
+    self.layer.cornerRadius = 18; self.layer.borderWidth = 1; self.clipsToBounds = YES; self.layer.zPosition = 1100;
+    _tiles = [NSMutableArray array]; _queue = [NSMutableArray array];
+    if (!gNpcIcons) gNpcIcons = [NSMutableDictionary dictionary];
+    _head = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 38)]; [self addSubview:_head];
+    [_head addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    _title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, W - 70, 38)]; _title.text = @"NPC Spawner"; _title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy]; [_head addSubview:_title];
+    _closeB = [OEBtn buttonWithType:UIButtonTypeCustom]; _closeB.frame = CGRectMake(W - 38, 5, 28, 28); _closeB.layer.cornerRadius = 14;
+    [_closeB setTitle:@"×" forState:UIControlStateNormal]; _closeB.titleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    _closeB.act = ^{ [me toggle]; }; [_closeB addTarget:_closeB action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [_head addSubview:_closeB];
+    _search = [[UITextField alloc] initWithFrame:CGRectMake(10, 44, W - 20, 30)]; _search.placeholder = @"Search"; _search.font = [UIFont systemFontOfSize:13];
+    _search.layer.cornerRadius = 10; _search.layer.borderWidth = 1; _search.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)]; _search.leftViewMode = UITextFieldViewModeAlways;
+    _search.autocorrectionType = UITextAutocorrectionTypeNo; _search.autocapitalizationType = UITextAutocapitalizationTypeNone; _search.returnKeyType = UIReturnKeyDone; _search.delegate = self;
+    [_search addTarget:self action:@selector(reload) forControlEvents:UIControlEventEditingChanged]; [self addSubview:_search];
+    _sv = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 80, W, H - 80 - 44)]; _sv.alwaysBounceVertical = YES; [self addSubview:_sv];
+    _status = [[UILabel alloc] initWithFrame:CGRectMake(12, H - 42, W - 24, 38)]; _status.numberOfLines = 2; _status.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; [self addSubview:_status];
+    [self restyle]; return self;
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)t { [t resignFirstResponder]; return YES; }
+- (void)drag:(UIPanGestureRecognizer *)g {
+    CGPoint p = [g translationInView:self.superview]; self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y); [g setTranslation:CGPointZero inView:self.superview];
+}
+- (void)restyle {
+    self.backgroundColor = cBg(); self.layer.borderColor = [cTxt() colorWithAlphaComponent:0.25].CGColor; _head.backgroundColor = cSide();
+    _title.textColor = ContrastOn(cBg()); _closeB.backgroundColor = [cTxt() colorWithAlphaComponent:0.15]; [_closeB setTitleColor:cTxt() forState:UIControlStateNormal];
+    _search.backgroundColor = cBox(); _search.textColor = ContrastOn(cBg()); _search.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor;
+    _status.textColor = cTxt();
+}
+- (void)reload {
+    [self restyle];
+    for (NSDictionary *t in _tiles) [t[@"b"] removeFromSuperview];
+    [_tiles removeAllObjects]; [_queue removeAllObjects];
+    DevNpcBuild();
+    if (!gNpcList.count) { _status.text = @"NPC list is empty - join a match first"; return; }
+    NSString *q = _search.text.lowercaseString; int cols = 5; CGFloat gap = 6, tw = (_sv.bounds.size.width - gap * (cols + 1)) / cols, th = tw + 18, y = gap; int n = 0;
+    __unsafe_unretained OENpcGrid *me = self;
+    for (NSArray *e in gNpcList) {
+        NSString *path = e[0]; if (![e[2] boolValue]) continue;   // not loadable in this build
+        if (q.length && ![path.lowercaseString containsString:q]) continue;
+        int col = n % cols, row = n / cols; n++;
+        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(gap + col * (tw + gap), gap + row * (th + gap), tw, th);
+        b.layer.cornerRadius = 10; b.backgroundColor = cBox(); b.layer.borderWidth = 1; b.layer.borderColor = [cTxt() colorWithAlphaComponent:0.12].CGColor;
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(4, 4, tw - 8, tw - 8)]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.userInteractionEnabled = NO; [b addSubview:iv];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(2, tw - 2, tw - 4, 16)]; l.text = path.lastPathComponent; l.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold];
+        l.textAlignment = NSTextAlignmentCenter; l.textColor = cTxt(); l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; l.userInteractionEnabled = NO; [b addSubview:l];
+        if (![e[1] boolValue]) b.alpha = 0.75;   // dimmed = no PhotonView, local-only
+        b.act = ^{ me->_status.text = DevNpcSpawnEntry(e, gDevCount); };
+        [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        [_sv addSubview:b];
+        id cached = gNpcIcons[path.lastPathComponent];
+        if ([cached isKindOfClass:UIImage.class]) iv.image = cached;
+        else if (!cached) [_queue addObject:@{ @"iv": iv, @"name": path.lastPathComponent, @"path": path }];
+        [_tiles addObject:@{ @"b": b }]; y = gap + (row + 1) * (th + gap);
+    }
+    _sv.contentSize = CGSizeMake(_sv.bounds.size.width, y + 6);
+    _status.text = [NSString stringWithFormat:@"%d shown | full brightness = visible to others, dimmed = local only | tap to spawn", n];
+    [self pump];
+}
+- (void)pump { if (_pumping) return; _pumping = YES; [self pumpStep]; }
+- (void)pumpStep {
+    if (!self.superview || !_queue.count) { _pumping = NO; return; }
+    for (int i = 0; i < 2 && _queue.count; i++) {
+        NSDictionary *t = _queue.firstObject; [_queue removeObjectAtIndex:0];
+        NSString *name = t[@"name"]; id cached = gNpcIcons[name]; UIImage *im = [cached isKindOfClass:UIImage.class] ? cached : nil;
+        if (!cached) { im = DevNpcIcon(t[@"path"]); gNpcIcons[name] = im ?: (id)NSNull.null; }
+        if (im) ((UIImageView *)t[@"iv"]).image = im;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self pumpStep]; });
+}
+- (void)toggle {
+    if (self.superview) { [self endEditing:YES]; [self removeFromSuperview]; return; }
+    [gWin addSubview:self]; [self reload];
+}
+@end
+static void OENpcMenuToggle(void) { [[OENpcGrid shared] toggle]; }
 static void OEVehMenuToggle(void) { [[OEVehGrid shared] toggle]; }
 
 @interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end
@@ -6290,7 +6489,7 @@ static void ShowToast(UIWindow *w, NSString *text) {
     [_main addTarget:self action:@selector(unpress:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_card addSubview:_main];
 
-    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v20.3"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
+    _foot = [self label:11 w:UIFontWeightSemibold c:RGB(0x4A505C)]; _foot.text = @"MOD MADE BY CROC  \u2022  v23"; _foot.textAlignment = NSTextAlignmentCenter; [_card addSubview:_foot];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"croc_user"]; if (saved) _u.text = saved;
     [self setStatus:0 text:@"Ready"];

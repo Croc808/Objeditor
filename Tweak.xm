@@ -1,3 +1,4 @@
+// v22.12: vehicle pictures from atlasgame/ag_* (lookup table), spawned garage cars claimed as yours (nearest/want car + door button), Icon + garage diagnostics.
 // v22.11: visual vehicle spawner grid (tap a car picture to spawn it); garage cars tried under four folder spellings; icons copied via render texture.
 // v22.10: vehicle spawner (Resources cars/* and privatecars/*, Photon-spawned when the prefab has a PhotonView, else local; optional get-in).
 // v22.9: networked-prefab finder (mobtypes/* and enemies/* tested for a PhotonView), 'Spawn dog/bunny (tries network)' with local fallback, Scan + cycle buttons.
@@ -3222,13 +3223,86 @@ static UIImage *DevTexImage(void *tex) {
     if (t2) ObjDestroy(t2);
     return out;
 }
+static NSMutableArray *gOwnCars;   // spawned cars: @[CarBehavior pointer, its class]
+static const char *kVehIcon[][2] = {
+    { "carsnowmobilewhite", "snowmobile" }, { "car_tank_leopard2", "tank_leopard_2" }, { "cartank", "tank" },
+    { "helicopter_g_psni", "helicopter_police" }, { "helicopter_military", "helicopter" },
+    { "car_bmwm3", "car_bmvm3" }, { "car_buggi", "car_buggy_red" }, { "car_cadillac_one", "car_cadillac_one5" },
+    { "car_challengerhemi", "car_challengerhemi-red" }, { "car_dodje_chelendjer", "car_dodge_challenger-blue" },
+    { "car_ferrary", "car_ferrari_blue" }, { "car_gelendewagen", "car_gelendwagen_white" }, { "car_hearse", "car_hearse" },
+    { "car_manta", "car_manta" }, { "car_monstertruck", "car_monstertruck5" }, { "car_nascar", "car_nascar" },
+    { "car_policejeep", "car_policejeep" }, { "car_schoolmonster", "car_schoolmonster" }, { "car_taxi", "city_taxi" },
+    { "car_truk", "car_truck" }, { "carbentley", "car_bentley-blue" }, { "carbunny", "car_bunny_white" },
+    { "carcamaro", "car_camaro6" }, { "carcube", "car_cube-pink" }, { "carevergreen", "evergreen" },
+    { "carhotrod", "car_hotrodcoupe" }, { "carhummer", "car_hummer_red" }, { "carmini", "car_mini" },
+    { "carmustang", "car_mustang" }, { "carporshe_911", "car_porshe_911_red" }, { "carsport", "car_sport_white" },
+    { "carsubaru", "car_subaru_red" }, { "carveyron", "car_veyron_blue" }, { "carveyrontutor", "car_veyron_white" },
+    { "santacar", "carsanta" }, { "santasleigh_ny", "santasleigh_ny" }, { "carwarrior_ny", "warriorny" },
+    { "carmoto_polise", "moto_police" }, { "carmoto_skullbike", "moto_skullbike" }, { "carmoto_suzetti", "moto_suzetti" },
+    { "carsnowmobileblue", "snowmobile2" }, { "armata", "tank_armata" }, { "cartank_t_72", "tank_t72" },
+    { "cartankabrams", "tank_abrams" }, { "cartankleopardnew", "tank_leopard" }, { "cartankmammoth", "tank_mammoth" },
+    { "cartankt34", "tank_t34" }, { "cartankt70", "tank_t70" }, { "cartankwarrior", "tank_warrior" },
+    { "_car_tank_leopardfree", "tank_leopard" }, { "_cartankfree", "tank" }, { "_cartankt70free", "t70_free" },
+    { "titanic_01", "titanic_01" }, { "titanic_02", "titanic_02" }, { "titanic_03", "titanic_03" }, { "titanic_04", "titanic_04" },
+    { NULL, NULL } };
 static UIImage *DevVehIcon(NSString *vpath) {
-    NSString *name = vpath.lastPathComponent;
-    for (NSString *p in @[[@"shopcars/" stringByAppendingString:name], [@"cars/lobbycars/" stringByAppendingString:name]]) {
+    NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
+    for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String)) [tries addObject:[@"atlasgame/ag_" stringByAppendingString:@(kVehIcon[i][1])]];
+    [tries addObject:[@"atlasgame/ag_" stringByAppendingString:name]];
+    for (NSString *p in tries) {
         void *o = DevResLoad(p.UTF8String); if (!o || !SafeObj(o)) continue;
         UIImage *im = DevTexImage(o); if (im) return im;
     }
     return nil;
+}
+// What the picture pipeline sees: asset class of an ag_ image and whether each Unity call it needs was found.
+static NSString *DevIconDiag(void) {
+    if (gVer != 656 || !IL2XReady()) return @"Icon diagnostics: 6.5.6 + reflection needed";
+    NSMutableString *s = [NSMutableString string];
+    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+    void *t2k = img ? gIL2.class_from_name(img, "UnityEngine", "Texture2D") : NULL;
+    [s appendFormat:@"Blit %s, GetTemporary %s, ReleaseTemporary %s, set_active %s, Texture2D ctor %s, ReadPixels %s, EncodeToPNG %s, il2cpp_object_new %s | ",
+        DevBlitM() ? "ok" : "MISSING", MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "GetTemporary", 3) ? "ok" : "MISSING",
+        MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "ReleaseTemporary", 1) ? "ok" : "MISSING", MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "set_active", 1) ? "ok" : "MISSING",
+        (t2k && IL2FindMethod(t2k, ".ctor", 2)) ? "ok" : "MISSING", (t2k && IL2FindMethod(t2k, "ReadPixels", 3)) ? "ok" : "MISSING",
+        (t2k && IL2FindMethod(t2k, "EncodeToPNG", 0)) ? "ok" : "MISSING", dlsym(RTLD_DEFAULT, "il2cpp_object_new") ? "ok" : "MISSING"];
+    const char *tests[] = { "atlasgame/ag_car_hearse", "atlasgame/ag_tank", "atlasgame/ag_titanic_01", "shopcars/car_hearse", NULL };
+    for (int i = 0; tests[i]; i++) {
+        void *o = DevResLoad(tests[i]);
+        if (!o || !SafeObj(o)) { [s appendFormat:@"%s: not found; ", tests[i]]; continue; }
+        UIImage *im = DevTexImage(o);
+        [s appendFormat:@"%s: class %@, picture %@; ", tests[i], ObjClassName(o), im ? [NSString stringWithFormat:@"OK %.0fx%.0f", im.size.width, im.size.height] : @"FAILED"];
+    }
+    return s;
+}
+// What the garage-car claim sees: PrivateCarManager fields and the nearest spawned car.
+static NSString *DevOwnDiag(void) {
+    if (gVer != 656 || !IL2Ready()) return @"6.5.6 only";
+    NSMutableString *s = [NSMutableString string]; static void *pm, *pmk; static CFAbsoluteTime at; at = 0;
+    void *mgr = DevFindLive("PrivateCarManager", &pm, &pmk, &at);
+    [s appendFormat:@"PrivateCarManager: %s | spawned cars remembered: %lu | gGetInCarAddr: %s", mgr ? "FOUND" : "not found", (unsigned long)gOwnCars.count, gGetInCarAddr ? "set" : "MISSING"];
+    for (NSArray *f in FieldList(mgr)) [s appendFormat:@" | %@(t%@)", f[0], f[1]];
+    void *p = MyPlayer(); void *nc = NULL, *wc = NULL;
+    if (p) { SafeRead((char *)p + OFF_NEARCAR, &nc, 8); SafeRead((char *)p + OFF_WANTCAR, &wc, 8); }
+    [s appendFormat:@" | player.nearestCar=%@ carIWantGet=%@", nc ? ObjClassName(nc) : @"null", wc ? ObjClassName(wc) : @"null"];
+    return s;
+}
+static void DevVehClaim(void *car, void *go) {   // best effort: point PrivateCarManager._tempCar at the new car when the field type fits
+    static void *pm, *pmk; static CFAbsoluteTime at; at = 0;
+    void *mgr = DevFindLive("PrivateCarManager", &pm, &pmk, &at); if (!mgr) return;
+    for (void *k = gIL2.object_get_class(mgr); k; k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *fi;
+        while ((fi = gIL2.class_get_fields(k, &it))) {
+            if (gIL2.field_get_flags(fi) & 0x10) continue;
+            const char *fn = gIL2.field_get_name(fi); if (!fn || strcmp(fn, "_tempCar")) continue;
+            void *ty = gIL2.field_get_type(fi); if (!ty || gIL2.type_get_type(ty) != 18) continue;
+            void *tk = DevClassFromType(ty); const char *tn = tk ? gIL2.class_get_name(tk) : NULL; if (!tn) continue;
+            size_t off = gIL2.field_get_offset(fi);
+            if (!strcmp(tn, "GameObject")) *(void **)((char *)mgr + off) = go;
+            else if (KindOf(car, tn)) *(void **)((char *)mgr + off) = car;
+            return;
+        }
+    }
 }
 static NSString *DevVehSpawnEntry(NSArray *e, BOOL getIn) {
     if (gVer != 656 || !IL2Ready()) return @"Vehicles need the 6.5.6 build";
@@ -3255,18 +3329,43 @@ static NSString *DevVehSpawnEntry(NSArray *e, BOOL getIn) {
         go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &rot);
         if (!go || !SafeObj(go)) return [NSString stringWithFormat:@"Spawn of '%s' failed (%@)", path, why];
     }
-    if (getIn && gGetInCarAddr) {
-        void *goc = go;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            void *pl = MyPlayer(); if (!pl || !UAlive(goc)) return;
-            void *arr = NULL; long long n = CompsInChildren(GOTransform(goc), "Assembly-CSharp", "", "CarBehavior", &arr);
-            void *car = n ? ArrAt(arr, 0) : NULL; if (!car) return;
+    void *goc = go; BOOL gi = getIn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{   // after the car's own scripts have started
+        void *pl = MyPlayer(); if (!pl || !UAlive(goc)) return;
+        void *arr = NULL; long long n = CompsInChildren(GOTransform(goc), "Assembly-CSharp", "", "CarBehavior", &arr);
+        void *car = n ? ArrAt(arr, 0) : NULL; if (!car) return;
+        void *k = NULL; SafeRead(car, &k, 8);
+        if (!gOwnCars) gOwnCars = [NSMutableArray array];
+        [gOwnCars addObject:@[[NSValue valueWithPointer:car], [NSValue valueWithPointer:k]]];
+        DevVehClaim(car, goc);
+        StealPrepCar(car);
+        if (gi && gGetInCarAddr) {
             *(void **)((char *)pl + OFF_NEARCAR) = car; *(void **)((char *)pl + OFF_WANTCAR) = car;
             ((void (*)(void *, void *))G(gGetInCarAddr))(pl, NULL);
-        });
+        }
+    });
+    return net ? [NSString stringWithFormat:@"Spawned %@ - networked, treated as yours: walk up and use the door button%@", e[0], getIn ? @" (getting in...)" : @""]
+               : [NSString stringWithFormat:@"Spawned %@ LOCAL ONLY (%@), treated as yours%@", e[0], why, getIn ? @" (getting in...)" : @""];
+}
+
+static void OwnCarsTick(void) {
+    static CFAbsoluteTime last;
+    if (!gOwnCars.count || gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < 0.25) return; last = now;
+    void *p = MyPlayer(); if (!p || L.carJumpBase < 0) return;
+    void *cur = NULL; if (!SafeRead((char *)p + L.carJumpBase, &cur, 8) || cur) return;   // already driving
+    void *pt = GetTransform(p); if (!pt) return; V3 pp = GetPos(pt);
+    void *best = NULL; float bd = 144.f;
+    for (int i = (int)gOwnCars.count - 1; i >= 0; i--) {
+        NSArray *en = gOwnCars[i]; void *c = [en[0] pointerValue], *k = [en[1] pointerValue], *k2 = NULL;
+        if (!SafeRead(c, &k2, 8) || k2 != k || !UAlive(c)) { [gOwnCars removeObjectAtIndex:i]; continue; }
+        void *t = GetTransform(c); if (!t) continue;
+        V3 q = GetPos(t); float dx = q.x - pp.x, dy = q.y - pp.y, dz = q.z - pp.z, d = dx*dx + dy*dy + dz*dz;
+        if (d < bd) { bd = d; best = c; }
     }
-    return net ? [NSString stringWithFormat:@"Spawned %@ - networked, drivable%@", e[0], getIn ? @" (getting in...)" : @""]
-               : [NSString stringWithFormat:@"Spawned %@ LOCAL ONLY (%@)%@", e[0], why, getIn ? @" (getting in...)" : @""];
+    if (!best) return;
+    *(void **)((char *)p + OFF_NEARCAR) = best; *(void **)((char *)p + OFF_WANTCAR) = best;
+    StealPrepCar(best); ShowGetInCarButton();
 }
 // ===== v22.7 PIXELMON =====
 static const char *kPx[] = { "busalbaur", "butaz", "buttlyfer", "chadenmarr", "eve", "pachiku", "pedige", "squitrel", "swokpole", "tarata" };
@@ -3488,6 +3587,7 @@ static void Enforce(void) {
     PhotonHostTick(); PhChatTick();   // v21.9
     OEEmoteTick();
     DevTick();   // v22.0
+    OwnCarsTick();   // v22.12
 }
 
 static NSString *NewMsg(NSString *n, BOOL on) {
@@ -4848,6 +4948,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7 };   // page -> 
     [self header:@"VEHICLES" pg:9];
     [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
     [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
+    [self action:@"Icon + garage diagnostics" pg:9 act:^{ [me logStr:DevIconDiag()]; [me logStr:DevOwnDiag()]; [me setInfo:@"Icon + garage diagnostics - see Log tab"]; }];
     [self header:@"DIAGNOSTICS" pg:9];
     [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
     [self action:@"Emote RPC diagnostics" pg:9 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];

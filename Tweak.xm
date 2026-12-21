@@ -3407,35 +3407,34 @@ static void DevTexScreenshotAsync(void *tex, void (^done)(UIImage *)) {
         done(im);
     });
 }
+// Tries each Resources path in turn; the first texture that yields a screenshot wins. The block reaches itself through a holder array (not a direct capture),
+// which keeps -Warc-retain-cycles quiet, and the holder is emptied at the end so nothing leaks.
+static void DevIconChain(NSArray *tries, BOOL sprites, void (^done)(UIImage *)) {
+    NSMutableArray *holder = [NSMutableArray arrayWithObject:NSNull.null]; __block int idx = 0;
+    void (^step)(void) = ^{
+        void (^again)(void) = holder.count ? holder[0] : nil; if (!again) return;
+        if (idx >= (int)tries.count) { [holder removeAllObjects]; done(nil); return; }
+        NSString *p = tries[idx++]; void *o = DevResLoad(p.UTF8String);
+        if (!o || !SafeObj(o)) { again(); return; }
+        NSString *cn = ObjClassName(o); void *tex = o;
+        if (sprites && [cn isEqualToString:@"Sprite"]) tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), o, NULL);
+        if (!tex || ![ObjClassName(tex) isEqualToString:@"Texture2D"]) { again(); return; }
+        DevTexScreenshotAsync(tex, ^(UIImage *im) { if (im) { [holder removeAllObjects]; done(im); } else again(); });
+    };
+    holder[0] = step; step();
+}
 static void DevVehIconAsync(NSString *vpath, void (^done)(UIImage *)) {
     NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
     for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String)) [tries addObject:[@"atlasgame/ag_" stringByAppendingString:@(kVehIcon[i][1])]];
     [tries addObject:[@"atlasgame/ag_" stringByAppendingString:name]];
     [tries addObject:[@"shopcars/" stringByAppendingString:name]];   // v23.2: the shop's own icons, per your screenshot
-    __block int idx = 0; __block void (^tryNext)(void);
-    tryNext = ^{
-        if (idx >= (int)tries.count) { done(nil); return; }
-        NSString *p = tries[idx++]; void *o = DevResLoad(p.UTF8String);
-        if (!o || !SafeObj(o)) { tryNext(); return; }
-        NSString *cn = ObjClassName(o); void *tex = o;
-        if ([cn isEqualToString:@"Sprite"]) tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), o, NULL);
-        if (!tex || ![ObjClassName(tex) isEqualToString:@"Texture2D"]) { tryNext(); return; }
-        DevTexScreenshotAsync(tex, ^(UIImage *im) { if (im) done(im); else tryNext(); });
-    };
-    tryNext();
+    DevIconChain(tries, YES, done);
 }
 static void DevNpcIconAsync(NSString *path, void (^done)(UIImage *)) {
     NSString *clean = [[path.lastPathComponent stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
     NSArray *tries = @[[@"atlasgame/ag_" stringByAppendingString:clean], [@"atlasgame/ag_npc_" stringByAppendingString:clean],
                        [@"atlasgame/ag_portrait_" stringByAppendingString:clean], [@"portraits/" stringByAppendingString:clean]];
-    __block int idx = 0; __block void (^tryNext)(void);
-    tryNext = ^{
-        if (idx >= (int)tries.count) { done(nil); return; }
-        void *o = DevResLoad(((NSString *)tries[idx++]).UTF8String);
-        if (!o || !SafeObj(o) || ![ObjClassName(o) isEqualToString:@"Texture2D"]) { tryNext(); return; }
-        DevTexScreenshotAsync(o, ^(UIImage *im) { if (im) done(im); else tryNext(); });
-    };
-    tryNext();
+    DevIconChain(tries, NO, done);
 }
 __attribute__((unused)) static UIImage *DevVehIcon(NSString *vpath) {
     NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];

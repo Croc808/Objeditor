@@ -1,3 +1,6 @@
+// v23.3: Sky tab: fog/ambient also written into the game's own water-fog script fields (startFog*/previousFog*/previousAmbientLight) so the game stops overwriting them; 'fog follows skybox' auto colour;
+//   ambient strength; 'load this scene's values' button; 5 skybox templates (Day, Morning, Route 66, Night, Night horizon) read from the game's own sky textures.
+// v23.2: door enter via GetIn(Humanoid, seat); door button forced every 20 ms; shop icons via a GPU quad screenshot (DevTexScreenshotAsync); async icon pumps.
 // v23.1: vehicle pictures via GetPixels32 / Metal read (Blit is stripped); layered car entry (DevForceEnter); richer icon + garage diagnostics.
 // v23 (v22.16 NPC skins): NPC spawner grid menu from the mobtypes/ + enemies/ scans; menu version is now v23 (shown on the login screen).
 // v22.16: Sky tab fix. Skybox texture filled via Texture2D.LoadImage (PNG) because SetPixels32 is stripped from this build; read back + verified before it is applied (no more grey sky).
@@ -998,7 +1001,7 @@ static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (define
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { OEMoveTick(); ShowGetInCarButton(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -3346,7 +3349,95 @@ static const char *kVehIcon[][2] = {
     { "_car_tank_leopardfree", "tank_leopard" }, { "_cartankfree", "tank" }, { "_cartankt70free", "t70_free" },
     { "titanic_01", "titanic_01" }, { "titanic_02", "titanic_02" }, { "titanic_03", "titanic_03" }, { "titanic_04", "titanic_04" },
     { NULL, NULL } };
-static UIImage *DevVehIcon(NSString *vpath) {
+static UIView *OEVehGridIfShown(void);
+static UIView *OENpcGridIfShown(void);
+static void *DevCreatePrimitiveQuad(void) {
+    void *m = MethodOn("UnityEngine", "UnityEngine", "GameObject", "CreatePrimitive", 1); if (!m) return NULL;
+    int quad = 5; void *a[1] = { &quad }; return Inv(m, NULL, a);
+}
+static BOOL DevWorldToScreen(void *cam, V3 world, V3 *out) {
+    void *m = MethodOn("UnityEngine", "UnityEngine", "Camera", "WorldToScreenPoint", 1); if (!m) return NO;
+    void *a[1] = { &world }; void *r = Inv(m, cam, a);
+    return r && SafeRead((char *)r + 0x10, out, sizeof(V3));
+}
+static UIImage *DevCropWindow(CGRect px) {
+    UIWindow *w = gWin; if (!w || px.size.width < 4 || px.size.height < 4) return nil;
+    CGFloat scale = UIScreen.mainScreen.scale;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat]; fmt.scale = scale; fmt.opaque = YES;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds format:fmt];
+    UIImage *full = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:YES]; }];
+    if (!full.CGImage) return nil;
+    CGRect crop = CGRectMake(px.origin.x * scale, px.origin.y * scale, px.size.width * scale, px.size.height * scale);
+    CGImageRef cg = CGImageCreateWithImageInRect(full.CGImage, crop);
+    UIImage *out = cg ? [UIImage imageWithCGImage:cg scale:scale orientation:UIImageOrientationUp] : nil;
+    if (cg) CGImageRelease(cg); return out;
+}
+// GPU screenshot route: Blit/GetPixels32/GetNativeTexturePtr are all stripped in this build (confirmed by your diagnostics),
+// so this renders the REAL texture with the REAL GPU via a disposable quad instead of asking Unity's script API for bytes.
+static void DevTexScreenshotAsync(void *tex, void (^done)(UIImage *)) {
+    if (!tex || !IL2Ready() || !gWin) { done(nil); return; }
+    void *cam = MainCam(); if (!cam) { done(nil); return; }
+    void *quadGO = DevCreatePrimitiveQuad(); if (!quadGO || !SafeObj(quadGO)) { done(nil); return; }
+    void *carr = NULL; long long cn = CompsInChildren(GOTransform(quadGO), "UnityEngine", "UnityEngine", "Collider", &carr);
+    for (long long i = 0; i < cn && carr; i++) { void *c = ArrAt(carr, i); if (c) ObjDestroyNow(c); }
+    void *rarr = NULL; long long rn = CompsInChildren(GOTransform(quadGO), "UnityEngine", "UnityEngine", "MeshRenderer", &rarr);
+    void *rend = rn ? ArrAt(rarr, 0) : NULL;
+    void *gmat = MethodOn("UnityEngine", "UnityEngine", "Renderer", "get_material", 0), *mat = (rend && gmat) ? Inv(gmat, rend, NULL) : NULL;
+    void *smt = MethodOn("UnityEngine", "UnityEngine", "Material", "set_mainTexture", 1);
+    if (!mat || !smt) { ObjDestroy(quadGO); done(nil); return; }
+    void *ta[1] = { tex }; Inv(smt, mat, ta);
+    void *ct = GetTransform(cam); V3 cp = GetPos(ct); Q4 cq = GetRot(ct);
+    V3 fwd = { 2 * (cq.x * cq.z + cq.w * cq.y), 2 * (cq.y * cq.z - cq.w * cq.x), 1 - 2 * (cq.x * cq.x + cq.y * cq.y) };
+    V3 center = { cp.x + fwd.x * 3.f, cp.y + fwd.y * 3.f, cp.z + fwd.z * 3.f };
+    void *qt = GOTransform(quadGO); SetPos(qt, center); SetRot(qt, cq); SetScale(qt, (V3){1.2f, 1.2f, 1.2f});
+    V3 c1, c2;
+    BOOL okc = DevWorldToScreen(cam, (V3){center.x - 0.6f, center.y - 0.6f, center.z}, &c1) &&
+               DevWorldToScreen(cam, (V3){center.x + 0.6f, center.y + 0.6f, center.z}, &c2);
+    if (!okc) { ObjDestroy(quadGO); done(nil); return; }
+    CGFloat sw = UIScreen.mainScreen.bounds.size.width, sh = UIScreen.mainScreen.bounds.size.height;
+    CGFloat screenW = ScreenW() ?: sw, screenH = ScreenH() ?: sh;
+    CGFloat x0 = MIN(c1.x, c2.x) / screenW * sw, x1 = MAX(c1.x, c2.x) / screenW * sw;
+    CGFloat y0 = sh - MAX(c1.y, c2.y) / screenH * sh, y1 = sh - MIN(c1.y, c2.y) / screenH * sh;
+    CGRect crop = CGRectMake(MAX(x0, 0), MAX(y0, 0), MIN(x1 - x0, sw), MIN(y1 - y0, sh));
+    UIView *vg = OEVehGridIfShown(), *ng = OENpcGridIfShown();
+    CGFloat vgA = vg.alpha, ngA = ng.alpha; vg.alpha = 0; ng.alpha = 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIImage *im = DevCropWindow(crop); vg.alpha = vgA; ng.alpha = ngA;
+        if (SafeObj(quadGO)) ObjDestroy(quadGO);
+        done(im);
+    });
+}
+static void DevVehIconAsync(NSString *vpath, void (^done)(UIImage *)) {
+    NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
+    for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String)) [tries addObject:[@"atlasgame/ag_" stringByAppendingString:@(kVehIcon[i][1])]];
+    [tries addObject:[@"atlasgame/ag_" stringByAppendingString:name]];
+    [tries addObject:[@"shopcars/" stringByAppendingString:name]];   // v23.2: the shop's own icons, per your screenshot
+    __block int idx = 0; __block void (^tryNext)(void);
+    tryNext = ^{
+        if (idx >= (int)tries.count) { done(nil); return; }
+        NSString *p = tries[idx++]; void *o = DevResLoad(p.UTF8String);
+        if (!o || !SafeObj(o)) { tryNext(); return; }
+        NSString *cn = ObjClassName(o); void *tex = o;
+        if ([cn isEqualToString:@"Sprite"]) tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), o, NULL);
+        if (!tex || ![ObjClassName(tex) isEqualToString:@"Texture2D"]) { tryNext(); return; }
+        DevTexScreenshotAsync(tex, ^(UIImage *im) { if (im) done(im); else tryNext(); });
+    };
+    tryNext();
+}
+static void DevNpcIconAsync(NSString *path, void (^done)(UIImage *)) {
+    NSString *clean = [[path.lastPathComponent stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+    NSArray *tries = @[[@"atlasgame/ag_" stringByAppendingString:clean], [@"atlasgame/ag_npc_" stringByAppendingString:clean],
+                       [@"atlasgame/ag_portrait_" stringByAppendingString:clean], [@"portraits/" stringByAppendingString:clean]];
+    __block int idx = 0; __block void (^tryNext)(void);
+    tryNext = ^{
+        if (idx >= (int)tries.count) { done(nil); return; }
+        void *o = DevResLoad(((NSString *)tries[idx++]).UTF8String);
+        if (!o || !SafeObj(o) || ![ObjClassName(o) isEqualToString:@"Texture2D"]) { tryNext(); return; }
+        DevTexScreenshotAsync(o, ^(UIImage *im) { if (im) done(im); else tryNext(); });
+    };
+    tryNext();
+}
+__attribute__((unused)) static UIImage *DevVehIcon(NSString *vpath) {
     NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
     for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String)) [tries addObject:[@"atlasgame/ag_" stringByAppendingString:@(kVehIcon[i][1])]];
     [tries addObject:[@"atlasgame/ag_" stringByAppendingString:name]];
@@ -3414,35 +3505,52 @@ static void DevVehClaim(void *car, void *go) {   // best effort: point PrivateCa
     }
 }
 static BOOL InCarNow(void) { void *p = MyPlayer(), *cur = NULL; return p && L.carJumpBase > 0 && SafeRead((char *)p + L.carJumpBase, &cur, 8) && cur; }
+static void *DevHumanoidComp(void *p) {
+    void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "Humanoid", &arr);
+    if (n) return ArrAt(arr, 0);
+    void *marr = NULL; long long mn = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "MonoBehaviour", &marr);
+    for (long long i = 0; i < mn && marr; i++) { void *c = ArrAt(marr, i); if (c && UAlive(c) && ![ObjClassName(c) compare:@"Humanoid"]) return c; }
+    return NULL;
+}
 static void DevForceEnter(void *car) {
     void *pl = MyPlayer(); if (!pl || !car || gVer != 656 || !IL2Ready()) return;
     StealPrepCar(car);
     *(void **)((char *)pl + OFF_NEARCAR) = car; *(void **)((char *)pl + OFF_WANTCAR) = car;
     if (gGetInCarAddr) ((void (*)(void *, void *))G(gGetInCarAddr))(pl, NULL);   // layer a: the game's own GetInCar()
     void *carc = car;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{   // layer b
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         void *p2 = MyPlayer(); if (!p2 || !UAlive(carc)) return;
         if (InCarNow()) { gEnterMsg = @"GetInCar worked - you are in the car"; return; }
+        void *hum = DevHumanoidComp(p2);
+        if (hum) for (void *k = gIL2.object_get_class(carc); k; k = gIL2.class_get_parent(k)) {
+            void *it = NULL, *m;
+            while ((m = gIL2.class_get_methods(k, &it))) {
+                const char *mn = gIL2.method_get_name(m); if (!mn || strcasecmp(mn, "GetIn") || gIL2.method_get_param_count(m) != 2) continue;
+                void *pt0 = gX.method_get_param(m, 0); if (!pt0 || gIL2.type_get_type(pt0) != 18) continue;
+                void *pk = DevClassFromType(pt0); const char *pn = pk ? gIL2.class_get_name(pk) : NULL;
+                if (!pn || strcmp(pn, "Humanoid")) continue;
+                for (int seat = 0; seat < 2; seat++) {
+                    void *a[2] = { hum, &seat }, *exc = NULL; gIL2.runtime_invoke(m, carc, a, &exc);
+                    if (InCarNow()) { gEnterMsg = [NSString stringWithFormat:@"GetIn(Humanoid, seat %d) worked", seat]; return; }
+                }
+            }
+        }
         NSMutableString *tried = [NSMutableString string];
         for (void *k = gIL2.object_get_class(carc); k; k = gIL2.class_get_parent(k)) {
             void *it = NULL, *m;
             while ((m = gIL2.class_get_methods(k, &it))) {
                 const char *mn = gIL2.method_get_name(m); if (!mn) continue;
-                if (!strcasestr(mn, "getin") && !strcasestr(mn, "enter") && !strcasestr(mn, "setdriver") && strcasecmp(mn, "sit")) continue;
+                if (!strcasestr(mn, "getin") || strcasestr(mn, "instance") || strcasestr(mn, "instantiate")) continue;
                 if (strcasestr(mn, "exit") || strcasestr(mn, "getout")) continue;
                 unsigned pc = gIL2.method_get_param_count(m); void *exc = NULL;
                 if (pc == 0) gIL2.runtime_invoke(m, carc, NULL, &exc);
-                else if (pc == 1 && gX.method_get_param) {
-                    void *pt = gX.method_get_param(m, 0); if (!pt || gIL2.type_get_type(pt) != 18) continue;
-                    void *pk = DevClassFromType(pt); const char *pn = pk ? gIL2.class_get_name(pk) : NULL;
-                    if (!pn || !strcasestr(pn, "Player")) continue;
-                    void *a[1] = { p2 }; gIL2.runtime_invoke(m, carc, a, &exc);
-                } else continue;
+                else continue;
                 [tried appendFormat:@"%s/%u%s, ", mn, pc, exc ? "(threw)" : ""];
-                if (InCarNow()) { gEnterMsg = [NSString stringWithFormat:@"GetInCar did nothing; car method %s put you in the car", mn]; return; }
+                if (InCarNow()) { gEnterMsg = [NSString stringWithFormat:@"car method %s put you in the car", mn]; return; }
             }
         }
-        gEnterMsg = tried.length ? [NSString stringWithFormat:@"still not in the car. Tried: %@", tried] : @"still not in the car and the car has no GetIn/Enter-style method I can call - send the Log";
+        gEnterMsg = hum ? [NSString stringWithFormat:@"GetIn(Humanoid,seat) ran but didn't work. Other tries: %@", tried]
+                        : @"no Humanoid component found on your player - send the Log from 'Icon + garage diagnostics'";
     });
 }
 static NSString *DevVehSpawnEntry(NSArray *e, BOOL getIn) {
@@ -3812,18 +3920,59 @@ static NSString *DevNpcSpawnEntry(NSArray *e, int count) {
             loc, name, err ? [@" - " stringByAppendingString:err] : @""];
 }
 
-// ===================== v22.16 SKY TAB ENGINE =====================
-// Checked against this game's global-metadata.dat. Present: RenderSettings fogColor/fogDensity/fogStartDistance/fogEndDistance/ambientLight setters,
-// Light.intensity, Texture2D.LoadImage/SetPixels/SetPixel/Apply/GetPixels32, Material.mainTexture. STRIPPED (cannot be called): RenderSettings.fog/fogMode, ambientMode and the
-// Sky/Equator/Ground ambient colours, halo/flare strength, reflections, Texture2D.SetPixels32, Application.loadedLevel.
-// Each group has a master switch. While it is ON its values are written every 0.1 s, so every scene you load gets them. The scene's own values are captured right after a
-// scene loads (before we write) and put back when the switch goes OFF.
-static BOOL gSkFog, gSkFogOn = YES, gSkAmb, gSkSun, gSkBox, gSkBoxDirty = YES;
-static float gSkDens = 0.002f, gSkStart = 50.f, gSkEnd = 800.f, gSkSunMul = 1.f;
+// ===================== v23.3 SKY TAB ENGINE =====================
+// Present in this game build: RenderSettings fogColor/fogDensity/fogStartDistance/fogEndDistance/ambientLight setters, Light.intensity, Texture2D.LoadImage/SetPixels/SetPixel/Apply/GetPixels32,
+// Material.mainTexture. STRIPPED: RenderSettings.fog/fogMode, ambientMode + sky/equator/ground ambient, halo/flare, reflections, Texture2D.SetPixels32, Application.loadedLevel.
+// Each group has a master switch. While ON its values are written every 0.1 s (so every scene you load gets them) AND into the game's own water-fog script, which otherwise rewrites them.
+static BOOL gSkFog, gSkFogOn = YES, gSkFogAuto, gSkAmb, gSkSun, gSkBox, gSkBoxDirty = YES;
+static float gSkDens = 0.002f, gSkStart = 50.f, gSkEnd = 190.f, gSkSunMul = 1.f, gSkAmbMul = 1.f;
 static Col gSkFogC = {0.502f, 0.620f, 0.671f, 1}, gSkSky = {0.f, 0.541f, 0.937f, 1}, gSkEq = {0.678f, 0.886f, 0.988f, 1},
            gSkGnd = {0.431f, 0.549f, 0.627f, 1}, gSkAmbC = {0.490f, 0.620f, 0.670f, 1};
 static UIImageView *gSkPrev;
 static NSString *gSkBoxMsg = @"Skybox rebuild: not started";
+static NSMutableDictionary *gSkHexSet;   // key -> block(unsigned hex): lets the engine move the Sky tab's colour boxes
+
+// ---- skybox templates: 24 colour stops, index 0 = bottom (horizon / ground), index 23 = top (zenith). Read from the game's own textures. ----
+#define SK_NS 24
+#define SK_NT 5
+static const char *kSkTplName[SK_NT] = { "Day", "Morning", "Route 66", "Night", "Night horizon" };
+static const unsigned kSkTpl[SK_NT][SK_NS] = {
+    { 0xADE2FC, 0xADE2FC, 0xAAE1FD, 0xA4DEFE, 0x9DDAFC, 0x94D7FC, 0x89D3FB, 0x7ECEF8, 0x73C9F9, 0x68C5FA, 0x5DC1FA, 0x53BDFC, 0x48B9FD, 0x3CB4FC, 0x32AFFD, 0x25ABFD, 0x1AA4FC, 0x109DFA, 0x0696F5, 0x0190F3, 0x008CF1, 0x008AEF, 0x008AEF, 0x008AEF },
+    { 0xC7AFAA, 0xC7AFAA, 0xC7B1AA, 0xC7B1AA, 0xC8B1AA, 0xEAC187, 0xE7B48A, 0xC3A3A5, 0xA8A1B5, 0x92A9BE, 0x75AFBF, 0x65AFBE, 0x5DA7B9, 0x599DB2, 0x5592AA, 0x4D849F, 0x497896, 0x457292, 0x456C8E, 0x41668A, 0x41648A, 0x41648A, 0x41648A, 0x41648A },
+    { 0x926A5D, 0x926A5D, 0x926A5D, 0x9F776D, 0xB38777, 0xCF9981, 0xE8A986, 0xEBA783, 0xE29B75, 0xD18B69, 0xBE7F66, 0xB57B69, 0xA7776D, 0x997272, 0x896F79, 0x826C7D, 0x7C6B7D, 0x756A82, 0x716982, 0x6D6886, 0x696686, 0x696686, 0x696686, 0x696686 },
+    { 0x2C467F, 0x2B447D, 0x2A437B, 0x274077, 0x243D72, 0x22396D, 0x203667, 0x1D3163, 0x1A2D5E, 0x182A59, 0x152654, 0x10224F, 0x0F1F4A, 0x0D1C47, 0x091B45, 0x091A45, 0x081A44, 0x091A43, 0x091A44, 0x091A44, 0x081A43, 0x081A43, 0x081A44, 0x071943 },
+    { 0x2D487F, 0x2C477E, 0x2C477E, 0x2B457C, 0x2B447C, 0x2A437B, 0x29427A, 0x2A4079, 0x294077, 0x294074, 0x283F73, 0x273E72, 0x263D71, 0x243B6E, 0x23396D, 0x22376C, 0x21366B, 0x203768, 0x1F3666, 0x1D3465, 0x1C3263, 0x1B3162, 0x1A3060, 0x182E5F },
+};
+static int gSkTpl = -1;   // -1 = your own Sky / Equator / Ground colours, 0..4 = a template
+static void SkSample(float t, float c[3]) {   // colour of the sky gradient at height t (0 = horizon/ground row, 1 = zenith)
+    t = fminf(fmaxf(t, 0.f), 1.f);
+    if (gSkTpl >= 0 && gSkTpl < SK_NT) {
+        float x = t * (SK_NS - 1); int i = (int)x; if (i > SK_NS - 2) i = SK_NS - 2; float f = x - (float)i;
+        unsigned a = kSkTpl[gSkTpl][i], b = kSkTpl[gSkTpl][i + 1];
+        for (int k = 0; k < 3; k++) { int sh = 16 - 8 * k; float A = (float)((a >> sh) & 255), B = (float)((b >> sh) & 255); c[k] = (A + (B - A) * f) / 255.f; }
+        return;
+    }
+    float s = fminf(fmaxf((t - 0.06f) / 0.82f, 0.f), 1.f); s = s * s * (3.f - 2.f * s);
+    float g = fminf(fmaxf((0.035f - t) / 0.035f, 0.f), 1.f);
+    c[0] = gSkEq.r + (gSkSky.r - gSkEq.r) * s; c[1] = gSkEq.g + (gSkSky.g - gSkEq.g) * s; c[2] = gSkEq.b + (gSkSky.b - gSkEq.b) * s;
+    c[0] += (gSkGnd.r - c[0]) * g; c[1] += (gSkGnd.g - c[1]) * g; c[2] += (gSkGnd.b - c[2]) * g;
+}
+static Col SkHorizonCol(void) { float c[3]; SkSample(0.08f, c); Col o = { c[0], c[1], c[2], 1 }; return o; }   // what "fog follows the skybox" uses
+static void SkFogColorNow(Col *c) { *c = gSkFogAuto ? SkHorizonCol() : gSkFogC; }
+static void SkSetHexCol(NSString *key, Col c) {
+    void (^b)(unsigned) = gSkHexSet[key]; if (!b) return;
+    unsigned v = ((unsigned)(fminf(fmaxf(c.r, 0), 1) * 255.f + .5f) << 16) | ((unsigned)(fminf(fmaxf(c.g, 0), 1) * 255.f + .5f) << 8) | (unsigned)(fminf(fmaxf(c.b, 0), 1) * 255.f + .5f);
+    b(v);
+}
+static void SkTplSelect(int idx) {   // idx -1 = own colours. A template also fills the Sky / Equator / Ground boxes with its own top / horizon / bottom colours.
+    gSkTpl = idx; gSkBoxDirty = YES;
+    [NSUserDefaults.standardUserDefaults setInteger:idx + 1 forKey:@"oe_sk_tpl"];
+    if (idx < 0 || idx >= SK_NT) return;
+    float t[3], h[3], b[3]; SkSample(1.f, t); SkSample(0.08f, h); SkSample(0.f, b);
+    Col top = { t[0], t[1], t[2], 1 }, hor = { h[0], h[1], h[2], 1 }, bot = { b[0], b[1], b[2], 1 };
+    gSkSky = top; gSkEq = hor; gSkGnd = bot;
+    SkSetHexCol(@"sky", top); SkSetHexCol(@"eq", hor); SkSetHexCol(@"gnd", bot);
+}
 
 static void *SkM(const char *n, int pc) { return MethodOn("UnityEngine", "UnityEngine", "RenderSettings", n, pc); }
 static BOOL SkInv(void *m, void *obj, void **args) {
@@ -3851,6 +4000,71 @@ static void SkAmbFlat(Col c) {
     ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); if (f) ((void (*)(Col *))f)(&c);
 }
 
+// ---- the game's OWN fog script. It keeps the scene's fog / ambient in fields named startFogColor / startFogDensity / startFogStartDistance / startFogEndDistance /
+//   previousFogColor / previousAmbientLight and writes them back into the scene settings (that is what overwrote the old Sky tab). They are found at runtime by field name on
+//   every live script, written with our values while a group is ON, and put back when it is switched OFF. ----
+static NSMutableDictionary *gSkHK;      // class -> @[ @[kind, offset, group] ... ]  (empty array = this class has none of the fields)
+static NSMutableArray *gSkHolders;      // @[ @[object, class] ... ]
+static NSMutableDictionary *gSkHOrig;   // "ptr:offset" -> @[object, class, offset, original bytes, group]
+static CFAbsoluteTime gSkHAt;
+static int SkHGroup(const char *n, int *kind) {   // kinds: 0 fog colour, 1 density, 2 start, 3 end, 4 ambient colour; groups: 1 fog, 2 ambient
+    if (!strcasecmp(n, "startFogColor") || !strcasecmp(n, "previousFogColor")) { *kind = 0; return 1; }
+    if (!strcasecmp(n, "startFogDensity")) { *kind = 1; return 1; }
+    if (!strcasecmp(n, "startFogStartDistance")) { *kind = 2; return 1; }
+    if (!strcasecmp(n, "startFogEndDistance")) { *kind = 3; return 1; }
+    if (!strcasecmp(n, "previousAmbientLight")) { *kind = 4; return 2; }
+    return 0;
+}
+static void SkHScan(void) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gSkHAt < 1.5) return; gSkHAt = now;
+    if (!gSkHK) gSkHK = [NSMutableDictionary dictionary];
+    NSMutableArray *h = [NSMutableArray array]; void *arr = NULL; long long n = LiveAll(&arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *o = ArrAt(arr, i); if (!o || !UAlive(o)) continue;
+        void *k = NULL; if (!SafeRead(o, &k, 8) || !k) continue;
+        NSValue *kk = [NSValue valueWithPointer:k]; NSArray *sp = gSkHK[kk];
+        if (!sp) {
+            NSMutableArray *a = [NSMutableArray array];
+            for (NSArray *f in FieldList(o)) {
+                int kind = 0, g = SkHGroup([f[0] UTF8String], &kind); if (!g) continue;
+                int tt = [f[1] intValue]; if ((kind == 0 || kind == 4) ? tt != 17 : tt != 12) continue;   // colours are value types, the rest floats
+                [a addObject:@[@(kind), f[2], @(g)]];
+            }
+            sp = a; gSkHK[kk] = a;
+        }
+        if (sp.count) [h addObject:@[[NSValue valueWithPointer:o], kk]];
+    }
+    gSkHolders = h;
+}
+static void SkHWrite(void *o, int off, const void *val, size_t sz, int group) {
+    NSString *key = [NSString stringWithFormat:@"%p:%d", o, off];
+    if (!gSkHOrig) gSkHOrig = [NSMutableDictionary dictionary];
+    if (!gSkHOrig[key]) {
+        unsigned char tmp[16]; void *k = NULL; if (!SafeRead((char *)o + off, tmp, sz) || !SafeRead(o, &k, 8)) return;
+        gSkHOrig[key] = @[[NSValue valueWithPointer:o], [NSValue valueWithPointer:k], @(off), [NSData dataWithBytes:tmp length:sz], @(group)];
+    }
+    memcpy((char *)o + off, val, sz);
+}
+static void SkGameSync(int group, Col c, float d, float s, float e, BOOL vals) {
+    SkHScan();
+    for (NSArray *h in gSkHolders) {
+        void *o = [h[0] pointerValue]; if (!UAlive(o)) continue;
+        for (NSArray *f in gSkHK[h[1]]) {
+            int kind = [f[0] intValue], off = [f[1] intValue], g = [f[2] intValue]; if (g != group) continue;
+            if (kind == 0 || kind == 4) SkHWrite(o, off, &c, sizeof(Col), g);
+            else if (vals) { float v = kind == 1 ? d : (kind == 2 ? s : e); SkHWrite(o, off, &v, 4, g); }
+        }
+    }
+}
+static void SkGameRestore(int group) {
+    for (NSString *key in [gSkHOrig allKeys]) {
+        NSArray *e = gSkHOrig[key]; if ([e[4] intValue] != group) continue;
+        void *o = [e[0] pointerValue], *k = [e[1] pointerValue], *k2 = NULL; NSData *d = e[3];
+        if (UAlive(o) && SafeRead(o, &k2, 8) && k2 == k) memcpy((char *)o + [e[2] intValue], d.bytes, d.length);
+        [gSkHOrig removeObjectForKey:key];
+    }
+}
+
 // ---- scene originals (captured per group after every scene load, before we write) ----
 enum { SK_FOGC = 1, SK_DEN = 2, SK_ST = 4, SK_EN = 8, SK_AMB = 16 };
 typedef struct { unsigned ok; Col fogC, amb; float dens, st, en; } SkO;
@@ -3873,18 +4087,36 @@ static void SkCapture(unsigned g) {
 static void SkRestore(unsigned g) {
     SkO *o = &gSkO;
     if (g == 1) { if (o->ok & SK_FOGC) SkFogCol(o->fogC); if (o->ok & SK_DEN) SkFogDens(o->dens);
-                  if (o->ok & SK_ST) SkSetF("set_fogStartDistance", o->st); if (o->ok & SK_EN) SkSetF("set_fogEndDistance", o->en); }
-    if (g == 2) { if (o->ok & SK_AMB) SkAmbFlat(o->amb); }
+                  if (o->ok & SK_ST) SkSetF("set_fogStartDistance", o->st); if (o->ok & SK_EN) SkSetF("set_fogEndDistance", o->en); SkGameRestore(1); }
+    if (g == 2) { if (o->ok & SK_AMB) SkAmbFlat(o->amb); SkGameRestore(2); }
 }
 static void SkApply(unsigned g) {
     if (g == 1) {
-        if (gSkFogOn) { SkFogCol(gSkFogC); SkFogDens(gSkDens); SkSetF("set_fogStartDistance", gSkStart); SkSetF("set_fogEndDistance", gSkEnd); }
-        else { SkFogDens(0.f); SkSetF("set_fogStartDistance", 1e7f); SkSetF("set_fogEndDistance", 1.0001e7f); }   // "fog off": no fog switch exists in this build
+        Col c; SkFogColorNow(&c); float d = gSkDens, s = gSkStart, e = gSkEnd;
+        if (gSkFog && !gSkFogOn) { d = 0.f; s = 1e7f; e = 1.0001e7f; }   // "fog off": no fog switch exists in this build, so push the fog out of sight
+        SkFogCol(c);
+        if (gSkFog) { SkFogDens(d); SkSetF("set_fogStartDistance", s); SkSetF("set_fogEndDistance", e); }
+        SkGameSync(1, c, d, s, e, gSkFog);   // 'follow skybox' alone only changes the colour; the control switch also drives density / start / end
     }
-    if (g == 2) SkAmbFlat(gSkAmbC);
+    if (g == 2) {
+        Col a = { gSkAmbC.r * gSkAmbMul, gSkAmbC.g * gSkAmbMul, gSkAmbC.b * gSkAmbMul, 1.f };
+        SkAmbFlat(a); SkGameSync(2, a, 0, 0, 0, NO);
+    }
+}
+// What the scene's fog / ambient is right now (or was before we touched it) - used by the 'load this scene's values' button.
+static BOOL SkReadScene(float *d, float *st, float *en, Col *fc, Col *amb) {
+    if (gVer != 656 || !IL2Ready()) return NO;
+    BOOL c1 = (gSkApplied & 1) && (gSkCap & 1), c2 = (gSkApplied & 2) && (gSkCap & 2);
+    BOOL ok = YES;
+    if (c1 && (gSkO.ok & SK_DEN)) *d = gSkO.dens; else ok &= SkGetRaw("RenderSettings", "get_fogDensity", d, 4);
+    if (c1 && (gSkO.ok & SK_ST)) *st = gSkO.st; else ok &= SkGetRaw("RenderSettings", "get_fogStartDistance", st, 4);
+    if (c1 && (gSkO.ok & SK_EN)) *en = gSkO.en; else ok &= SkGetRaw("RenderSettings", "get_fogEndDistance", en, 4);
+    if (c1 && (gSkO.ok & SK_FOGC)) *fc = gSkO.fogC; else ok &= SkGetRaw("RenderSettings", "get_fogColor", fc, sizeof(Col));
+    if (c2 && (gSkO.ok & SK_AMB)) *amb = gSkO.amb; else SkGetRaw("RenderSettings", "get_ambientLight", amb, sizeof(Col));
+    return ok;
 }
 
-// ---- Sun strength: the game has no halo/flare setters, so this scales Light.intensity of every DIRECTIONAL light (the sun). Originals are kept and restored. ----
+// ---- Sun strength: scales Light.intensity of every DIRECTIONAL light (the sun). Originals are kept and restored. ----
 static NSMutableArray *gSkLights; static CFAbsoluteTime gSkLightAt;   // @[light, original intensity]
 static void SkSunTick(void) {
     void *gi = MethodOn("UnityEngine", "UnityEngine", "Light", "get_intensity", 0), *si = MethodOn("UnityEngine", "UnityEngine", "Light", "set_intensity", 1);
@@ -3912,16 +4144,10 @@ static void SkSunTick(void) {
     }
 }
 
-// ---- skybox texture. The game's sky dome uses Texture2D "skybox" (sharedassets2: 512x512 RGB24, bilinear): a vertical gradient, pale horizon colour at the
-//   bottom rows -> deep blue at the top rows (original: horizon (173,226,252), zenith (0,138,239)). Same profile here, but from YOUR colours, plus a ground fade
-//   in the last 3.5 % of rows. Unity rows run bottom -> top, so row 0 = ground/horizon. ----
+// ---- skybox texture. Unity rows run bottom -> top, so row 0 = ground/horizon. ----
 static void SkGradient(unsigned char *px, int W, int H) {
     for (int y = 0; y < H; y++) {
-        float t = (float)y / (float)(H - 1);
-        float s = fminf(fmaxf((t - 0.06f) / 0.82f, 0.f), 1.f); s = s * s * (3.f - 2.f * s);
-        float g = fminf(fmaxf((0.035f - t) / 0.035f, 0.f), 1.f);
-        float c[3] = { gSkEq.r + (gSkSky.r - gSkEq.r) * s, gSkEq.g + (gSkSky.g - gSkEq.g) * s, gSkEq.b + (gSkSky.b - gSkEq.b) * s };
-        c[0] += (gSkGnd.r - c[0]) * g; c[1] += (gSkGnd.g - c[1]) * g; c[2] += (gSkGnd.b - c[2]) * g;
+        float c[3]; SkSample((float)y / (float)(H - 1), c);
         unsigned char *row = px + (size_t)y * W * 4;
         for (int i = 0; i < 3; i++) row[i] = (unsigned char)(fminf(fmaxf(c[i], 0.f), 1.f) * 255.f + 0.5f);
         row[3] = 255;
@@ -3941,6 +4167,7 @@ static UIImage *SkImage(int W, int H) {
     if (ci) CGImageRelease(ci); CGColorSpaceRelease(cs); CGDataProviderRelease(dp);
     return im;
 }
+static UIImage *SkTplImage(int tpl, int W, int H) { int sv = gSkTpl; gSkTpl = tpl; UIImage *im = SkImage(W, H); gSkTpl = sv; return im; }
 static void SkRefreshPreview(void) { if (gSkPrev) gSkPrev.image = SkImage(8, 128); }
 static NSString *SkGenerate(void) {
     UIImage *im = SkImage(512, 512); if (!im) return @"Skybox image: couldn't render";
@@ -3995,7 +4222,6 @@ static BOOL SkApplyTex(void *tk, void *tex) {
 static NSString *SkFillTex(void *tex) {
     void *tk = SkTexK(); if (!tk || !IL2XReady()) return @"Texture2D class not found";
     NSMutableString *why = [NSMutableString string];
-    // 1) LoadImage: the PNG of the gradient -> byte[] -> texture
     void *li = IL2FindMethod(tk, "LoadImage", 1), *li2 = li ? NULL : IL2FindMethod(tk, "LoadImage", 2);
     UIImage *im = SkImage(16, 256); NSData *png = im ? UIImagePNGRepresentation(im) : nil;
     if (!(li || li2)) [why appendString:@"LoadImage missing; "];
@@ -4013,7 +4239,6 @@ static NSString *SkFillTex(void *tex) {
             [why appendFormat:@"LoadImage %@; ", exc ? @"threw" : (ran ? @"read-back mismatch" : @"returned false")];
         }
     }
-    // 2) SetPixels(Color[]) + Apply
     int w = 16, h = 256; SkGetRaw("Texture", "get_width", &w, 4); SkGetRaw("Texture", "get_height", &h, 4);
     if (w < 1 || h < 2 || w > 1024 || h > 1024) { w = 16; h = 256; }
     void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
@@ -4032,7 +4257,6 @@ static NSString *SkFillTex(void *tex) {
             [why appendString:@"SetPixels failed; "];
         }
     } else [why appendString:@"SetPixels missing; "];
-    // 3) SetPixel one pixel at a time
     void *spx = IL2FindMethod(tk, "SetPixel", 3);
     if (px && spx) {
         SkGradient(px, w, h); BOOL all = YES;
@@ -4050,6 +4274,11 @@ static void SkBoxRestore(void) {
     void *mst = MethodOn("UnityEngine", "UnityEngine", "Material", "set_mainTexture", 1);
     for (NSArray *e in gSkMats) { void *m = [e[0] pointerValue], *o = [e[1] pointerValue]; if (mst && UAlive(m) && UAlive(o)) { void *a[1] = { o }; SkInv(mst, m, a); } }
     [gSkMats removeAllObjects];
+}
+// the game's sky textures: skybox (day), skybox_morning, skybox_route66, sky_night_up (night). sky_night_down is the separate night ground dome and is left alone.
+static BOOL SkIsSkyName(NSString *n) {
+    NSString *l = n.lowercaseString;
+    return [l isEqualToString:@"skybox"] || [l isEqualToString:@"skybox_morning"] || [l isEqualToString:@"skybox_route66"] || [l isEqualToString:@"sky_night_up"];
 }
 static void SkBoxTick(void) {
     void *mgt = MethodOn("UnityEngine", "UnityEngine", "Material", "get_mainTexture", 0), *mst = MethodOn("UnityEngine", "UnityEngine", "Material", "set_mainTexture", 1);
@@ -4085,23 +4314,23 @@ static void SkBoxTick(void) {
             if (!hb || !SafeRead((char *)hb + 0x10, &has, 1) || !has) continue;
             void *t = Inv(mgt, m, NULL); if (!t || t == gSkTex || !UAlive(t)) continue;
             NSString *nm = ReadMStr(Inv(gn, t, NULL));
-            if (![nm.lowercaseString isEqualToString:@"skybox"]) continue;
+            if (!nm || !SkIsSkyName(nm)) continue;
             [gSkMats addObject:@[[NSValue valueWithPointer:m], [NSValue valueWithPointer:t]]];
             void *a[1] = { gSkTex }; SkInv(mst, m, a);
         }
     }
-    gSkBoxMsg = gSkMats.count ? [NSString stringWithFormat:@"Skybox rebuilt and verified - on %lu sky material(s)", (unsigned long)gSkMats.count]
-                              : @"Skybox texture built and verified, but no material in this scene uses the game's 'skybox' texture (this map has a different sky)";
+    gSkBoxMsg = gSkMats.count ? [NSString stringWithFormat:@"Skybox applied and verified - on %lu sky material(s)", (unsigned long)gSkMats.count]
+                              : @"Skybox texture built and verified, but nothing in this scene uses one of the game's sky textures (this map has a different sky)";
 }
 static void SkyTick(void) {   // called every 0.1 s from Enforce
     if (gVer != 656 || !IL2Ready()) return;
-    if (!(gSkFog || gSkAmb || gSkSun || gSkBox || gSkApplied || gSkMats.count || gSkLights.count)) return;
+    if (!(gSkFog || gSkFogAuto || gSkAmb || gSkSun || gSkBox || gSkApplied || gSkMats.count || gSkLights.count)) return;
     void *cam = MainCam();
     if (cam && cam != gSkCam) { gSkCam = cam; gSkCap = 0; }   // new scene = new main camera: its own values are on screen now, capture them before writing
-    unsigned want = (gSkFog ? 1u : 0u) | (gSkAmb ? 2u : 0u);
+    unsigned want = ((gSkFog || gSkFogAuto) ? 1u : 0u) | (gSkAmb ? 2u : 0u);
     for (unsigned g = 1; g <= 2; g <<= 1) {
         if (want & g) { if (!(gSkCap & g)) { SkCapture(g); gSkCap |= g; } SkApply(g); gSkApplied |= g; }
-        else if (gSkApplied & g) { if (gSkCap & g) SkRestore(g); gSkApplied &= ~g; }
+        else if (gSkApplied & g) { if (gSkCap & g) SkRestore(g); else SkGameRestore((int)g); gSkApplied &= ~g; }
     }
     SkSunTick();
     SkBoxTick();
@@ -4113,15 +4342,19 @@ static NSString *SkyDiag(void) {
     NSMutableString *s = [NSMutableString stringWithString:@"RenderSettings: "];
     for (int i = 0; rs[i]; i++) [s appendFormat:@"%s %s, ", rs[i] + 4, SkM(rs[i], 1) ? "yes" : "NO"];
     void *tk = SkTexK();
-    [s appendFormat:@"| Texture2D: LoadImage %s, SetPixels %s, SetPixels32 %s, Apply %s, GetPixels32 %s | Light.intensity %s",
+    [s appendFormat:@"| Texture2D: LoadImage %s, SetPixels %s, SetPixels32 %s, GetPixels32 %s | Light.intensity %s",
         (tk && (IL2FindMethod(tk, "LoadImage", 1) || IL2FindMethod(tk, "LoadImage", 2))) ? "yes" : "NO", (tk && (IL2FindMethod(tk, "SetPixels", 1) || IL2FindMethod(tk, "SetPixels", 2))) ? "yes" : "NO",
-        (tk && (IL2FindMethod(tk, "SetPixels32", 1) || IL2FindMethod(tk, "SetPixels32", 2))) ? "yes" : "NO", (tk && IL2FindMethod(tk, "Apply", 2)) ? "yes" : "?",
+        (tk && (IL2FindMethod(tk, "SetPixels32", 1) || IL2FindMethod(tk, "SetPixels32", 2))) ? "yes" : "NO",
         (tk && (IL2FindMethod(tk, "GetPixels32", 0) || IL2FindMethod(tk, "GetPixels32", 1))) ? "yes" : "NO",
         MethodOn("UnityEngine", "UnityEngine", "Light", "set_intensity", 1) ? "yes" : "NO"];
     float fv = 0; Col c;
     if (SkGetRaw("RenderSettings", "get_fogDensity", &fv, 4)) [s appendFormat:@"| fog density now %.4g ", fv];
-    if (SkGetRaw("RenderSettings", "get_fogColor", &c, sizeof(Col))) [s appendFormat:@"fog colour %.2f/%.2f/%.2f ", c.r, c.g, c.b];
-    [s appendFormat:@"| sun lights held: %lu | skybox materials taken over: %lu | texture %s | %@", (unsigned long)gSkLights.count, (unsigned long)gSkMats.count, gSkTexOK ? "verified" : "not ready", gSkBoxMsg];
+    if (SkGetRaw("RenderSettings", "get_fogStartDistance", &fv, 4)) [s appendFormat:@"start %.4g ", fv];
+    if (SkGetRaw("RenderSettings", "get_fogEndDistance", &fv, 4)) [s appendFormat:@"end %.4g ", fv];
+    if (SkGetRaw("RenderSettings", "get_fogColor", &c, sizeof(Col))) [s appendFormat:@"colour %.2f/%.2f/%.2f ", c.r, c.g, c.b];
+    SkHScan(); [s appendFormat:@"| game fog script holders: %lu", (unsigned long)gSkHolders.count];
+    for (NSArray *h in gSkHolders) { void *o = [h[0] pointerValue]; [s appendFormat:@" [%@: %lu field(s)]", ObjClassName(o), (unsigned long)[gSkHK[h[1]] count]]; }
+    [s appendFormat:@" | template %d | sun lights held: %lu | skybox materials taken over: %lu | texture %s | %@", gSkTpl, (unsigned long)gSkLights.count, (unsigned long)gSkMats.count, gSkTexOK ? "verified" : "not ready", gSkBoxMsg];
     return s;
 }
 
@@ -5516,6 +5749,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
     [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
     [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
     [self action:@"Icon + garage diagnostics" pg:9 act:^{ [me logStr:DevIconDiag()]; [me logStr:DevOwnDiag()]; [me setInfo:@"Icon + garage diagnostics - see Log tab"]; }];
+    [self action:@"Test screenshot icon (car_hearse)" pg:9 act:^{
+        DevVehIconAsync(@"privatecars/car_hearse", ^(UIImage *im) { [me setInfo:im ? @"Screenshot icon worked - open the vehicle menu" : @"Screenshot icon failed too - send the Log"]; }); }];
     [self header:@"NPC SKINS" pg:9];
     [self action:@"Open NPC spawner menu" pg:9 act:^{ OENpcMenuToggle(); [me setInfo:@"NPC spawner opened - close the SoftwareX menu if it covers the grid"]; }];
     [self action:@"NPC icon diagnostics" pg:9 act:^{ [me logStr:DevNpcIconDiag()]; [me setInfo:@"NPC icon diagnostics - see Log tab"]; }];
@@ -5535,8 +5770,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
     [self action:@"Pixelmon diagnostics" pg:9 act:^{ [me logStr:DevPxDiag()]; [me setInfo:@"Pixelmon diagnostics - see Log tab"]; }];
     [self action:@"Dog / bunny network check" pg:9 act:^{ [me logStr:DevNetCheck()]; [me setInfo:@"Network check - see Log tab"]; }];
 }
-// ===== v22.15 Sky tab (page 10) =====
-// Colour row: hex box + live swatch + Apply. The value is remembered and re-applied at launch.
+// ===== v23.3 Sky tab (page 10) =====
+// Colour row: hex box + live swatch + Apply. The value is remembered and re-applied at launch. Typing your own colour switches off a skybox template.
 - (void)skyHex:(NSString *)label key:(NSString *)key def:(unsigned)def tgt:(Col *)tgt {
     UIScrollView *sv = _scrolls[10]; CGFloat y = _cy[10]; __unsafe_unretained OEPanel *me = self;
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = label;
@@ -5549,12 +5784,17 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
     UIView *sw = [[UIView alloc] initWithFrame:CGRectMake(_cw - 126, y, 34, 34)]; sw.layer.cornerRadius = 8; sw.layer.borderWidth = 1;
     sw.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor; [sv addSubview:sw];
     NSString *sk = [@"oe_sk_" stringByAppendingString:key];
+    BOOL skyKey = [key isEqualToString:@"sky"] || [key isEqualToString:@"eq"] || [key isEqualToString:@"gnd"];
     void (^apply)(NSString *, BOOL) = ^(NSString *txt, BOOL user) {
         unsigned v = 0; if (!HexParse(txt, &v)) { if (user) [me setInfo:@"Type a 6-digit hex code"]; return; }
         Col c = { ((v >> 16) & 255) / 255.f, ((v >> 8) & 255) / 255.f, (v & 255) / 255.f, 1 }; *tgt = c;
-        sw.backgroundColor = RGB((int)v); tf.text = [NSString stringWithFormat:@"%06X", v]; gSkBoxDirty = YES; SkRefreshPreview();
+        sw.backgroundColor = RGB((int)v); tf.text = [NSString stringWithFormat:@"%06X", v]; gSkBoxDirty = YES;
+        if (user && skyKey && gSkTpl >= 0) { gSkTpl = -1; [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"oe_sk_tpl"]; }   // your own colour replaces the template
+        SkRefreshPreview();
         if (user) { [NSUserDefaults.standardUserDefaults setObject:tf.text forKey:sk]; [me endEditing:YES]; [me setInfo:[NSString stringWithFormat:@"%@ #%06X", label, v]]; }
     };
+    if (!gSkHexSet) gSkHexSet = [NSMutableDictionary dictionary];
+    gSkHexSet[key] = ^(unsigned v) { apply([NSString stringWithFormat:@"%06X", v], NO); };   // lets templates / 'load scene values' move this box
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:sk];
     apply(saved.length ? saved : [NSString stringWithFormat:@"%06X", def], NO);
     OEBtn *ap = [OEBtn buttonWithType:UIButtonTypeCustom]; ap.frame = CGRectMake(_cw - 84, y, 84, 34); ap.layer.cornerRadius = 8;
@@ -5565,48 +5805,77 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
 }
 - (void)buildSkyPanel {
     __unsafe_unretained OEPanel *me = self;
+    gSkTpl = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_sk_tpl"] - 1; if (gSkTpl >= SK_NT) gSkTpl = -1;
     NSString *(^st)(NSString *, BOOL, NSString *) = ^NSString *(NSString *n, BOOL on, NSString *extra) {
         if (gVer != 656) return [n stringByAppendingString:@": 6.5.6 only"];
         if (!on) return [n stringByAppendingString:@" OFF - the scene's own values are back"];
         return [NSString stringWithFormat:@"%@ ON - re-applied in every scene as it loads%@", n, extra.length ? [@". " stringByAppendingString:extra] : @""]; };
     // ---- FOG ----
     [self header:@"FOG" pg:10];
-    [self check:@"Control fog in every scene" pg:10 on:NO act:^(BOOL on) { gSkFog = on; [me setInfo:st(@"Fog control", on, @"")]; }];
+    [self check:@"Control fog in every scene" pg:10 on:NO act:^(BOOL on) { gSkFog = on; [me setInfo:st(@"Fog control", on, @"Also written into the game's own fog script so it can't overwrite it")]; }];
     [self check:@"Fog enabled" pg:10 on:YES act:^(BOOL on) {
-        gSkFogOn = on; [me setInfo:on ? @"Fog on = your density / start / end / colour (while 'Control fog' is on)"
-                                      : @"Fog off = density 0 + start/end pushed away (this build has no fog switch, so it can't force fog ON in a scene that has none)"]; }];
-    [self slider:@"Fog density" pg:10 min:0.f max:0.05f def:0.002f tmax:1.f act:^(float v) { gSkDens = v; }];
-    [self slider:@"Fog start" pg:10 min:0.f max:2000.f def:50.f tmax:10000.f act:^(float v) { gSkStart = v; }];
-    [self slider:@"Fog end" pg:10 min:0.f max:5000.f def:800.f tmax:100000.f act:^(float v) { gSkEnd = v; }];
-    [self skyHex:@"Fog colour" key:@"fog" def:0x809EAB tgt:&gSkFogC];
+        gSkFogOn = on; [me setInfo:on ? @"Fog on = your start / end / colour (the game's fog is LINEAR, so density does nothing in most scenes)"
+                                      : @"Fog off = start/end pushed far away (this build has no fog switch, so it can't force fog ON in a scene that has none)"]; }];
+    OESldRow *rStart = [self slider:@"Fog start" pg:10 min:0.f max:2000.f def:50.f tmax:10000.f act:^(float v) { gSkStart = v; }];
+    OESldRow *rEnd = [self slider:@"Fog end" pg:10 min:0.f max:5000.f def:190.f tmax:100000.f act:^(float v) { gSkEnd = v; }];
+    OESldRow *rDens = [self slider:@"Fog density" pg:10 min:0.f max:0.05f def:0.002f tmax:1.f act:^(float v) { gSkDens = v; }];
+    [self skyHex:@"Fog colour" key:@"fog" def:0xADE2FC tgt:&gSkFogC];
     // ---- AMBIENT ----
     [self header:@"AMBIENT LIGHT" pg:10];
-    [self check:@"Control ambient light" pg:10 on:NO act:^(BOOL on) { gSkAmb = on; [me setInfo:st(@"Ambient control", on, @"Flat colour only - Sky/Equator/Ground ambient does not exist in this build")]; }];
+    OESldRow *rAmbMul = nil;
+    [self check:@"Control ambient light" pg:10 on:NO act:^(BOOL on) { gSkAmb = on; [me setInfo:st(@"Ambient control", on, @"Flat colour x strength, also written into the game's own ambient copy")]; }];
     [self skyHex:@"Ambient colour (flat)" key:@"amb" def:0x7D9EAB tgt:&gSkAmbC];
+    rAmbMul = [self slider:@"Ambient strength x" pg:10 min:0.f max:8.f def:1.f tmax:20.f act:^(float v) { gSkAmbMul = v; }];
+    __unsafe_unretained OESldRow *rAM = rAmbMul, *rS = rStart, *rE = rEnd, *rD = rDens;
+    [self action:@"Load this scene's fog + ambient into the editor" pg:10 act:^{
+        float d = 0, s = 0, e = 0; Col fc = {0}, am = {0};
+        if (!SkReadScene(&d, &s, &e, &fc, &am)) { [me setInfo:@"Couldn't read this scene's fog (join a map first)"]; return; }
+        gSkDens = d; gSkStart = s; gSkEnd = e; gSkAmbMul = 1.f;
+        [rD setV:d fire:NO]; [rS setV:s fire:NO]; [rE setV:e fire:NO]; [rAM setV:1.f fire:NO];
+        SkSetHexCol(@"fog", fc); SkSetHexCol(@"amb", am);
+        [me setInfo:[NSString stringWithFormat:@"Loaded: fog start %.0f / end %.0f / density %.4f, colour and ambient - now edit them", s, e, d]]; }];
     // ---- SUN ----
     [self header:@"SUN" pg:10];
     [self check:@"Control sun strength" pg:10 on:NO act:^(BOOL on) { gSkSun = on; [me setInfo:st(@"Sun control", on, @"Scales the directional light (halo/flare strength does not exist in this build)")]; }];
     [self slider:@"Sun light strength x" pg:10 min:0.f max:4.f def:1.f tmax:20.f act:^(float v) { gSkSunMul = v; }];
     // ---- SKYBOX ----
-    [self header:@"SKYBOX COLOURS" pg:10];
-    [self skyHex:@"Sky colour (top)" key:@"sky" def:0x008AEF tgt:&gSkSky];
-    [self skyHex:@"Equator colour (horizon)" key:@"eq" def:0xADE2FC tgt:&gSkEq];
-    [self skyHex:@"Ground colour (bottom)" key:@"gnd" def:0x6E8CA0 tgt:&gSkGnd];
+    [self header:@"SKYBOX" pg:10];
+    OEBtn *rb = [self check:@"Use a custom skybox (rebuild with the colours / template below)" pg:10 on:NO act:^(BOOL on) {
+        gSkBox = on; gSkBoxDirty = YES; gSkScanAt = 0;
+        if (gVer == 656 && IL2Ready()) SkBoxTick();   // runs the fill + read-back check right now so the result shows immediately
+        [me setInfo:gVer != 656 ? @"Skybox rebuild: 6.5.6 only" : (on ? gSkBoxMsg : @"Custom skybox OFF - the game's own sky is back")]; }];
+    __unsafe_unretained OEBtn *rbb = rb;
+    [self check:@"Fog colour follows the skybox" pg:10 on:NO act:^(BOOL on) {
+        gSkFogAuto = on;
+        Col h = SkHorizonCol(); unsigned v = ((unsigned)(h.r * 255.f + .5f) << 16) | ((unsigned)(h.g * 255.f + .5f) << 8) | (unsigned)(h.b * 255.f + .5f);
+        [me setInfo:on ? [NSString stringWithFormat:@"Fog colour now follows the sky's horizon colour (#%06X) - it changes with the template / colours, in every scene", v] : @"Fog colour back to your own / the scene's colour"]; }];
+    for (int i = 0; i < SK_NT; i++) {
+        int idx = i;
+        OEBtn *b = [self action:[NSString stringWithFormat:@"Template: %s", kSkTplName[i]] pg:10 act:^{
+            SkTplSelect(idx); gSkBox = YES; gSkScanAt = 0;
+            rbb.selected = YES; [me styleCheck:rbb];
+            if (gVer == 656 && IL2Ready()) SkBoxTick();
+            SkRefreshPreview();
+            [me setInfo:gVer != 656 ? @"Skybox templates: 6.5.6 only" : [NSString stringWithFormat:@"%s template - %@", kSkTplName[idx], gSkBoxMsg]]; }];
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(_cw - 14 - 28 - 10 - 44, 11, 44, 24)];
+        iv.image = SkTplImage(i, 8, 48); iv.layer.cornerRadius = 6; iv.clipsToBounds = YES; iv.contentMode = UIViewContentModeScaleToFill; iv.userInteractionEnabled = NO;
+        iv.layer.borderWidth = 1; iv.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor; [b addSubview:iv];
+    }
+    [self action:@"Use my own colours (no template)" pg:10 act:^{
+        SkTplSelect(-1); SkRefreshPreview(); [me setInfo:@"Skybox = your Sky / Equator / Ground colours below"]; }];
     {
         UIScrollView *sv = _scrolls[10]; CGFloat y = _cy[10];
         gSkPrev = [[UIImageView alloc] initWithFrame:CGRectMake(0, y, _cw, 110)]; gSkPrev.layer.cornerRadius = 12; gSkPrev.clipsToBounds = YES;
         gSkPrev.contentMode = UIViewContentModeScaleToFill; gSkPrev.layer.borderWidth = 1; gSkPrev.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
         [sv addSubview:gSkPrev]; SkRefreshPreview(); _cy[10] = y + 118; sv.contentSize = CGSizeMake(_cw, _cy[10] + 8);
     }
-    [self check:@"Rebuild the skybox with these colours" pg:10 on:NO act:^(BOOL on) {
-        gSkBox = on; gSkBoxDirty = YES; gSkScanAt = 0;
-        if (gVer == 656 && IL2Ready()) SkBoxTick();   // runs the fill + read-back check right now so the result shows immediately
-        [me setInfo:gVer != 656 ? @"Skybox rebuild: 6.5.6 only" : (on ? gSkBoxMsg : @"Skybox rebuild OFF - the game's own sky is back")]; }];
+    [self skyHex:@"Sky colour (top)" key:@"sky" def:0x008AEF tgt:&gSkSky];
+    [self skyHex:@"Equator colour (horizon)" key:@"eq" def:0xADE2FC tgt:&gSkEq];
+    [self skyHex:@"Ground colour (bottom)" key:@"gnd" def:0x6E8CA0 tgt:&gSkGnd];
     [self action:@"Generate skybox image (copy + save)" pg:10 act:^{ [me setInfo:SkGenerate()]; }];
     [self action:@"Skybox status" pg:10 act:^{ [me setInfo:gSkBoxMsg]; }];
     [self action:@"Sky diagnostics" pg:10 act:^{ [me logStr:SkyDiag()]; [me setInfo:@"Sky diagnostics - see Log tab"]; }];
 }
-
 - (void)setThemeIndex:(int)idx {
     gTheme = idx;
     for (int j = 0; j < NTHEMES; j++) { OEBtn *o = _themeChecks[j]; o.selected = (j == idx); [self styleCheck:o]; }
@@ -6406,13 +6675,13 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
 - (void)pump { if (_pumping) return; _pumping = YES; [self pumpStep]; }
 - (void)pumpStep {
     if (!self.superview || !_queue.count) { _pumping = NO; return; }
-    for (int i = 0; i < 2 && _queue.count; i++) {
-        NSDictionary *t = _queue.firstObject; [_queue removeObjectAtIndex:0];
-        NSString *name = t[@"name"]; id cached = gVehIcons[name]; UIImage *im = [cached isKindOfClass:UIImage.class] ? cached : nil;
-        if (!cached) { im = DevVehIcon(t[@"path"]); gVehIcons[name] = im ?: (id)NSNull.null; }
+    NSDictionary *t = _queue.firstObject; [_queue removeObjectAtIndex:0];
+    NSString *name = t[@"name"]; __unsafe_unretained OEVehGrid *me = self;
+    DevVehIconAsync(t[@"path"], ^(UIImage *im) {
+        gVehIcons[name] = im ?: (id)NSNull.null;
         if (im) ((UIImageView *)t[@"iv"]).image = im;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self pumpStep]; });
+        [me pumpStep];
+    });
 }
 - (void)toggle {
     if (self.superview) { [self endEditing:YES]; [self removeFromSuperview]; return; }
@@ -6501,13 +6770,13 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
 - (void)pump { if (_pumping) return; _pumping = YES; [self pumpStep]; }
 - (void)pumpStep {
     if (!self.superview || !_queue.count) { _pumping = NO; return; }
-    for (int i = 0; i < 2 && _queue.count; i++) {
-        NSDictionary *t = _queue.firstObject; [_queue removeObjectAtIndex:0];
-        NSString *name = t[@"name"]; id cached = gNpcIcons[name]; UIImage *im = [cached isKindOfClass:UIImage.class] ? cached : nil;
-        if (!cached) { im = DevNpcIcon(t[@"path"]); gNpcIcons[name] = im ?: (id)NSNull.null; }
+    NSDictionary *t = _queue.firstObject; [_queue removeObjectAtIndex:0];
+    NSString *name = t[@"name"]; __unsafe_unretained OENpcGrid *me = self;
+    DevNpcIconAsync(t[@"path"], ^(UIImage *im) {
+        gNpcIcons[name] = im ?: (id)NSNull.null;
         if (im) ((UIImageView *)t[@"iv"]).image = im;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self pumpStep]; });
+        [me pumpStep];
+    });
 }
 - (void)toggle {
     if (self.superview) { [self endEditing:YES]; [self removeFromSuperview]; return; }
@@ -6515,6 +6784,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 8, 9, 4, 6, 7, 10 };   // page
 }
 @end
 static void OENpcMenuToggle(void) { [[OENpcGrid shared] toggle]; }
+static UIView *OENpcGridIfShown(void) { OENpcGrid *g = [OENpcGrid shared]; return g.superview ? g : nil; }
+static UIView *OEVehGridIfShown(void) { OEVehGrid *g = [OEVehGrid shared]; return g.superview ? g : nil; }
 static void OEVehMenuToggle(void) { [[OEVehGrid shared] toggle]; }
 
 @interface OEOpener : NSObject <UIGestureRecognizerDelegate> @property (nonatomic, weak) UIWindow *w; @end

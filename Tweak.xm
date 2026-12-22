@@ -1,3 +1,4 @@
+// v23.6: Sky tab: fog colour / start / end / ambient now also written into LodCamera (the far-city camera that draws the pale distant buildings); stars are generated (all over the sky, any template, amount + size sliders).
 // v23.6: icon quad flipped 180 deg + Unlit/Texture shader (icons were rendering the quad's back face); StealPrepDriver forces driver/control fields after entering; driver seat 0 only.
 // v23.5: Sky tab rebuilt: no more scene-wide scans (fixes the 'fog follows skybox' lag); fog colour / density / ambient written EVERY frame + into the game's fog script; per-template eye-level fog colour; ambient + sun controls; the game's 283 night stars; new Sky Lab UI (live scene preview, switch tiles, template gallery); Sky tab moved next to Emotes.
 // v23.5: icon lookup tries ASG_/AG_/SB_ prefixes + 12 more vehicle rows; door button only within 3.5 m of a claimed car (removed from FastTick).
@@ -3996,11 +3997,20 @@ static const unsigned kSkTpl[SK_NT][SK_NS] = {
     { 0x2C467F, 0x2B447D, 0x2A437B, 0x274077, 0x243D72, 0x22396D, 0x203667, 0x1D3163, 0x1A2D5E, 0x182A59, 0x152654, 0x10224F, 0x0F1F4A, 0x0D1C47, 0x091B45, 0x091A45, 0x081A44, 0x091A43, 0x091A44, 0x091A44, 0x081A43, 0x081A43, 0x081A44, 0x071943 },
     { 0x2D487F, 0x2C477E, 0x2C477E, 0x2B457C, 0x2B447C, 0x2A437B, 0x29427A, 0x2A4079, 0x294077, 0x294074, 0x283F73, 0x273E72, 0x263D71, 0x243B6E, 0x23396D, 0x22376C, 0x21366B, 0x203768, 0x1F3666, 0x1D3465, 0x1C3263, 0x1B3162, 0x1A3060, 0x182E5F },
 };
-// The 283 real stars of the game's sky_night_up texture (1024x1024): bits 11..20 = x, bits 1..10 = y (row 0 = bottom), bit 0 = big (3x3 instead of 2x2).
-#define SK_NSTARS 283
-static const unsigned kSkStars[SK_NSTARS] = { 0x65DE, 0x67AE, 0x6DA3, 0x8368, 0x94F0, 0xC659, 0xF687, 0x1064D, 0x11C5A, 0x14F20, 0x1569B, 0x18E42, 0x1927E, 0x195A4, 0x1A1C0, 0x1C3C5, 0x1FFC1, 0x20905, 0x22671, 0x23525, 0x285FF, 0x29BFB, 0x30B77, 0x33B0F, 0x366FD, 0x373A3, 0x3757B, 0x3BF97, 0x3D27E, 0x3EE7C, 0x3FCE4, 0x45C75, 0x46EB6, 0x4AB8C, 0x4D7E0, 0x4DDB1, 0x4E9B8, 0x5162F, 0x54898, 0x55D53, 0x57F73, 0x593E3, 0x5C6D5, 0x5D305, 0x5DA29, 0x5EDD4, 0x5FE20, 0x66CDB, 0x67F9A, 0x697D3, 0x69EF4, 0x6D559, 0x6D5CF, 0x6EA3A, 0x6F935, 0x73C78, 0x74B0B, 0x767F3, 0x773A4, 0x78E45, 0x78EAC, 0x79F33, 0x79FCB, 0x7DD7A, 0x7E415, 0x7FDC2, 0x822B3, 0x8363B, 0x8861B, 0x88CAC, 0x8A67D, 0x8BFA6, 0x8D21D, 0x8EEE2, 0x90932, 0x90CF8, 0x91FDC, 0x92251, 0x93408, 0x94360, 0x97561, 0x9A571, 0x9ADE9, 0x9EF2D, 0xA02E2, 0xA35A3, 0xA3E21, 0xA44AB, 0xA7CE4, 0xAA8A7, 0xAAED2, 0xABA09, 0xAC2AA, 0xADBF8, 0xB0399, 0xB454E, 0xB460B, 0xBA7C6, 0xBBE6A, 0xC0171, 0xC32A9, 0xC5C19, 0xC6C5D, 0xC7F54, 0xC96CC, 0xCAB25, 0xCC64D, 0xCDD39, 0xCEFAD, 0xCF5B6, 0xD09E8, 0xD23AF, 0xD30E0, 0xD5EAB, 0xD7278, 0xD87F0, 0xDB86C, 0xDC4AD, 0xDC64A, 0xE3F68, 0xE6AC2, 0xE7A2D, 0xE9B9A, 0xEA479, 0xEAEAF, 0xEB709, 0xED341, 0xEFDC1, 0xF04C4, 0xF0EF1, 0xF47C2, 0xF73FB, 0xF999A, 0xF9D31, 0xFD919, 0x101E4B, 0x10568B, 0x107618, 0x107E65, 0x10B693, 0x10D0B3, 0x10D3AF, 0x10E383, 0x10E7B4, 0x112327, 0x112423, 0x114CB3, 0x11623E, 0x118667, 0x118D72, 0x11939B, 0x119DF6, 0x11AE3B, 0x11C777, 0x121E3B, 0x121F0A, 0x123AB4, 0x124D23, 0x125D95, 0x12A698, 0x12B3C8, 0x12B9D5, 0x12FCA0, 0x1367BA, 0x1368E8, 0x139309, 0x139407, 0x139DA4, 0x13AD16, 0x13E27B, 0x143645, 0x144749, 0x14AC8A, 0x14C9DE, 0x14DEE0, 0x150566, 0x15072F, 0x151B6F, 0x153134, 0x153F8B, 0x15666C, 0x156E13, 0x158258, 0x1594CC, 0x159530, 0x159DD9, 0x15DFDE, 0x160C22, 0x1616AA, 0x162042, 0x167E71, 0x168609, 0x16975D, 0x169C83, 0x170B8D, 0x170DAA, 0x1722C8, 0x17353B, 0x1759B4, 0x176E65, 0x17962C, 0x17A716, 0x17B211, 0x182675, 0x183766, 0x186D48, 0x186FBC, 0x187416, 0x1875DC, 0x189139, 0x18C6CC, 0x18F492, 0x191787, 0x1935F3, 0x194B30, 0x195262, 0x195727, 0x1967CD, 0x196CC7, 0x198D79, 0x19D4EE, 0x1A13FD, 0x1A43B1, 0x1A4799, 0x1A6D31, 0x1A9FAD, 0x1AA7DF, 0x1AAE45, 0x1AB2FD, 0x1AB76B, 0x1AC4AC, 0x1AC9AE, 0x1ADDDF, 0x1AE45B, 0x1AF6A7, 0x1AFE7B, 0x1B04F5, 0x1B0547, 0x1B0703, 0x1B074B, 0x1B327E, 0x1B3E3B, 0x1B57A9, 0x1B5ECB, 0x1B6C5F, 0x1B78A4, 0x1B7D7F, 0x1B8215, 0x1B8758, 0x1B8C26, 0x1BBD91, 0x1BECAB, 0x1BED83, 0x1BFC33, 0x1C37C7, 0x1C3E57, 0x1C4B99, 0x1C550F, 0x1C6704, 0x1C7478, 0x1C7609, 0x1CC6B1, 0x1D1DB8, 0x1D5E96, 0x1D5F44, 0x1D8193, 0x1DA40F, 0x1DD2F1, 0x1DD378, 0x1DD568, 0x1E1E04, 0x1E5A6D, 0x1E5CBA, 0x1E6830, 0x1EB7C4, 0x1F0766, 0x1F0D54, 0x1F334E, 0x1F3EB1, 0x1F5CBC, 0x1F642A, 0x1F755E, 0x1FB666 };
 static int gSkTpl = -1;   // -1 = your own Sky / Equator / Ground colours, 0..4 = a template
-static BOOL SkStarsNow(void) { return gSkStars && gSkTpl == 3; }
+static BOOL SkStarsNow(void) { return gSkStars; }   // v23.6: any template
+static int gSkStarN = 1200; static float gSkStarSize = 1.f;
+static unsigned SkHash(unsigned x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
+static float SkRnd(unsigned s) { return (float)(SkHash(s) & 0xFFFFFF) / 16777216.f; }
+// Star i: u = around the sky, v = height (0 = horizon row, 1 = top). Fewer stars toward the top, where the dome's picture is squeezed.
+static void SkStar(int i, float *u, float *v, float *br, float *sz) {
+    unsigned b = (unsigned)i * 2654435761u; float vv = 0.1f;
+    for (int k = 0; k < 10; k++) {
+        vv = 0.04f + 0.96f * SkRnd(b + (unsigned)k * 977u + 1u);
+        if (SkRnd(b + (unsigned)k * 613u + 2u) < 0.35f + 0.65f * cosf(1.5708f * vv)) break;
+    }
+    *v = vv; *u = SkRnd(b + 3u); *br = 0.55f + 0.45f * SkRnd(b + 4u); *sz = SkRnd(b + 5u) > 0.86f ? 1.7f : 1.f;
+}
 static void SkSample(float t, float c[3]) {   // colour of the sky gradient at height t (0 = horizon/ground row, 1 = zenith)
     t = fminf(fmaxf(t, 0.f), 1.f);
     if (gSkTpl >= 0 && gSkTpl < SK_NT) {
@@ -4080,6 +4090,16 @@ static int SkHGroup(const char *n, int *kind) {   // kinds: 0 fog colour, 1 dens
     if (!strcasecmp(n, "previousAmbientLight")) { *kind = 4; return 2; }
     return 0;
 }
+// LodCamera = the far-city camera: its OnPreRender sets fog colour / start / end / ambient from these fields for the distant buildings.
+static int SkHGroupFor(const char *cls, const char *n, int *kind) {
+    if (cls && !strcmp(cls, "LodCamera")) {
+        if (!strcmp(n, "fogColor")) { *kind = 0; return 1; }
+        if (!strcmp(n, "Start")) { *kind = 2; return 1; }
+        if (!strcmp(n, "End")) { *kind = 3; return 1; }
+        if (!strcmp(n, "ambientLight")) { *kind = 4; return 2; }
+    }
+    return SkHGroup(n, kind);
+}
 static void SkHEnumStep(void) {
     if (gSkEnumDone) return;
     if (!IL2XReady() || !gX.image_get_class_count || !gX.image_get_class) { gSkEnumDone = YES; return; }
@@ -4093,11 +4113,12 @@ static void SkHEnumStep(void) {
     }
     for (int c = 0; c < 400 && gSkEnumI < gSkEnumN; c++, gSkEnumI++) {
         void *k = gX.image_get_class(gSkEnumImg, gSkEnumI); if (!k) continue;
+        const char *cn = gIL2.class_get_name(k);
         NSMutableArray *specs = nil; void *it = NULL, *fi;
         while ((fi = gIL2.class_get_fields(k, &it))) {
             if (gIL2.field_get_flags(fi) & 0x10) continue;
             const char *fn = gIL2.field_get_name(fi); if (!fn) continue;
-            int kind = 0, g = SkHGroup(fn, &kind); if (!g) continue;
+            int kind = 0, g = SkHGroupFor(cn, fn, &kind); if (!g) continue;
             void *ty = gIL2.field_get_type(fi); int tt = ty ? gIL2.type_get_type(ty) : 0;
             if ((kind == 0 || kind == 4) ? tt != 17 : tt != 12) continue;
             size_t off = gIL2.field_get_offset(fi); if (!off || off > 8192) continue;
@@ -4241,12 +4262,21 @@ static void SkGradient(unsigned char *px, int W, int H) {
         for (int x = 1; x < W; x++) memcpy(row + x * 4, row, 4);
     }
     if (W >= 256 && H >= 256 && SkStarsNow()) {
-        for (int i = 0; i < SK_NSTARS; i++) {
-            unsigned v = kSkStars[i]; int sx = (int)((v >> 11) & 1023), sy = (int)((v >> 1) & 1023), big = (int)(v & 1);
-            int cx = sx * W / 1024, cy = sy * H / 1024, lo = big ? -1 : 0, hi = 1;
-            for (int dy = lo; dy <= hi; dy++) for (int dx = lo; dx <= hi; dx++) {
-                int x = cx + dx, y = cy + dy; if (x < 0 || y < 2 || x >= W || y >= H - 2) continue;
-                unsigned char *p = px + ((size_t)y * W + x) * 4; p[0] = p[1] = p[2] = 255;
+        float sc = (float)W / 1024.f;
+        for (int i = 0; i < gSkStarN; i++) {
+            float u, v, br, sz; SkStar(i, &u, &v, &br, &sz);
+            int cx = (int)(u * W), cy = (int)(v * (H - 1));
+            float ry = fmaxf(1.0f, 1.05f * sz * gSkStarSize * sc), cs = fmaxf(cosf(1.5708f * v), 0.3f), rx = ry / cs;   // stretched sideways where the dome narrows
+            unsigned char *rc = px + (size_t)cy * W * 4; float lum = (0.3f * rc[0] + 0.59f * rc[1] + 0.11f * rc[2]) / 255.f; BOOL bright = lum > 0.42f;
+            int ex = (int)(rx * 1.7f) + 1, ey = (int)(ry * 1.7f) + 1;
+            for (int dy = -ey; dy <= ey; dy++) {
+                int y = cy + dy; if (y < 2 || y >= H - 2) continue;
+                for (int dx = -ex; dx <= ex; dx++) {
+                    float d2 = ((float)dx / rx) * ((float)dx / rx) + ((float)dy / ry) * ((float)dy / ry); int x = ((cx + dx) % W + W) % W;
+                    unsigned char *p = px + ((size_t)y * W + x) * 4;
+                    if (d2 <= 1.15f) { float a = br * (1.f - 0.35f * d2); for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] + (255 - p[k]) * a); }
+                    else if (bright && d2 <= 2.9f) { for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] * 0.62f); }   // dark rim so stars show on bright skies
+                }
             }
         }
     }
@@ -4277,18 +4307,20 @@ static UIImage *SkScenePreview(CGSize sz) {
             float u = 1.f - (float)y / (float)hy, c[3]; SkSample(ft + span * u, c);
             CGContextSetRGBFillColor(g, c[0], c[1], c[2], 1); CGContextFillRect(g, CGRectMake(0, y, W, 1.6));
         }
-        BOOL night = SkStarsNow();
-        if (night) {
-            CGContextSetRGBFillColor(g, 1, 1, 1, 0.9);
-            for (int i = 0; i < SK_NSTARS; i++) {
-                unsigned v = kSkStars[i]; float sy = (float)((v >> 1) & 1023) / 1023.f, uy = (sy - ft) / span; if (uy < 0.05f || uy > 1.f) continue;
-                float sx = (float)((v >> 11) & 1023) / 1023.f, s = (v & 1) ? 2.f : 1.3f; CGContextFillRect(g, CGRectMake(sx * W, (1.f - uy) * hy, s, s));
-            }
-        } else if (gSkTpl != 4) {
+        if (gSkTpl != 3 && gSkTpl != 4) {
             float k = gSkSun ? gSkSunMul : 1.f, a = fminf(0.85f, 0.42f * k), rad = 44.f + 14.f * fminf(k, 2.5f);
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGFloat comps[8] = { 1, .94f, .78f, a, 1, .94f, .78f, 0 }, locs[2] = { 0, 1 };
             CGGradientRef gr = CGGradientCreateWithColorComponents(cs, comps, locs, 2); CGPoint pt = CGPointMake(W * 0.74, hy - 8);
             CGContextDrawRadialGradient(g, gr, pt, 0, pt, rad, 0); CGGradientRelease(gr); CGColorSpaceRelease(cs);
+        }
+        if (SkStarsNow()) {
+            int cap = MIN(gSkStarN, 700);
+            for (int i = 0; i < cap; i++) {
+                float u, v, br, sz; SkStar(i, &u, &v, &br, &sz); float uy = (v - ft) / span; if (uy < 0.03f || uy > 1.f) continue;
+                CGFloat s = 1.4 * sz * gSkStarSize, x = u * W, y = (1.f - uy) * hy;
+                CGContextSetRGBFillColor(g, 0, 0, 0, 0.22); CGContextFillRect(g, CGRectMake(x - 0.6, y - 0.6, s + 1.2, s + 1.2));
+                CGContextSetRGBFillColor(g, 1, 1, 1, br); CGContextFillRect(g, CGRectMake(x, y, s, s));
+            }
         }
         float fs = 50.f, fe = 190.f; Col fcol = { 0.68f, 0.89f, 0.99f, 1 };   // the game's own scene fog when we don't touch it
         if (gSkFog) { if (gSkFogOn) { fs = gSkStart; fe = gSkEnd; } else { fs = 1e7f; fe = 1.0001e7f; } }
@@ -4449,8 +4481,10 @@ static void SkBoxTick(void) {
     if (gSkTex && !UAlive(gSkTex)) { gSkTex = NULL; gSkBoxDirty = YES; gSkTexOK = NO; }
     if (!gSkTex) { gSkTex = SkNewTex(); gSkBoxDirty = YES; gSkTexOK = NO; }
     if (!gSkTex) { gSkBoxMsg = @"Skybox rebuild FAILED: couldn't create a texture"; return; }
-    if (gSkBoxDirty) {
-        gSkBoxDirty = NO;
+    static CFAbsoluteTime lastBuild;
+    if (gSkBoxDirty && SkStarsNow() && CFAbsoluteTimeGetCurrent() - lastBuild < 0.7) { /* big starry texture: at most one rebuild per 0.7 s while a slider is dragged */ }
+    else if (gSkBoxDirty) {
+        gSkBoxDirty = NO; lastBuild = CFAbsoluteTimeGetCurrent();
         NSString *why = SkFillTex(gSkTex);
         gSkTexOK = (why == nil);
         if (why) { gSkBoxMsg = [@"Skybox rebuild FAILED, game sky kept: " stringByAppendingString:why]; SkBoxRestore(); return; }
@@ -6088,10 +6122,15 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         @{ @"t": @"Fog = sky", @"s": @"Fog takes the sky's horizon colour", @"k": @"fogauto", @"p": [NSValue valueWithPointer:&gSkFogAuto], @"f": [^(BOOL on) {
             Col h = SkHorizonCol(); unsigned v = ((unsigned)(h.r * 255.f + .5f) << 16) | ((unsigned)(h.g * 255.f + .5f) << 8) | (unsigned)(h.b * 255.f + .5f);
             [me setInfo:on ? [NSString stringWithFormat:@"Fog colour follows the sky's horizon (#%06X) in every scene, every frame", v] : @"Fog colour back to your own / the scene's colour"]; } copy] },
-        @{ @"t": @"Night stars", @"s": @"The game's own stars on Night", @"k": @"stars", @"p": [NSValue valueWithPointer:&gSkStars], @"f": [^(BOOL on) {
-            gSkBoxDirty = YES; if (gVer == 656 && IL2Ready() && gSkBox) SkBoxTick();
-            [me setInfo:on ? @"Stars ON (visible with the Night template + custom skybox)" : @"Stars OFF"]; } copy] } ]];
+        @{ @"t": @"Stars", @"s": @"On every sky, all over", @"k": @"stars", @"p": [NSValue valueWithPointer:&gSkStars], @"f": [^(BOOL on) {
+            gSkBoxDirty = YES; gSkScanReq = YES;
+            if (on && !gSkBox) { gSkBox = YES; [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"oe_sk_t_box"]; }
+            if (gVer == 656 && IL2Ready()) SkBoxTick();
+            SkRefreshAll();
+            [me setInfo:gVer != 656 ? @"Stars: 6.5.6 only" : (on ? @"Stars ON - drawn on the custom sky (pick a template that matches your map)" : @"Stars OFF")]; } copy] } ]];
     [self skyGallery];
+    [self slider:@"Star amount" pg:10 min:100.f max:4000.f def:1200.f tmax:8000.f act:^(float v) { gSkStarN = (int)v; gSkBoxDirty = YES; SkRefreshAll(); }];
+    [self slider:@"Star size x" pg:10 min:0.5f max:3.f def:1.f tmax:6.f act:^(float v) { gSkStarSize = v; gSkBoxDirty = YES; SkRefreshAll(); }];
     // ---- FOG ----
     [self header:@"FOG" pg:10];
     [self skyTiles:@[

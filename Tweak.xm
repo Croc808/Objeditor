@@ -1,3 +1,4 @@
+// v23.6: icon quad flipped 180 deg + Unlit/Texture shader (icons were rendering the quad's back face); StealPrepDriver forces driver/control fields after entering; driver seat 0 only.
 // v23.5: Sky tab rebuilt: no more scene-wide scans (fixes the 'fog follows skybox' lag); fog colour / density / ambient written EVERY frame + into the game's fog script; per-template eye-level fog colour; ambient + sun controls; the game's 283 night stars; new Sky Lab UI (live scene preview, switch tiles, template gallery); Sky tab moved next to Emotes.
 // v23.5: icon lookup tries ASG_/AG_/SB_ prefixes + 12 more vehicle rows; door button only within 3.5 m of a claimed car (removed from FastTick).
 // v23.4: vehicle icon table = the real atlasgame/ASG_<name> textures (shopcars/ guess removed).
@@ -1304,6 +1305,29 @@ static void StealPrepCar(void *car) {
         for (size_t i = 0; i < sizeof block / sizeof *block; i++) if (!strcasecmp(n, block[i])) v = 0;
         if (v < 0) continue;
         unsigned char *p = (unsigned char *)car + [f[2] intValue], cur = 9;
+        if (SafeRead(p, &cur, 1) && cur <= 1) *p = (unsigned char)v;
+    }
+}
+static void StealPrepDriver(void *car, void *player) {
+    static const char *driverNames[] = { "driver", "currentDriver", "driverPlayer", "pilot", "myDriver" };
+    for (NSArray *f in FieldList(car)) {
+        if ([f[1] intValue] != 18) continue;   // class-typed field
+        const char *n = [f[0] UTF8String]; BOOL match = NO;
+        for (size_t i = 0; i < sizeof driverNames / sizeof *driverNames; i++) if (!strcasecmp(n, driverNames[i])) { match = YES; break; }
+        if (!match) continue;
+        void *cur = NULL; if (SafeRead((char *)car + [f[2] intValue], &cur, 8) && cur == player) continue;
+        *(void **)((char *)car + [f[2] intValue]) = player;
+    }
+    void *r = RccOf(car); if (!r) return;
+    static const char *onNames[] = { "canControl", "isControllable", "playerControl", "manualControl", "useInput" };
+    static const char *offNames[] = { "aiControl", "autoDrive", "isAI", "aiInput" };
+    for (NSArray *f in FieldList(r)) {
+        if ([f[1] intValue] != 2) continue;
+        const char *n = [f[0] UTF8String]; int v = -1;
+        for (size_t i = 0; i < sizeof onNames / sizeof *onNames; i++) if (!strcasecmp(n, onNames[i])) v = 1;
+        for (size_t i = 0; i < sizeof offNames / sizeof *offNames; i++) if (!strcasecmp(n, offNames[i])) v = 0;
+        if (v < 0) continue;
+        unsigned char *p = (unsigned char *)r + [f[2] intValue], cur = 9;
         if (SafeRead(p, &cur, 1) && cur <= 1) *p = (unsigned char)v;
     }
 }
@@ -3399,11 +3423,18 @@ static void DevTexScreenshotAsync(void *tex, void (^done)(UIImage *)) {
     void *gmat = MethodOn("UnityEngine", "UnityEngine", "Renderer", "get_material", 0), *mat = (rend && gmat) ? Inv(gmat, rend, NULL) : NULL;
     void *smt = MethodOn("UnityEngine", "UnityEngine", "Material", "set_mainTexture", 1);
     if (!mat || !smt) { ObjDestroy(quadGO); done(nil); return; }
+    void *shk = MethodOn("UnityEngine", "UnityEngine", "Shader", "Find", 1);   // v23.6: unlit shader so scene lighting/shadow can't hide the picture
+    if (shk) {
+        void *sa[1] = { gIL2.string_new("Unlit/Texture") }; void *sh = Inv(shk, NULL, sa);
+        if (sh) { void *ssh = MethodOn("UnityEngine", "UnityEngine", "Material", "set_shader", 1); void *sha[1] = { sh }, *sexc = NULL; if (ssh) gIL2.runtime_invoke(ssh, mat, sha, &sexc); }
+    }
     void *ta[1] = { tex }; Inv(smt, mat, ta);
     void *ct = GetTransform(cam); V3 cp = GetPos(ct); Q4 cq = GetRot(ct);
     V3 fwd = { 2 * (cq.x * cq.z + cq.w * cq.y), 2 * (cq.y * cq.z - cq.w * cq.x), 1 - 2 * (cq.x * cq.x + cq.y * cq.y) };
     V3 center = { cp.x + fwd.x * 3.f, cp.y + fwd.y * 3.f, cp.z + fwd.z * 3.f };
-    void *qt = GOTransform(quadGO); SetPos(qt, center); SetRot(qt, cq); SetScale(qt, (V3){1.2f, 1.2f, 1.2f});
+    void *qt = GOTransform(quadGO); SetPos(qt, center);
+    SetRot(qt, QMul(QAxis(1, 180.f), cq));   // v23.6: flip 180 deg - a Quad's front face points the same way it's rotated, so copying the camera's own rotation aimed the back face at the camera
+    SetScale(qt, (V3){1.2f, 1.2f, 1.2f});
     V3 c1, c2;
     BOOL okc = DevWorldToScreen(cam, (V3){center.x - 0.6f, center.y - 0.6f, center.z}, &c1) &&
                DevWorldToScreen(cam, (V3){center.x + 0.6f, center.y + 0.6f, center.z}, &c2);
@@ -3535,7 +3566,7 @@ static void DevForceEnter(void *car) {
     void *carc = car;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         void *p2 = MyPlayer(); if (!p2 || !UAlive(carc)) return;
-        if (InCarNow()) { gEnterMsg = @"GetInCar worked - you are in the car"; return; }
+        if (InCarNow()) { StealPrepDriver(carc, p2); gEnterMsg = @"GetInCar worked - driver fields forced"; return; }
         void *hum = DevHumanoidComp(p2);
         if (hum) for (void *k = gIL2.object_get_class(carc); k; k = gIL2.class_get_parent(k)) {
             void *it = NULL, *m;
@@ -3544,9 +3575,12 @@ static void DevForceEnter(void *car) {
                 void *pt0 = gX.method_get_param(m, 0); if (!pt0 || gIL2.type_get_type(pt0) != 18) continue;
                 void *pk = DevClassFromType(pt0); const char *pn = pk ? gIL2.class_get_name(pk) : NULL;
                 if (!pn || strcmp(pn, "Humanoid")) continue;
-                for (int seat = 0; seat < 2; seat++) {
-                    void *a[2] = { hum, &seat }, *exc = NULL; gIL2.runtime_invoke(m, carc, a, &exc);
-                    if (InCarNow()) { gEnterMsg = [NSString stringWithFormat:@"GetIn(Humanoid, seat %d) worked", seat]; return; }
+                int seat = 0;   // v23.6: driver seat first - entering as seat 1 (passenger) can't steer
+                void *a[2] = { hum, &seat }, *exc = NULL; gIL2.runtime_invoke(m, carc, a, &exc);
+                if (InCarNow()) {
+                    StealPrepDriver(carc, p2);
+                    gEnterMsg = @"GetIn(Humanoid, seat 0) worked - driver fields forced";
+                    return;
                 }
             }
         }

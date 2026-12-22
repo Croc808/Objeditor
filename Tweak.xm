@@ -1,3 +1,4 @@
+// v23.4: vehicle icon table = the real atlasgame/ASG_<name> textures (shopcars/ guess removed).
 // v23.3: Sky tab: fog/ambient also written into the game's own water-fog script fields (startFog*/previousFog*/previousAmbientLight) so the game stops overwriting them; 'fog follows skybox' auto colour;
 //   ambient strength; 'load this scene's values' button; 5 skybox templates (Day, Morning, Route 66, Night, Night horizon) read from the game's own sky textures.
 // v23.2: door enter via GetIn(Humanoid, seat); door button forced every 20 ms; shop icons via a GPU quad screenshot (DevTexScreenshotAsync); async icon pumps.
@@ -3329,25 +3330,22 @@ static UIImage *DevTexImage(void *tex) {
 }
 static NSMutableArray *gOwnCars;   // spawned cars: @[CarBehavior pointer, its class]
 static const char *kVehIcon[][2] = {
-    { "carsnowmobilewhite", "snowmobile" }, { "car_tank_leopard2", "tank_leopard_2" }, { "cartank", "tank" },
-    { "helicopter_g_psni", "helicopter_police" }, { "helicopter_military", "helicopter" },
-    { "car_bmwm3", "car_bmvm3" }, { "car_buggi", "car_buggy_red" }, { "car_cadillac_one", "car_cadillac_one5" },
-    { "car_challengerhemi", "car_challengerhemi-red" }, { "car_dodje_chelendjer", "car_dodge_challenger-blue" },
-    { "car_ferrary", "car_ferrari_blue" }, { "car_gelendewagen", "car_gelendwagen_white" }, { "car_hearse", "car_hearse" },
-    { "car_manta", "car_manta" }, { "car_monstertruck", "car_monstertruck5" }, { "car_nascar", "car_nascar" },
-    { "car_policejeep", "car_policejeep" }, { "car_schoolmonster", "car_schoolmonster" }, { "car_taxi", "city_taxi" },
-    { "car_truk", "car_truck" }, { "carbentley", "car_bentley-blue" }, { "carbunny", "car_bunny_white" },
-    { "carcamaro", "car_camaro6" }, { "carcube", "car_cube-pink" }, { "carevergreen", "evergreen" },
-    { "carhotrod", "car_hotrodcoupe" }, { "carhummer", "car_hummer_red" }, { "carmini", "car_mini" },
-    { "carmustang", "car_mustang" }, { "carporshe_911", "car_porshe_911_red" }, { "carsport", "car_sport_white" },
-    { "carsubaru", "car_subaru_red" }, { "carveyron", "car_veyron_blue" }, { "carveyrontutor", "car_veyron_white" },
-    { "santacar", "carsanta" }, { "santasleigh_ny", "santasleigh_ny" }, { "carwarrior_ny", "warriorny" },
-    { "carmoto_polise", "moto_police" }, { "carmoto_skullbike", "moto_skullbike" }, { "carmoto_suzetti", "moto_suzetti" },
-    { "carsnowmobileblue", "snowmobile2" }, { "armata", "tank_armata" }, { "cartank_t_72", "tank_t72" },
-    { "cartankabrams", "tank_abrams" }, { "cartankleopardnew", "tank_leopard" }, { "cartankmammoth", "tank_mammoth" },
-    { "cartankt34", "tank_t34" }, { "cartankt70", "tank_t70" }, { "cartankwarrior", "tank_warrior" },
-    { "_car_tank_leopardfree", "tank_leopard" }, { "_cartankfree", "tank" }, { "_cartankt70free", "t70_free" },
-    { "titanic_01", "titanic_01" }, { "titanic_02", "titanic_02" }, { "titanic_03", "titanic_03" }, { "titanic_04", "titanic_04" },
+    { "car_tank_leopard2", "Tank_Leopard_2" }, { "helicopter_military", "Helicopter_Military" }, { "carsnowmobilewhite", "Snowmobile" },
+    { "car_hearse", "Car_Hearse" }, { "car_cadillac_one", "Cadillac_one" }, { "car_challengerhemi", "Car_ChallengerHemi-red" },
+    { "car_manta", "Car_Manta" }, { "car_monstertruck", "Car_MonsterTruck5" }, { "car_nascar", "car_Nascar" },
+    { "car_policejeep", "car_policejeep" }, { "car_schoolmonster", "Car_SchoolMonster" }, { "car_taxi", "City_Taxi" },
+    { "carbentley", "Car_Bentley-blue" }, { "carbunny", "Car_Bunny_Blue" }, { "carcamaro", "Car_Camaro6" },
+    { "carcube", "Car_Cube-pink" }, { "carevergreen", "Evergreen" }, { "carhotrod", "car_HotrodCoupe" },
+    { "carhummer", "Car_Hummer_Red" }, { "carhummer_ny", "HummerNY_180x180" }, { "carmini", "Car_Mini" },
+    { "carmustang", "Car_Mustang" }, { "carporshe_911", "Car_Porshe_911_Red" }, { "carsport", "Sport_\u0421ar_New" },
+    { "carsubaru", "Car_Subaru" }, { "carveyron", "Car_Veyron_Blue" }, { "santacar", "CarSanta" },
+    { "santasleigh_ny", "SantaSleigh_NY" }, { "cartruck_ny", "car_truck" }, { "carwarrior_ny", "WarriorNY_180x180" },
+    { "carmoto_skullbike", "Moto_Skullbike" }, { "carsnowmobileblue", "Snowmobile2" }, { "armata", "Tank_Armata" },
+    { "cartank_t_72", "Tank_T72" }, { "cartankabrams", "Tank_Abrams" }, { "cartankleopardnew", "Tank_Leopard" },
+    { "cartankmammoth", "Tank_Mammoth" }, { "cartankt34", "Tank_T34" }, { "cartankt70", "T70" },
+    { "cartankwarrior", "Tank_Warrior" }, { "_cartankt70free", "T70_Free" },
+    { "titanic_01", "Titanic_01" }, { "titanic_02", "Titanic_02" }, { "titanic_03", "Titanic_03" }, { "titanic_04", "Titanic_04" },
+    { "car_bmwm3", "M3" },
     { NULL, NULL } };
 static UIView *OEVehGridIfShown(void);
 static UIView *OENpcGridIfShown(void);
@@ -3425,9 +3423,9 @@ static void DevIconChain(NSArray *tries, BOOL sprites, void (^done)(UIImage *)) 
 }
 static void DevVehIconAsync(NSString *vpath, void (^done)(UIImage *)) {
     NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
-    for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String)) [tries addObject:[@"atlasgame/ag_" stringByAppendingString:@(kVehIcon[i][1])]];
-    [tries addObject:[@"atlasgame/ag_" stringByAppendingString:name]];
-    [tries addObject:[@"shopcars/" stringByAppendingString:name]];   // v23.2: the shop's own icons, per your screenshot
+    for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String))
+        [tries addObject:[@"atlasgame/ASG_" stringByAppendingString:@(kVehIcon[i][1])]];
+    [tries addObject:[@"atlasgame/ASG_" stringByAppendingString:name]];   // last-ditch guess for anything not in the table above
     DevIconChain(tries, YES, done);
 }
 static void DevNpcIconAsync(NSString *path, void (^done)(UIImage *)) {

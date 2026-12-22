@@ -1,3 +1,4 @@
+// v23.5: icon lookup tries ASG_/AG_/SB_ prefixes + 12 more vehicle rows; door button only within 3.5 m of a claimed car (removed from FastTick).
 // v23.4: vehicle icon table = the real atlasgame/ASG_<name> textures (shopcars/ guess removed).
 // v23.3: Sky tab: fog/ambient also written into the game's own water-fog script fields (startFog*/previousFog*/previousAmbientLight) so the game stops overwriting them; 'fog follows skybox' auto colour;
 //   ambient strength; 'load this scene's values' button; 5 skybox templates (Day, Morning, Route 66, Night, Night horizon) read from the game's own sky textures.
@@ -756,6 +757,16 @@ static void *FindNearestCar(void) {
     }
     return best;
 }
+#define CAR_DOOR_RANGE 3.5f
+static void ShowGetInCarButtonNear(void *car) {
+    if (!car) return;
+    void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL, *ct = car ? GetTransform(car) : NULL;
+    if (!pt || !ct) return;
+    V3 pp = GetPos(pt), cp = GetPos(ct);
+    float dx = pp.x - cp.x, dy = pp.y - cp.y, dz = pp.z - cp.z;
+    if (dx*dx + dy*dy + dz*dz > CAR_DOOR_RANGE * CAR_DOOR_RANGE) return;   // only near the car, like the game's own trigger
+    ShowGetInCarButton();
+}
 // Steal cars: every 0.25 s points the game's own "nearest car" and "car I want to get into" at the nearest car, so the door button targets it.
 static void StealTick(void) {
     static CFAbsoluteTime last;
@@ -768,7 +779,7 @@ static void StealTick(void) {
     *(void **)((char *)p + OFF_NEARCAR) = nc;
     *(void **)((char *)p + OFF_WANTCAR) = nc;
     StealPrepCar(nc);          // v19.7: make the car look like yours (ownership/lock flags by name)
-    ShowGetInCarButton();      // v19.7: switch on the game's own get-in (door) button while a car is within 12 m
+    ShowGetInCarButtonNear(nc);   // v23.5: the door button only within 3.5 m of the car (was: forced whenever a car was within 12 m)
 }
 // "Enter nearest car now": finds the nearest car, sets nearestCar + carIWantGet, then calls the game's own PlayerBehavior::GetInCar() (no arguments).
 static NSString *EnterNearestCar(void) {
@@ -1002,7 +1013,7 @@ static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (define
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { OEMoveTick(); ShowGetInCarButton(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
 
 // ===================== REAL IL2CPP REFLECTION (6.5.6 only - both builds export the full embedding API) =====================
 // Confirmed present in the standard binary's dyld export trie: domain_get, domain_assembly_open, assembly_get_image, class_from_name,
@@ -3346,6 +3357,10 @@ static const char *kVehIcon[][2] = {
     { "cartankwarrior", "Tank_Warrior" }, { "_cartankt70free", "T70_Free" },
     { "titanic_01", "Titanic_01" }, { "titanic_02", "Titanic_02" }, { "titanic_03", "Titanic_03" }, { "titanic_04", "Titanic_04" },
     { "car_bmwm3", "M3" },
+    { "carhummer_zombie", "Car_Hummer_Red" }, { "car_buggi", "baggi" }, { "car_countryman", "Car_Countryman" },
+    { "car_ferrary", "Car_Ferrari_Blue" }, { "car_gelendewagen", "Car_Gelendwagen_White" }, { "car_ram_pickup", "Car_Ram-grey" },
+    { "car_truk", "car_truck" }, { "car_vaz2104", "VAZ_NEW_FINAL-dark" }, { "carveyrontutor", "Car_Veyron_Blue" },
+    { "carmoto_obey", "moto_blue" }, { "carmoto_polise", "moto_police_bike" }, { "carmoto_suzetti", "moto_green" },
     { NULL, NULL } };
 static UIView *OEVehGridIfShown(void);
 static UIView *OENpcGridIfShown(void);
@@ -3423,9 +3438,11 @@ static void DevIconChain(NSArray *tries, BOOL sprites, void (^done)(UIImage *)) 
 }
 static void DevVehIconAsync(NSString *vpath, void (^done)(UIImage *)) {
     NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
+    static const char *pre[] = { "ASG_", "AG_", "SB_", NULL };
     for (int i = 0; kVehIcon[i][0]; i++) if (!strcmp(kVehIcon[i][0], name.UTF8String))
-        [tries addObject:[@"atlasgame/ASG_" stringByAppendingString:@(kVehIcon[i][1])]];
-    [tries addObject:[@"atlasgame/ASG_" stringByAppendingString:name]];   // last-ditch guess for anything not in the table above
+        for (int p = 0; pre[p]; p++) [tries addObject:[NSString stringWithFormat:@"atlasgame/%s%s", pre[p], kVehIcon[i][1]]];
+    for (int p = 0; pre[p]; p++) [tries addObject:[NSString stringWithFormat:@"atlasgame/%s%@", pre[p], name]];
+    [tries addObject:[@"atlasgame/shop_car_" stringByAppendingString:name.lowercaseString]];
     DevIconChain(tries, YES, done);
 }
 static void DevNpcIconAsync(NSString *path, void (^done)(UIImage *)) {
@@ -3608,7 +3625,7 @@ static void OwnCarsTick(void) {
     }
     if (!best) return;
     *(void **)((char *)p + OFF_NEARCAR) = best; *(void **)((char *)p + OFF_WANTCAR) = best;
-    StealPrepCar(best); ShowGetInCarButton();
+    StealPrepCar(best); ShowGetInCarButtonNear(best);   // v23.5
 }
 // ===== v22.7 PIXELMON =====
 static const char *kPx[] = { "busalbaur", "butaz", "buttlyfer", "chadenmarr", "eve", "pachiku", "pedige", "squitrel", "swokpole", "tarata" };

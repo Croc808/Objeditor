@@ -1,4 +1,4 @@
-// v23.6: Sky tab: fog colour / start / end / ambient now also written into LodCamera (the far-city camera that draws the pale distant buildings); stars are generated (all over the sky, any template, amount + size sliders).
+// v23.7: crosshair re-centres every frame (rotation / aspect ratio safe); 16 new tryhard styles (26 total) with dark outlines; default colour red-pink; colour + style saved across launches; 8 colour presets.
 // v23.6: icon quad flipped 180 deg + Unlit/Texture shader (icons were rendering the quad's back face); StealPrepDriver forces driver/control fields after entering; driver seat 0 only.
 // v23.5: Sky tab rebuilt: no more scene-wide scans (fixes the 'fog follows skybox' lag); fog colour / density / ambient written EVERY frame + into the game's fog script; per-template eye-level fog colour; ambient + sun controls; the game's 283 night stars; new Sky Lab UI (live scene preview, switch tiles, template gallery); Sky tab moved next to Emotes.
 // v23.5: icon lookup tries ASG_/AG_/SB_ prefixes + 12 more vehicle rows; door button only within 3.5 m of a claimed car (removed from FastTick).
@@ -3997,20 +3997,11 @@ static const unsigned kSkTpl[SK_NT][SK_NS] = {
     { 0x2C467F, 0x2B447D, 0x2A437B, 0x274077, 0x243D72, 0x22396D, 0x203667, 0x1D3163, 0x1A2D5E, 0x182A59, 0x152654, 0x10224F, 0x0F1F4A, 0x0D1C47, 0x091B45, 0x091A45, 0x081A44, 0x091A43, 0x091A44, 0x091A44, 0x081A43, 0x081A43, 0x081A44, 0x071943 },
     { 0x2D487F, 0x2C477E, 0x2C477E, 0x2B457C, 0x2B447C, 0x2A437B, 0x29427A, 0x2A4079, 0x294077, 0x294074, 0x283F73, 0x273E72, 0x263D71, 0x243B6E, 0x23396D, 0x22376C, 0x21366B, 0x203768, 0x1F3666, 0x1D3465, 0x1C3263, 0x1B3162, 0x1A3060, 0x182E5F },
 };
+// The 283 real stars of the game's sky_night_up texture (1024x1024): bits 11..20 = x, bits 1..10 = y (row 0 = bottom), bit 0 = big (3x3 instead of 2x2).
+#define SK_NSTARS 283
+static const unsigned kSkStars[SK_NSTARS] = { 0x65DE, 0x67AE, 0x6DA3, 0x8368, 0x94F0, 0xC659, 0xF687, 0x1064D, 0x11C5A, 0x14F20, 0x1569B, 0x18E42, 0x1927E, 0x195A4, 0x1A1C0, 0x1C3C5, 0x1FFC1, 0x20905, 0x22671, 0x23525, 0x285FF, 0x29BFB, 0x30B77, 0x33B0F, 0x366FD, 0x373A3, 0x3757B, 0x3BF97, 0x3D27E, 0x3EE7C, 0x3FCE4, 0x45C75, 0x46EB6, 0x4AB8C, 0x4D7E0, 0x4DDB1, 0x4E9B8, 0x5162F, 0x54898, 0x55D53, 0x57F73, 0x593E3, 0x5C6D5, 0x5D305, 0x5DA29, 0x5EDD4, 0x5FE20, 0x66CDB, 0x67F9A, 0x697D3, 0x69EF4, 0x6D559, 0x6D5CF, 0x6EA3A, 0x6F935, 0x73C78, 0x74B0B, 0x767F3, 0x773A4, 0x78E45, 0x78EAC, 0x79F33, 0x79FCB, 0x7DD7A, 0x7E415, 0x7FDC2, 0x822B3, 0x8363B, 0x8861B, 0x88CAC, 0x8A67D, 0x8BFA6, 0x8D21D, 0x8EEE2, 0x90932, 0x90CF8, 0x91FDC, 0x92251, 0x93408, 0x94360, 0x97561, 0x9A571, 0x9ADE9, 0x9EF2D, 0xA02E2, 0xA35A3, 0xA3E21, 0xA44AB, 0xA7CE4, 0xAA8A7, 0xAAED2, 0xABA09, 0xAC2AA, 0xADBF8, 0xB0399, 0xB454E, 0xB460B, 0xBA7C6, 0xBBE6A, 0xC0171, 0xC32A9, 0xC5C19, 0xC6C5D, 0xC7F54, 0xC96CC, 0xCAB25, 0xCC64D, 0xCDD39, 0xCEFAD, 0xCF5B6, 0xD09E8, 0xD23AF, 0xD30E0, 0xD5EAB, 0xD7278, 0xD87F0, 0xDB86C, 0xDC4AD, 0xDC64A, 0xE3F68, 0xE6AC2, 0xE7A2D, 0xE9B9A, 0xEA479, 0xEAEAF, 0xEB709, 0xED341, 0xEFDC1, 0xF04C4, 0xF0EF1, 0xF47C2, 0xF73FB, 0xF999A, 0xF9D31, 0xFD919, 0x101E4B, 0x10568B, 0x107618, 0x107E65, 0x10B693, 0x10D0B3, 0x10D3AF, 0x10E383, 0x10E7B4, 0x112327, 0x112423, 0x114CB3, 0x11623E, 0x118667, 0x118D72, 0x11939B, 0x119DF6, 0x11AE3B, 0x11C777, 0x121E3B, 0x121F0A, 0x123AB4, 0x124D23, 0x125D95, 0x12A698, 0x12B3C8, 0x12B9D5, 0x12FCA0, 0x1367BA, 0x1368E8, 0x139309, 0x139407, 0x139DA4, 0x13AD16, 0x13E27B, 0x143645, 0x144749, 0x14AC8A, 0x14C9DE, 0x14DEE0, 0x150566, 0x15072F, 0x151B6F, 0x153134, 0x153F8B, 0x15666C, 0x156E13, 0x158258, 0x1594CC, 0x159530, 0x159DD9, 0x15DFDE, 0x160C22, 0x1616AA, 0x162042, 0x167E71, 0x168609, 0x16975D, 0x169C83, 0x170B8D, 0x170DAA, 0x1722C8, 0x17353B, 0x1759B4, 0x176E65, 0x17962C, 0x17A716, 0x17B211, 0x182675, 0x183766, 0x186D48, 0x186FBC, 0x187416, 0x1875DC, 0x189139, 0x18C6CC, 0x18F492, 0x191787, 0x1935F3, 0x194B30, 0x195262, 0x195727, 0x1967CD, 0x196CC7, 0x198D79, 0x19D4EE, 0x1A13FD, 0x1A43B1, 0x1A4799, 0x1A6D31, 0x1A9FAD, 0x1AA7DF, 0x1AAE45, 0x1AB2FD, 0x1AB76B, 0x1AC4AC, 0x1AC9AE, 0x1ADDDF, 0x1AE45B, 0x1AF6A7, 0x1AFE7B, 0x1B04F5, 0x1B0547, 0x1B0703, 0x1B074B, 0x1B327E, 0x1B3E3B, 0x1B57A9, 0x1B5ECB, 0x1B6C5F, 0x1B78A4, 0x1B7D7F, 0x1B8215, 0x1B8758, 0x1B8C26, 0x1BBD91, 0x1BECAB, 0x1BED83, 0x1BFC33, 0x1C37C7, 0x1C3E57, 0x1C4B99, 0x1C550F, 0x1C6704, 0x1C7478, 0x1C7609, 0x1CC6B1, 0x1D1DB8, 0x1D5E96, 0x1D5F44, 0x1D8193, 0x1DA40F, 0x1DD2F1, 0x1DD378, 0x1DD568, 0x1E1E04, 0x1E5A6D, 0x1E5CBA, 0x1E6830, 0x1EB7C4, 0x1F0766, 0x1F0D54, 0x1F334E, 0x1F3EB1, 0x1F5CBC, 0x1F642A, 0x1F755E, 0x1FB666 };
 static int gSkTpl = -1;   // -1 = your own Sky / Equator / Ground colours, 0..4 = a template
-static BOOL SkStarsNow(void) { return gSkStars; }   // v23.6: any template
-static int gSkStarN = 1200; static float gSkStarSize = 1.f;
-static unsigned SkHash(unsigned x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
-static float SkRnd(unsigned s) { return (float)(SkHash(s) & 0xFFFFFF) / 16777216.f; }
-// Star i: u = around the sky, v = height (0 = horizon row, 1 = top). Fewer stars toward the top, where the dome's picture is squeezed.
-static void SkStar(int i, float *u, float *v, float *br, float *sz) {
-    unsigned b = (unsigned)i * 2654435761u; float vv = 0.1f;
-    for (int k = 0; k < 10; k++) {
-        vv = 0.04f + 0.96f * SkRnd(b + (unsigned)k * 977u + 1u);
-        if (SkRnd(b + (unsigned)k * 613u + 2u) < 0.35f + 0.65f * cosf(1.5708f * vv)) break;
-    }
-    *v = vv; *u = SkRnd(b + 3u); *br = 0.55f + 0.45f * SkRnd(b + 4u); *sz = SkRnd(b + 5u) > 0.86f ? 1.7f : 1.f;
-}
+static BOOL SkStarsNow(void) { return gSkStars && gSkTpl == 3; }
 static void SkSample(float t, float c[3]) {   // colour of the sky gradient at height t (0 = horizon/ground row, 1 = zenith)
     t = fminf(fmaxf(t, 0.f), 1.f);
     if (gSkTpl >= 0 && gSkTpl < SK_NT) {
@@ -4090,16 +4081,6 @@ static int SkHGroup(const char *n, int *kind) {   // kinds: 0 fog colour, 1 dens
     if (!strcasecmp(n, "previousAmbientLight")) { *kind = 4; return 2; }
     return 0;
 }
-// LodCamera = the far-city camera: its OnPreRender sets fog colour / start / end / ambient from these fields for the distant buildings.
-static int SkHGroupFor(const char *cls, const char *n, int *kind) {
-    if (cls && !strcmp(cls, "LodCamera")) {
-        if (!strcmp(n, "fogColor")) { *kind = 0; return 1; }
-        if (!strcmp(n, "Start")) { *kind = 2; return 1; }
-        if (!strcmp(n, "End")) { *kind = 3; return 1; }
-        if (!strcmp(n, "ambientLight")) { *kind = 4; return 2; }
-    }
-    return SkHGroup(n, kind);
-}
 static void SkHEnumStep(void) {
     if (gSkEnumDone) return;
     if (!IL2XReady() || !gX.image_get_class_count || !gX.image_get_class) { gSkEnumDone = YES; return; }
@@ -4113,12 +4094,11 @@ static void SkHEnumStep(void) {
     }
     for (int c = 0; c < 400 && gSkEnumI < gSkEnumN; c++, gSkEnumI++) {
         void *k = gX.image_get_class(gSkEnumImg, gSkEnumI); if (!k) continue;
-        const char *cn = gIL2.class_get_name(k);
         NSMutableArray *specs = nil; void *it = NULL, *fi;
         while ((fi = gIL2.class_get_fields(k, &it))) {
             if (gIL2.field_get_flags(fi) & 0x10) continue;
             const char *fn = gIL2.field_get_name(fi); if (!fn) continue;
-            int kind = 0, g = SkHGroupFor(cn, fn, &kind); if (!g) continue;
+            int kind = 0, g = SkHGroup(fn, &kind); if (!g) continue;
             void *ty = gIL2.field_get_type(fi); int tt = ty ? gIL2.type_get_type(ty) : 0;
             if ((kind == 0 || kind == 4) ? tt != 17 : tt != 12) continue;
             size_t off = gIL2.field_get_offset(fi); if (!off || off > 8192) continue;
@@ -4262,21 +4242,12 @@ static void SkGradient(unsigned char *px, int W, int H) {
         for (int x = 1; x < W; x++) memcpy(row + x * 4, row, 4);
     }
     if (W >= 256 && H >= 256 && SkStarsNow()) {
-        float sc = (float)W / 1024.f;
-        for (int i = 0; i < gSkStarN; i++) {
-            float u, v, br, sz; SkStar(i, &u, &v, &br, &sz);
-            int cx = (int)(u * W), cy = (int)(v * (H - 1));
-            float ry = fmaxf(1.0f, 1.05f * sz * gSkStarSize * sc), cs = fmaxf(cosf(1.5708f * v), 0.3f), rx = ry / cs;   // stretched sideways where the dome narrows
-            unsigned char *rc = px + (size_t)cy * W * 4; float lum = (0.3f * rc[0] + 0.59f * rc[1] + 0.11f * rc[2]) / 255.f; BOOL bright = lum > 0.42f;
-            int ex = (int)(rx * 1.7f) + 1, ey = (int)(ry * 1.7f) + 1;
-            for (int dy = -ey; dy <= ey; dy++) {
-                int y = cy + dy; if (y < 2 || y >= H - 2) continue;
-                for (int dx = -ex; dx <= ex; dx++) {
-                    float d2 = ((float)dx / rx) * ((float)dx / rx) + ((float)dy / ry) * ((float)dy / ry); int x = ((cx + dx) % W + W) % W;
-                    unsigned char *p = px + ((size_t)y * W + x) * 4;
-                    if (d2 <= 1.15f) { float a = br * (1.f - 0.35f * d2); for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] + (255 - p[k]) * a); }
-                    else if (bright && d2 <= 2.9f) { for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] * 0.62f); }   // dark rim so stars show on bright skies
-                }
+        for (int i = 0; i < SK_NSTARS; i++) {
+            unsigned v = kSkStars[i]; int sx = (int)((v >> 11) & 1023), sy = (int)((v >> 1) & 1023), big = (int)(v & 1);
+            int cx = sx * W / 1024, cy = sy * H / 1024, lo = big ? -1 : 0, hi = 1;
+            for (int dy = lo; dy <= hi; dy++) for (int dx = lo; dx <= hi; dx++) {
+                int x = cx + dx, y = cy + dy; if (x < 0 || y < 2 || x >= W || y >= H - 2) continue;
+                unsigned char *p = px + ((size_t)y * W + x) * 4; p[0] = p[1] = p[2] = 255;
             }
         }
     }
@@ -4307,20 +4278,18 @@ static UIImage *SkScenePreview(CGSize sz) {
             float u = 1.f - (float)y / (float)hy, c[3]; SkSample(ft + span * u, c);
             CGContextSetRGBFillColor(g, c[0], c[1], c[2], 1); CGContextFillRect(g, CGRectMake(0, y, W, 1.6));
         }
-        if (gSkTpl != 3 && gSkTpl != 4) {
+        BOOL night = SkStarsNow();
+        if (night) {
+            CGContextSetRGBFillColor(g, 1, 1, 1, 0.9);
+            for (int i = 0; i < SK_NSTARS; i++) {
+                unsigned v = kSkStars[i]; float sy = (float)((v >> 1) & 1023) / 1023.f, uy = (sy - ft) / span; if (uy < 0.05f || uy > 1.f) continue;
+                float sx = (float)((v >> 11) & 1023) / 1023.f, s = (v & 1) ? 2.f : 1.3f; CGContextFillRect(g, CGRectMake(sx * W, (1.f - uy) * hy, s, s));
+            }
+        } else if (gSkTpl != 4) {
             float k = gSkSun ? gSkSunMul : 1.f, a = fminf(0.85f, 0.42f * k), rad = 44.f + 14.f * fminf(k, 2.5f);
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGFloat comps[8] = { 1, .94f, .78f, a, 1, .94f, .78f, 0 }, locs[2] = { 0, 1 };
             CGGradientRef gr = CGGradientCreateWithColorComponents(cs, comps, locs, 2); CGPoint pt = CGPointMake(W * 0.74, hy - 8);
             CGContextDrawRadialGradient(g, gr, pt, 0, pt, rad, 0); CGGradientRelease(gr); CGColorSpaceRelease(cs);
-        }
-        if (SkStarsNow()) {
-            int cap = MIN(gSkStarN, 700);
-            for (int i = 0; i < cap; i++) {
-                float u, v, br, sz; SkStar(i, &u, &v, &br, &sz); float uy = (v - ft) / span; if (uy < 0.03f || uy > 1.f) continue;
-                CGFloat s = 1.4 * sz * gSkStarSize, x = u * W, y = (1.f - uy) * hy;
-                CGContextSetRGBFillColor(g, 0, 0, 0, 0.22); CGContextFillRect(g, CGRectMake(x - 0.6, y - 0.6, s + 1.2, s + 1.2));
-                CGContextSetRGBFillColor(g, 1, 1, 1, br); CGContextFillRect(g, CGRectMake(x, y, s, s));
-            }
         }
         float fs = 50.f, fe = 190.f; Col fcol = { 0.68f, 0.89f, 0.99f, 1 };   // the game's own scene fog when we don't touch it
         if (gSkFog) { if (gSkFogOn) { fs = gSkStart; fe = gSkEnd; } else { fs = 1e7f; fe = 1.0001e7f; } }
@@ -4481,10 +4450,8 @@ static void SkBoxTick(void) {
     if (gSkTex && !UAlive(gSkTex)) { gSkTex = NULL; gSkBoxDirty = YES; gSkTexOK = NO; }
     if (!gSkTex) { gSkTex = SkNewTex(); gSkBoxDirty = YES; gSkTexOK = NO; }
     if (!gSkTex) { gSkBoxMsg = @"Skybox rebuild FAILED: couldn't create a texture"; return; }
-    static CFAbsoluteTime lastBuild;
-    if (gSkBoxDirty && SkStarsNow() && CFAbsoluteTimeGetCurrent() - lastBuild < 0.7) { /* big starry texture: at most one rebuild per 0.7 s while a slider is dragged */ }
-    else if (gSkBoxDirty) {
-        gSkBoxDirty = NO; lastBuild = CFAbsoluteTimeGetCurrent();
+    if (gSkBoxDirty) {
+        gSkBoxDirty = NO;
         NSString *why = SkFillTex(gSkTex);
         gSkTexOK = (why == nil);
         if (why) { gSkBoxMsg = [@"Skybox rebuild FAILED, game sky kept: " stringByAppendingString:why]; SkBoxRestore(); return; }
@@ -5042,60 +5009,97 @@ static UIImage *ThumbImg(void) {
 @property (nonatomic) int style; @property (nonatomic, strong) UIColor *color;
 - (void)redraw;
 @end
+#define XH_COUNT 26
 @implementation OECrosshair
 - (void)redraw {
     for (CALayer *l in [self.layer.sublayers copy]) [l removeFromSuperlayer];
     CGFloat c = self.bounds.size.width / 2;
-    CAShapeLayer *sh = [CAShapeLayer layer]; sh.strokeColor = self.color.CGColor; sh.fillColor = nil; sh.lineWidth = 2;
-    UIBezierPath *p = [UIBezierPath bezierPath];
+    UIBezierPath *p = [UIBezierPath bezierPath];   // stroked lines / rings
+    UIBezierPath *d = [UIBezierPath bezierPath];   // filled dots / solid shapes
+#define XL(x1, y1, x2, y2) do { [p moveToPoint:CGPointMake(c + (x1), c + (y1))]; [p addLineToPoint:CGPointMake(c + (x2), c + (y2))]; } while (0)
+#define XR(r) [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c - (r), c - (r), 2 * (r), 2 * (r))]]
+#define XD(r) [d appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c - (r), c - (r), 2 * (r), 2 * (r))]]
+#define XDAT(x, y, r) [d appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c + (x) - (r), c + (y) - (r), 2 * (r), 2 * (r))]]
     switch (self.style) {
-        case 0: sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-2, c-2, 4, 4)]]; break;   // Dot
-        case 1:   // Cross (gap)
-            [p moveToPoint:CGPointMake(c-10,c)]; [p addLineToPoint:CGPointMake(c-3,c)];
-            [p moveToPoint:CGPointMake(c+3,c)]; [p addLineToPoint:CGPointMake(c+10,c)];
-            [p moveToPoint:CGPointMake(c,c-10)]; [p addLineToPoint:CGPointMake(c,c-3)];
-            [p moveToPoint:CGPointMake(c,c+3)]; [p addLineToPoint:CGPointMake(c,c+10)]; break;
-        case 2: [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]]; break;   // Circle
-        case 3:   // Circle + dot
-            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-8,c-8,16,16)]];
-            sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-1.5,c-1.5,3,3)]]; break;
-        case 4:   // T-shape
-            [p moveToPoint:CGPointMake(c-10,c)]; [p addLineToPoint:CGPointMake(c+10,c)];
-            [p moveToPoint:CGPointMake(c,c)]; [p addLineToPoint:CGPointMake(c,c+10)]; break;
-        case 5:   // Tight cross, no gap (close-range PvP)
-            [p moveToPoint:CGPointMake(c-6,c)]; [p addLineToPoint:CGPointMake(c+6,c)];
-            [p moveToPoint:CGPointMake(c,c-6)]; [p addLineToPoint:CGPointMake(c,c+6)]; break;
-        case 6:   // Wide cross, big gap (long-range PvP)
-            [p moveToPoint:CGPointMake(c-16,c)]; [p addLineToPoint:CGPointMake(c-6,c)];
-            [p moveToPoint:CGPointMake(c+6,c)]; [p addLineToPoint:CGPointMake(c+16,c)];
-            [p moveToPoint:CGPointMake(c,c-16)]; [p addLineToPoint:CGPointMake(c,c-6)];
-            [p moveToPoint:CGPointMake(c,c+6)]; [p addLineToPoint:CGPointMake(c,c+16)]; break;
-        case 7: {   // X mark
-            [p moveToPoint:CGPointMake(c-7,c-7)]; [p addLineToPoint:CGPointMake(c-2,c-2)];
-            [p moveToPoint:CGPointMake(c+2,c+2)]; [p addLineToPoint:CGPointMake(c+7,c+7)];
-            [p moveToPoint:CGPointMake(c+7,c-7)]; [p addLineToPoint:CGPointMake(c+2,c-2)];
-            [p moveToPoint:CGPointMake(c-2,c+2)]; [p addLineToPoint:CGPointMake(c-7,c+7)]; break; }
-        case 8:   // 4 corner brackets (minimal, no center)
+        case 0: XD(2); break;   // Dot
+        case 1: XL(-10,0,-3,0); XL(3,0,10,0); XL(0,-10,0,-3); XL(0,3,0,10); break;   // Cross (gap)
+        case 2: XR(8); break;   // Circle
+        case 3: XR(8); XD(1.5); break;   // Circle + dot
+        case 4: XL(-10,0,10,0); XL(0,0,0,10); break;   // T-shape
+        case 5: XL(-6,0,6,0); XL(0,-6,0,6); break;   // Tight cross
+        case 6: XL(-16,0,-6,0); XL(6,0,16,0); XL(0,-16,0,-6); XL(0,6,0,16); break;   // Wide cross
+        case 7: XL(-7,-7,-2,-2); XL(2,2,7,7); XL(7,-7,2,-2); XL(-2,2,-7,7); break;   // X mark
+        case 8:   // 4 corner brackets
             [p moveToPoint:CGPointMake(c-10,c-10)]; [p addLineToPoint:CGPointMake(c-4,c-10)]; [p addLineToPoint:CGPointMake(c-10,c-4)]; [p closePath];
             [p moveToPoint:CGPointMake(c+10,c-10)]; [p addLineToPoint:CGPointMake(c+4,c-10)]; [p addLineToPoint:CGPointMake(c+10,c-4)]; [p closePath];
             [p moveToPoint:CGPointMake(c-10,c+10)]; [p addLineToPoint:CGPointMake(c-4,c+10)]; [p addLineToPoint:CGPointMake(c-10,c+4)]; [p closePath];
             [p moveToPoint:CGPointMake(c+10,c+10)]; [p addLineToPoint:CGPointMake(c+4,c+10)]; [p addLineToPoint:CGPointMake(c+10,c+4)]; [p closePath]; break;
-        case 9: sh.fillColor = self.color.CGColor; [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c-1,c-1,2,2)]]; break;   // Micro dot
+        case 9: XD(1); break;   // Micro dot
+        // ---- v23.7 tryhard set ----
+        case 10: XL(-12,0,-4,0); XL(4,0,12,0); XL(0,-12,0,-4); XL(0,4,0,12); XD(1.5); break;   // Dot + ticks
+        case 11: XL(-10,-10,-4,-4); XL(4,4,10,10); XL(10,-10,4,-4); XL(-4,4,-10,10); XD(1.5); break;   // X + dot
+        case 12:   // Sniper scope: long cross, ring, mil ticks, dot
+            XL(-26,0,-5,0); XL(5,0,26,0); XL(0,-26,0,-5); XL(0,5,0,26); XR(15); XD(1);
+            XL(-10,-3,-10,3); XL(10,-3,10,3); XL(-19,-3,-19,3); XL(19,-3,19,3); XL(-3,-10,3,-10); XL(-3,10,3,10); XL(-3,-19,3,-19); XL(-3,19,3,19); break;
+        case 13: XR(5); XR(11); XD(1); break;   // Double ring
+        case 14:   // Diamond
+            [p moveToPoint:CGPointMake(c,c-11)]; [p addLineToPoint:CGPointMake(c+11,c)]; [p addLineToPoint:CGPointMake(c,c+11)]; [p addLineToPoint:CGPointMake(c-11,c)]; [p closePath]; XD(1.3); break;
+        case 15:   // Chevron
+            [p moveToPoint:CGPointMake(c-9,c+2)]; [p addLineToPoint:CGPointMake(c,c-8)]; [p addLineToPoint:CGPointMake(c+9,c+2)];
+            [p moveToPoint:CGPointMake(c-9,c+9)]; [p addLineToPoint:CGPointMake(c,c-1)]; [p addLineToPoint:CGPointMake(c+9,c+9)]; XD(1.2); break;
+        case 16: XDAT(-9,0,1.8); XDAT(9,0,1.8); XDAT(0,-9,1.8); XDAT(0,9,1.8); XD(1); break;   // Four dots
+        case 17:   // Hex ring + dot
+            for (int i = 0; i < 6; i++) { CGFloat a = (CGFloat)i * (CGFloat)M_PI / 3.f + (CGFloat)M_PI / 6.f; CGPoint q = CGPointMake(c + 12 * cosf((float)a), c + 12 * sinf((float)a)); if (i == 0) [p moveToPoint:q]; else [p addLineToPoint:q]; }
+            [p closePath]; XD(1.5); break;
+        case 18:   // Tactical ring with 8 outer ticks
+            XR(9); for (int i = 0; i < 8; i++) { CGFloat a = (CGFloat)i * (CGFloat)M_PI / 4.f; XL(12 * cosf((float)a), 12 * sinf((float)a), 18 * cosf((float)a), 18 * sinf((float)a)); } XD(1.2); break;
+        case 19:   // Triangle + dot
+            [p moveToPoint:CGPointMake(c,c-10)]; [p addLineToPoint:CGPointMake(c+9,c+6)]; [p addLineToPoint:CGPointMake(c-9,c+6)]; [p closePath]; XD(1.3); break;
+        case 20:   // Arrows pointing in (solid)
+            [d moveToPoint:CGPointMake(c-5,c-17)]; [d addLineToPoint:CGPointMake(c+5,c-17)]; [d addLineToPoint:CGPointMake(c,c-8)]; [d closePath];
+            [d moveToPoint:CGPointMake(c-5,c+17)]; [d addLineToPoint:CGPointMake(c+5,c+17)]; [d addLineToPoint:CGPointMake(c,c+8)]; [d closePath];
+            [d moveToPoint:CGPointMake(c-17,c-5)]; [d addLineToPoint:CGPointMake(c-17,c+5)]; [d addLineToPoint:CGPointMake(c-8,c)]; [d closePath];
+            [d moveToPoint:CGPointMake(c+17,c-5)]; [d addLineToPoint:CGPointMake(c+17,c+5)]; [d addLineToPoint:CGPointMake(c+8,c)]; [d closePath]; break;
+        case 21: XR(12); XL(-12,0,-5,0); XL(5,0,12,0); XL(0,-12,0,-5); XL(0,5,0,12); XD(1.2); break;   // Ring + cross
+        case 22: XR(7); XL(-20,0,-10,0); XL(10,0,20,0); XL(0,-20,0,-10); XL(0,10,0,20); break;   // Ring + long cross
+        case 23:   // Star (8 points)
+            for (int i = 0; i < 8; i++) { CGFloat a = (CGFloat)i * (CGFloat)M_PI / 4.f, r2 = (i % 2 == 0) ? 15.f : 9.f; XL(3 * cosf((float)a), 3 * sinf((float)a), r2 * cosf((float)a), r2 * sinf((float)a)); } break;
+        case 24:   // Square brackets + dot
+            [p moveToPoint:CGPointMake(c-6,c-11)]; [p addLineToPoint:CGPointMake(c-12,c-11)]; [p addLineToPoint:CGPointMake(c-12,c+11)]; [p addLineToPoint:CGPointMake(c-6,c+11)];
+            [p moveToPoint:CGPointMake(c+6,c-11)]; [p addLineToPoint:CGPointMake(c+12,c-11)]; [p addLineToPoint:CGPointMake(c+12,c+11)]; [p addLineToPoint:CGPointMake(c+6,c+11)]; XD(1.5); break;
+        case 25: XR(4); XR(9); XR(15); XL(-20,0,-15,0); XL(15,0,20,0); XL(0,-20,0,-15); XL(0,15,0,20); XD(1); break;   // Radar
     }
-    sh.path = p.CGPath; [self.layer addSublayer:sh];
+#undef XL
+#undef XR
+#undef XD
+#undef XDAT
+    // dark outline under everything so it stays readable on any background
+    CAShapeLayer *ol = [CAShapeLayer layer]; ol.path = p.CGPath; ol.fillColor = nil; ol.strokeColor = [UIColor colorWithWhite:0 alpha:0.6].CGColor; ol.lineWidth = 4; ol.lineCap = kCALineCapRound; ol.lineJoin = kCALineJoinRound;
+    CAShapeLayer *od = [CAShapeLayer layer]; od.path = d.CGPath; od.fillColor = [UIColor colorWithWhite:0 alpha:0.6].CGColor; od.strokeColor = od.fillColor; od.lineWidth = 2;
+    CAShapeLayer *sh = [CAShapeLayer layer]; sh.path = p.CGPath; sh.fillColor = nil; sh.strokeColor = self.color.CGColor; sh.lineWidth = 2; sh.lineCap = kCALineCapRound; sh.lineJoin = kCALineJoinRound;
+    CAShapeLayer *sd = [CAShapeLayer layer]; sd.path = d.CGPath; sd.fillColor = self.color.CGColor; sd.strokeColor = nil;
+    for (CAShapeLayer *l in @[ol, od, sh, sd]) [self.layer addSublayer:l];
 }
 @end
 static OECrosshair *gCrosshair;
-static BOOL gCustomCrosshair; static int gCrossStyle; static unsigned gCrossHex = 0x00FF00;
+static BOOL gCustomCrosshair; static int gCrossStyle; static unsigned gCrossHex = 0xFF2D55;   // v23.7: default is hot red-pink, not green; saved in NSUserDefaults (oe_xh_hex)
+// v23.7: the crosshair always sits on the exact centre of the window, re-checked every display frame, so rotating the phone or changing the aspect ratio can't leave it off-centre.
+static void CrosshairRecenter(void) {
+    if (!gCrosshair || !gWin) return;
+    if (gCrosshair.superview != gWin) [gWin addSubview:gCrosshair];
+    CGPoint ctr = CGPointMake(CGRectGetMidX(gWin.bounds), CGRectGetMidY(gWin.bounds));
+    if (fabs(gCrosshair.center.x - ctr.x) > 0.25 || fabs(gCrosshair.center.y - ctr.y) > 0.25) gCrosshair.center = ctr;
+}
 static void UpdateCrosshair(void) {
     if (!gCustomCrosshair) { [gCrosshair removeFromSuperview]; gCrosshair = nil; return; }
     if (!gWin) return;
     if (!gCrosshair) {
-        gCrosshair = [[OECrosshair alloc] initWithFrame:CGRectMake(0, 0, 40, 40)];
+        gCrosshair = [[OECrosshair alloc] initWithFrame:CGRectMake(0, 0, 80, 80)];
         gCrosshair.userInteractionEnabled = NO; gCrosshair.backgroundColor = UIColor.clearColor;
-        gCrosshair.center = CGPointMake(gWin.bounds.size.width / 2, gWin.bounds.size.height / 2);
+        gCrosshair.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
         [gWin addSubview:gCrosshair];
     }
+    CrosshairRecenter();
     gCrosshair.style = gCrossStyle; gCrosshair.color = RGB((int)gCrossHex); [gCrosshair redraw];
 }
 static OEBorder *gBd; static CADisplayLink *gAnim;
@@ -5851,14 +5855,19 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         gHideGameCrosshair = on; [me setInfo:on ? @"Game crosshair hidden (best effort)" : @"Game crosshair restored"]; }];
     [self header:@"CUSTOM CROSSHAIR" pg:8];
     [self check:@"Show custom crosshair" pg:8 on:NO act:^(BOOL on) { gCustomCrosshair = on; UpdateCrosshair(); [me setInfo:on ? @"Custom crosshair ON" : @"Custom crosshair OFF"]; }];
-    NSArray *styleNames = @[@"Dot", @"Cross", @"Circle", @"Circle + dot", @"T-shape", @"Tight cross", @"Wide cross", @"X mark", @"Corner brackets", @"Micro dot"];
+    NSArray *styleNames = @[@"Dot", @"Cross", @"Circle", @"Circle + dot", @"T-shape", @"Tight cross", @"Wide cross", @"X mark", @"Corner brackets", @"Micro dot",
+        @"Dot + ticks", @"X + dot", @"Sniper scope", @"Double ring", @"Diamond", @"Chevron", @"Four dots", @"Hex ring", @"Tactical ring", @"Triangle",
+        @"Arrows in", @"Ring + cross", @"Ring + long cross", @"Star", @"Square brackets", @"Radar"];
     NSMutableArray *styleBtns = [NSMutableArray array];
-    for (int i = 0; i < 10; i++) {
+    { NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;   // v23.7: colour + style are remembered after the app closes
+      NSString *sh = [ud stringForKey:@"oe_xh_hex"]; unsigned hv = 0; if (sh.length && HexParse(sh, &hv)) gCrossHex = hv;
+      NSInteger ss = [ud integerForKey:@"oe_xh_style"]; gCrossStyle = (ss >= 0 && ss < XH_COUNT) ? (int)ss : 0; }
+    for (int i = 0; i < XH_COUNT; i++) {
         int idx = i;
-        OEBtn *b = [self check:styleNames[i] pg:8 on:(i == 0) act:^(BOOL on) {
+        OEBtn *b = [self check:styleNames[i] pg:8 on:(i == gCrossStyle) act:^(BOOL on) {
             if (!on) return;
-            for (int j = 0; j < 10; j++) if (j != idx) { OEBtn *o = styleBtns[j]; o.selected = NO; [me styleCheck:o]; }
-            gCrossStyle = idx; UpdateCrosshair();
+            for (int j = 0; j < XH_COUNT; j++) if (j != idx) { OEBtn *o = styleBtns[j]; o.selected = NO; [me styleCheck:o]; }
+            gCrossStyle = idx; [NSUserDefaults.standardUserDefaults setInteger:idx forKey:@"oe_xh_style"]; UpdateCrosshair();
         }];
         [styleBtns addObject:b];
     }
@@ -5869,7 +5878,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv8 addSubview:l]; [_texts addObject:l]; y += 18;
         _crossHexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
         _crossHexTf.layer.cornerRadius = 8; _crossHexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _crossHexTf.textAlignment = NSTextAlignmentCenter;
-        _crossHexTf.placeholder = @"Hex, e.g. 00FF00"; _crossHexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        _crossHexTf.placeholder = @"Hex, e.g. FF2D55"; _crossHexTf.text = [NSString stringWithFormat:@"%06X", gCrossHex]; _crossHexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
         _crossHexTf.autocorrectionType = UITextAutocorrectionTypeNo; _crossHexTf.returnKeyType = UIReturnKeyDone; _crossHexTf.delegate = self; _crossHexTf.tag = 310;
         [sv8 addSubview:_crossHexTf]; [_typed addObject:_crossHexTf];
         OEBtn *applyBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyBtn.layer.cornerRadius = 8;
@@ -5878,6 +5887,15 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         [applyBtn addTarget:applyBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
         [sv8 addSubview:applyBtn]; [_boxes addObject:applyBtn]; [_stepBtns addObject:applyBtn];
         _cy[8] = y + 40; sv8.contentSize = CGSizeMake(_cw, _cy[8] + 8);
+    }
+    {   // v23.7: colour presets (none green by default)
+        static const struct { const char *n; unsigned v; } pre[8] = { {"Red", 0xFF2D55}, {"Cyan", 0x00E5FF}, {"Yellow", 0xFFE600}, {"White", 0xFFFFFF},
+                                                                   {"Orange", 0xFF8A00}, {"Purple", 0xB14CFF}, {"Blue", 0x3D8BFF}, {"Magenta", 0xFF00E5} };
+        for (int r = 0; r < 2; r++) {
+            for (int k = 0; k < 4; k++) { unsigned v = pre[r * 4 + k].v;
+                [self gbtn:@(pre[r * 4 + k].n) pg:8 col:k span:1 act:^{ [me setCrossHexValue:v]; }]; }
+            [self endRow:8];
+        }
     }
     [self buildDevPanel];   // v22.0
     [self buildSkyPanel];   // v22.15
@@ -6122,15 +6140,10 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         @{ @"t": @"Fog = sky", @"s": @"Fog takes the sky's horizon colour", @"k": @"fogauto", @"p": [NSValue valueWithPointer:&gSkFogAuto], @"f": [^(BOOL on) {
             Col h = SkHorizonCol(); unsigned v = ((unsigned)(h.r * 255.f + .5f) << 16) | ((unsigned)(h.g * 255.f + .5f) << 8) | (unsigned)(h.b * 255.f + .5f);
             [me setInfo:on ? [NSString stringWithFormat:@"Fog colour follows the sky's horizon (#%06X) in every scene, every frame", v] : @"Fog colour back to your own / the scene's colour"]; } copy] },
-        @{ @"t": @"Stars", @"s": @"On every sky, all over", @"k": @"stars", @"p": [NSValue valueWithPointer:&gSkStars], @"f": [^(BOOL on) {
-            gSkBoxDirty = YES; gSkScanReq = YES;
-            if (on && !gSkBox) { gSkBox = YES; [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"oe_sk_t_box"]; }
-            if (gVer == 656 && IL2Ready()) SkBoxTick();
-            SkRefreshAll();
-            [me setInfo:gVer != 656 ? @"Stars: 6.5.6 only" : (on ? @"Stars ON - drawn on the custom sky (pick a template that matches your map)" : @"Stars OFF")]; } copy] } ]];
+        @{ @"t": @"Night stars", @"s": @"The game's own stars on Night", @"k": @"stars", @"p": [NSValue valueWithPointer:&gSkStars], @"f": [^(BOOL on) {
+            gSkBoxDirty = YES; if (gVer == 656 && IL2Ready() && gSkBox) SkBoxTick();
+            [me setInfo:on ? @"Stars ON (visible with the Night template + custom skybox)" : @"Stars OFF"]; } copy] } ]];
     [self skyGallery];
-    [self slider:@"Star amount" pg:10 min:100.f max:4000.f def:1200.f tmax:8000.f act:^(float v) { gSkStarN = (int)v; gSkBoxDirty = YES; SkRefreshAll(); }];
-    [self slider:@"Star size x" pg:10 min:0.5f max:3.f def:1.f tmax:6.f act:^(float v) { gSkStarSize = v; gSkBoxDirty = YES; SkRefreshAll(); }];
     // ---- FOG ----
     [self header:@"FOG" pg:10];
     [self skyTiles:@[
@@ -6187,8 +6200,12 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     if (s.length != 6) { [self setInfo:@"Type a 6-digit hex code"]; return; }
     NSScanner *sc = [NSScanner scannerWithString:s]; unsigned int v = 0;
     if (![sc scanHexInt:&v] || !sc.isAtEnd) { [self setInfo:@"Not a valid hex code"]; return; }
-    gCrossHex = v; UpdateCrosshair(); [self endEditing:YES];
-    [self setInfo:[NSString stringWithFormat:@"Crosshair color #%06X", v]];
+    [self setCrossHexValue:v]; [self endEditing:YES];
+}
+- (void)setCrossHexValue:(unsigned)v {   // v23.7: sets, shows and SAVES the crosshair colour
+    gCrossHex = v; _crossHexTf.text = [NSString stringWithFormat:@"%06X", v];
+    [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"%06X", v] forKey:@"oe_xh_hex"];
+    UpdateCrosshair(); [self setInfo:[NSString stringWithFormat:@"Crosshair color #%06X (saved)", v]];
 }
 - (void)applyHex {
     NSString *s = [_hexTf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
@@ -7093,7 +7110,7 @@ static void OEVehMenuToggle(void) { [[OEVehGrid shared] toggle]; }
     OEPanel *p = [OEPanel shared];
     if (p.superview) [p dismiss]; else [self.w addSubview:p];
 }
-- (void)frame { SkFrameTick(); }   // v23.5: Sky tab writes fog / ambient every display frame
+- (void)frame { SkFrameTick(); CrosshairRecenter(); }   // v23.5: Sky tab writes fog / ambient every display frame
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
 static OEOpener *gOpener;

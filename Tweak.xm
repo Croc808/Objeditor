@@ -1,3 +1,5 @@
+// v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
+// v23.8: stars: sky texture now Repeat (the game's dome wraps it 4x around, Clamp left 3/4 of the sky empty/streaked); stars sized + spread by the dome's real mapping; amount is per quarter sky.
 // v23.6: Sky tab: fog colour / start / end / ambient now also written into LodCamera (the far-city camera that draws the pale distant buildings); stars are generated (all over the sky, any template, amount + size sliders).
 // v23.7: crosshair re-centres every frame (rotation / aspect ratio safe); 16 new tryhard styles (26 total) with dark outlines; default colour red-pink; colour + style saved across launches; 8 colour presets.
 // v23.6: icon quad flipped 180 deg + Unlit/Texture shader (icons were rendering the quad's back face); StealPrepDriver forces driver/control fields after entering; driver seat 0 only.
@@ -4000,15 +4002,24 @@ static const unsigned kSkTpl[SK_NT][SK_NS] = {
 };
 static int gSkTpl = -1;   // -1 = your own Sky / Equator / Ground colours, 0..4 = a template
 static BOOL SkStarsNow(void) { return gSkStars; }   // v23.6: any template
-static int gSkStarN = 1200; static float gSkStarSize = 1.f;
+static int gSkStarN = 350; static float gSkStarSize = 1.f;   // per QUARTER of the sky: the game's dome repeats the texture 4x around you
+// The game's sky dome: u wraps 4x around, v = elevation (linear to v 0.69, top band stretched). kh / kv = how much one texel covers sideways / upward, relative to the equator.
+static void SkMap(float v, float *kh, float *kv) {
+    float t = v <= 0.69f ? v * 1.5708f : 1.0838f + (v - 0.69f) / 0.30f * 0.2618f;
+    float dtdv = v <= 0.69f ? 1.f : 0.5556f;
+    t = fminf(t, 1.50f);
+    float tn = tanf(t), e = atanf(0.714f * tn), de = 0.714f * (1.f + tn * tn) / (1.f + 0.51f * tn * tn);
+    *kh = cosf(e); *kv = de * dtdv;
+}
 static unsigned SkHash(unsigned x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
 static float SkRnd(unsigned s) { return (float)(SkHash(s) & 0xFFFFFF) / 16777216.f; }
-// Star i: u = around the sky, v = height (0 = horizon row, 1 = top). Fewer stars toward the top, where the dome's picture is squeezed.
+// Star i: u = 0..1 (one quarter of the sky), v = height. Density is even per area of real sky.
 static void SkStar(int i, float *u, float *v, float *br, float *sz) {
-    unsigned b = (unsigned)i * 2654435761u; float vv = 0.1f;
-    for (int k = 0; k < 10; k++) {
-        vv = 0.04f + 0.96f * SkRnd(b + (unsigned)k * 977u + 1u);
-        if (SkRnd(b + (unsigned)k * 613u + 2u) < 0.35f + 0.65f * cosf(1.5708f * vv)) break;
+    unsigned b = (unsigned)i * 2654435761u; float vv = 0.3f;
+    for (int k = 0; k < 14; k++) {
+        vv = 0.012f + 0.973f * SkRnd(b + (unsigned)k * 977u + 1u);
+        float kh, kv; SkMap(vv, &kh, &kv);
+        if (SkRnd(b + (unsigned)k * 613u + 2u) < fminf(kh * kv / 0.8f, 1.f)) break;
     }
     *v = vv; *u = SkRnd(b + 3u); *br = 0.55f + 0.45f * SkRnd(b + 4u); *sz = SkRnd(b + 5u) > 0.86f ? 1.7f : 1.f;
 }
@@ -4267,7 +4278,9 @@ static void SkGradient(unsigned char *px, int W, int H) {
         for (int i = 0; i < gSkStarN; i++) {
             float u, v, br, sz; SkStar(i, &u, &v, &br, &sz);
             int cx = (int)(u * W), cy = (int)(v * (H - 1));
-            float ry = fmaxf(1.0f, 1.05f * sz * gSkStarSize * sc), cs = fmaxf(cosf(1.5708f * v), 0.3f), rx = ry / cs;   // stretched sideways where the dome narrows
+            float kh, kv; SkMap(v, &kh, &kv);
+            float r0 = fmaxf(1.f, 1.05f * sz * gSkStarSize * sc);
+            float ry = fminf(fmaxf(1.f, r0 / kv), r0 * 3.f), rx = fminf(fmaxf(1.f, r0 / kh), r0 * 5.f);   // round on screen at every height
             unsigned char *rc = px + (size_t)cy * W * 4; float lum = (0.3f * rc[0] + 0.59f * rc[1] + 0.11f * rc[2]) / 255.f; BOOL bright = lum > 0.42f;
             int ex = (int)(rx * 1.7f) + 1, ey = (int)(ry * 1.7f) + 1;
             for (int dy = -ey; dy <= ey; dy++) {
@@ -4276,7 +4289,7 @@ static void SkGradient(unsigned char *px, int W, int H) {
                     float d2 = ((float)dx / rx) * ((float)dx / rx) + ((float)dy / ry) * ((float)dy / ry); int x = ((cx + dx) % W + W) % W;
                     unsigned char *p = px + ((size_t)y * W + x) * 4;
                     if (d2 <= 1.15f) { float a = br * (1.f - 0.35f * d2); for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] + (255 - p[k]) * a); }
-                    else if (bright && d2 <= 2.9f) { for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] * 0.62f); }   // dark rim so stars show on bright skies
+                    else if (bright && d2 <= 2.9f) { for (int k = 0; k < 3; k++) p[k] = (unsigned char)(p[k] * 0.62f); }
                 }
             }
         }
@@ -4389,7 +4402,7 @@ static void *SkNewTex(void) {
     int hf = 32; void *ha[1] = { &hf }; SkInv(MethodOn("UnityEngine", "UnityEngine", "Object", "set_hideFlags", 1), t, ha);
     return t;
 }
-static void SkWrapClamp(void *t) { int wrap = 1; void *wa[1] = { &wrap }; SkInv(MethodOn("UnityEngine", "UnityEngine", "Texture", "set_wrapMode", 1), t, wa); }
+static void SkWrapClamp(void *t) { int wrap = 0; void *wa[1] = { &wrap }; SkInv(MethodOn("UnityEngine", "UnityEngine", "Texture", "set_wrapMode", 1), t, wa); }
 // 1 = the texture holds what we wrote, 0 = it does not, -1 = can't read it back (first + last pixel are compared with the gradient; stars never touch those rows)
 static int SkVerify(void *tex) {
     void *tk = SkTexK(); if (!tk) return -1;
@@ -4583,6 +4596,7 @@ static NSString *SkyDiag(void) {
 }
 
 static void OEEmoteTick(void);
+static void AxTick(void);   // v24: defined with the Accessibility engine further down
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -4593,6 +4607,7 @@ static void Enforce(void) {
     IceWaterTick();
     InvisTick();
     FOVTick();
+    AxTick();   // v24: aspect ratio / stretched look
     StealTick();
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
@@ -5115,7 +5130,7 @@ static UIImage *ThumbImg(void) {
     for (CAShapeLayer *l in @[ol, od, sh, sd]) [self.layer addSublayer:l];
 }
 @end
-static OECrosshair *gCrosshair;
+static OECrosshair *gCrosshair, *gXhPrev;   // gXhPrev = the live preview on the Crosshair tab (v24)
 static BOOL gCustomCrosshair; static int gCrossStyle; static unsigned gCrossHex = 0xFF2D55;   // v23.7: default is hot red-pink, not green; saved in NSUserDefaults (oe_xh_hex)
 // v23.7: the crosshair always sits on the exact centre of the window, re-checked every display frame, so rotating the phone or changing the aspect ratio can't leave it off-centre.
 static void CrosshairRecenter(void) {
@@ -5125,6 +5140,7 @@ static void CrosshairRecenter(void) {
     if (fabs(gCrosshair.center.x - ctr.x) > 0.25 || fabs(gCrosshair.center.y - ctr.y) > 0.25) gCrosshair.center = ctr;
 }
 static void UpdateCrosshair(void) {
+    if (gXhPrev) { gXhPrev.style = gCrossStyle; gXhPrev.color = RGB((int)gCrossHex); [gXhPrev redraw]; }
     if (!gCustomCrosshair) { [gCrosshair removeFromSuperview]; gCrosshair = nil; return; }
     if (!gWin) return;
     if (!gCrosshair) {
@@ -5169,7 +5185,7 @@ static NSString *OEClean(NSString *t) {
 @property (nonatomic, strong) UIView *box, *knob, *bar, *hl;
 @property (nonatomic, strong) UILabel *mark, *lab;
 @property (nonatomic, copy) NSString *pkey;             // v21.1: persistence key (nil = not saved)
-@property (nonatomic) int kind;   // 0 = switch row, 1 = action row
+@property (nonatomic) int kind;   // 0 = switch row, 1 = action row, 2 = toggle tile, 3 = momentary tile (v24)
 @end
 @implementation OEBtn
 - (void)fire { OETap(); if (self.act) self.act(); }
@@ -5256,6 +5272,8 @@ static NSString *OEClean(NSString *t) {
 @property (nonatomic, copy) void (^persist)(float);   // v21.1: saves the value for next launch
 - (void)setV:(float)v fire:(BOOL)f;
 - (void)restyle;
+- (void)makeGauge;                                      // v24: big-number card (74 pt)
+- (void)makeCompact:(NSString *)chip color:(UIColor *)col;   // v24: slim axis row (40 pt)
 @end
 @implementation OESldRow
 - (float)valOf:(float)pos { return self.logm ? self.lo * powf(self.hi / self.lo, pos) : self.lo + (self.hi - self.lo) * pos; }
@@ -5301,6 +5319,26 @@ static NSString *OEClean(NSString *t) {
 - (BOOL)textFieldShouldReturn:(UITextField *)t {
     float v = [t.text floatValue]; v = MIN(MAX(v, self.lo), self.tmax);
     [t resignFirstResponder]; [self setV:v fire:YES]; return YES;
+}
+// v24: re-lays the row out as a big-number "gauge" card (frame height 74 is set by the caller)
+- (void)makeGauge {
+    CGFloat w = self.bounds.size.width;
+    self.titleLab.frame = CGRectMake(16, 8, w - 138, 32); self.titleLab.numberOfLines = 2; self.titleLab.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; self.titleLab.minimumScaleFactor = 0.75;
+    self.tf.frame = CGRectMake(w - 118, 7, 86, 32); self.tf.font = [UIFont monospacedDigitSystemFontOfSize:18 weight:UIFontWeightBold];
+    self.tf.adjustsFontSizeToFitWidth = YES; self.tf.minimumFontSize = 9; self.tf.layer.cornerRadius = 11;
+    self.rs.frame = CGRectMake(w - 28, 12, 22, 22);
+    self.trk.frame = CGRectMake(16, 46, w - 32, 24);
+}
+// v24: slim row for X / Y / Z style axes: coloured letter chip + track + small value box (frame height 40 is set by the caller)
+- (void)makeCompact:(NSString *)chip color:(UIColor *)col {
+    CGFloat w = self.bounds.size.width;
+    self.titleLab.hidden = YES;
+    UILabel *c = [[UILabel alloc] initWithFrame:CGRectMake(10, 9, 22, 22)]; c.text = chip; c.textAlignment = NSTextAlignmentCenter;
+    c.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightHeavy]; c.textColor = UIColor.whiteColor; c.backgroundColor = col;
+    c.layer.cornerRadius = 7; c.clipsToBounds = YES; [self addSubview:c];
+    self.trk.frame = CGRectMake(40, 8, w - 40 - 100, 24);
+    self.tf.frame = CGRectMake(w - 94, 8, 58, 24);
+    self.rs.frame = CGRectMake(w - 28, 9, 22, 22);
 }
 @end
 
@@ -5551,13 +5589,186 @@ static void OEEmoteTick(void) {   // 0.1 s
     if (now - last > 0.5) { last = now; WatchFriends(); }
 }
 
-#define NPAGES 11
+// ===================== v24 ACCESSIBILITY ENGINE: aspect ratio / stretched look / stretched resolution =====================
+// Three independent tools, all local (only your screen changes):
+//  1) BLACK BARS: every full-screen camera gets a centred viewport (Camera.rect) with the chosen width:height, black UIKit bars cover the rest.
+//  2) STRETCHED LOOK: every perspective camera gets Camera.aspect = screen aspect x (stretch height / stretch width). The picture still fills the whole screen,
+//     but it is drawn as if the screen were e.g. 4:3 and then stretched - the classic "stretched res" look. The HUD (orthographic camera) is left alone.
+//  3) STRETCHED RESOLUTION: Screen.SetResolution(w, h) with a different shape than the display; iOS stretches that render size over the whole screen.
+#define AX_NAT_DEFAULT (448.f / 207.f)
+typedef struct { float x, y, w, h; } AxRect;
+static int gAxMode, gAxApplied;                    // 0 = off, 1 = black bars, 2 = stretched look
+static float gAxBars = 16.f / 9.f, gAxSX = 1.f, gAxSY = 1.f;
+static NSMutableDictionary *gAxCams;               // NSValue(camera) -> @[NSData original rect, @(orthographic)]
+static CFAbsoluteTime gAxScanAt; static BOOL gAxDirty;
+static UIView *gAxBarA, *gAxBarB;
+static int gAxOrigW, gAxOrigH, gAxResGen; static float gAxResAspect, gAxResScale = 1.f; static BOOL gAxResOn;
+static NSString *gAxMsg = @"";
+static OESldRow *gAxRowX, *gAxRowY, *gAxRowR;
+static NSMutableArray *gAxBTiles, *gAxSTiles, *gAxRTiles; static UILabel *gAxInfoLab;
+static void *AxM(const char *c, const char *m, int n) { return MethodOn("UnityEngine", "UnityEngine", c, m, n); }
+static float AxScreenAsp(void) { int w = ScreenW(), h = ScreenH(); return (w > 0 && h > 0) ? (float)w / (float)h : AX_NAT_DEFAULT; }
+static void AxSave(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setInteger:gAxMode forKey:@"oe_ax_mode"]; [d setFloat:gAxBars forKey:@"oe_ax_bars"]; [d setFloat:gAxSX forKey:@"oe_ax_sx"]; [d setFloat:gAxSY forKey:@"oe_ax_sy"];
+}
+static void AxLoad(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    gAxMode = (int)[d integerForKey:@"oe_ax_mode"]; if (gAxMode < 0 || gAxMode > 2) gAxMode = 0;
+    float b = [d floatForKey:@"oe_ax_bars"]; if (b > 0.2f && b < 10.f) gAxBars = b;
+    float x = [d floatForKey:@"oe_ax_sx"], y = [d floatForKey:@"oe_ax_sy"];
+    if (x >= 1.f && x <= 5.f) gAxSX = x;
+    if (y >= 1.f && y <= 5.f) gAxSY = y;
+}
+static void AxSetRect(void *c, AxRect r) { void *a[1] = { &r }; Inv(AxM("Camera", "set_rect", 1), c, a); }
+static void AxHideBars(void) { gAxBarA.hidden = YES; gAxBarB.hidden = YES; }
+static void AxShowBars(AxRect rc) {
+    if (!gWin) return;
+    if (!gAxBarA) {
+        for (int i = 0; i < 2; i++) {
+            UIView *v = [UIView new]; v.backgroundColor = UIColor.blackColor; v.userInteractionEnabled = NO; v.layer.zPosition = 500; [gWin addSubview:v];
+            if (i) gAxBarB = v; else gAxBarA = v;
+        }
+    }
+    CGFloat W = gWin.bounds.size.width, H = gWin.bounds.size.height; BOOL bars = rc.w < 0.999f || rc.h < 0.999f;
+    gAxBarA.hidden = !bars; gAxBarB.hidden = !bars; if (!bars) return;
+    if (rc.w < 0.999f) { CGFloat bw = rc.x * W; gAxBarA.frame = CGRectMake(0, 0, bw + 1, H); gAxBarB.frame = CGRectMake(W - bw - 1, 0, bw + 1, H); }
+    else { CGFloat bh = rc.y * H; gAxBarA.frame = CGRectMake(0, 0, W, bh + 1); gAxBarB.frame = CGRectMake(0, H - bh - 1, W, bh + 1); }
+    if (gAxBarA.superview != gWin) { [gWin addSubview:gAxBarA]; [gWin addSubview:gAxBarB]; }
+}
+static AxRect AxBarsRect(void) {
+    float s = AxScreenAsp(), r = gAxBars; AxRect o = { 0, 0, 1, 1 };
+    if (r < s) { o.w = r / s; o.x = (1.f - o.w) / 2.f; } else { o.h = s / r; o.y = (1.f - o.h) / 2.f; }
+    return o;
+}
+static void AxTrackCams(void) {
+    if (!gAxCams) gAxCams = [NSMutableDictionary dictionary];
+    for (NSValue *k in [gAxCams allKeys]) if (!UAlive(k.pointerValue)) [gAxCams removeObjectForKey:k];   // destroyed cameras
+    void *arr = NULL; long long n = FindAll("Camera", &arr);
+    for (long long i = 0; i < n && arr; i++) {
+        void *c = ArrAt(arr, i); if (!c || !UAlive(c)) continue;
+        NSValue *k = [NSValue valueWithPointer:c]; if (gAxCams[k]) continue;
+        if (Inv(AxM("Camera", "get_targetTexture", 0), c, NULL)) continue;   // render-to-texture cameras (minimap etc.) are left alone
+        void *r = Inv(AxM("Camera", "get_rect", 0), c, NULL); AxRect rc;
+        if (!r || !SafeRead((char *)r + 0x10, &rc, sizeof rc)) continue;
+        if (rc.x > 0.001f || rc.y > 0.001f || rc.w < 0.999f || rc.h < 0.999f) continue;   // only full-screen cameras
+        void *ob = Inv(AxM("Camera", "get_orthographic", 0), c, NULL); unsigned char o = 0; if (ob) SafeRead((char *)ob + 0x10, &o, 1);
+        gAxCams[k] = @[[NSData dataWithBytes:&rc length:sizeof rc], @(o)];
+    }
+}
+static void AxRestoreAll(BOOL forget) {
+    for (NSValue *k in [gAxCams allKeys]) {
+        void *c = k.pointerValue; if (!UAlive(c)) continue;
+        NSArray *e = gAxCams[k]; AxRect rc; [e[0] getBytes:&rc length:sizeof rc]; AxSetRect(c, rc);
+        if (![e[1] boolValue]) Inv(AxM("Camera", "ResetAspect", 0), c, NULL);
+    }
+    if (forget) [gAxCams removeAllObjects];
+}
+static void AxApply(void) {
+    if (gVer != 656 || !IL2Ready()) return;
+    if (gAxApplied != gAxMode) { AxRestoreAll(gAxMode == 0); gAxApplied = gAxMode; gAxDirty = YES; }
+    if (gAxMode == 0) { AxHideBars(); return; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gAxDirty || now - gAxScanAt > 0.5) { AxTrackCams(); gAxScanAt = now; gAxDirty = NO; }
+    if (gAxMode == 1) {
+        AxRect rc = AxBarsRect();
+        for (NSValue *k in gAxCams) { void *c = k.pointerValue; if (UAlive(c)) AxSetRect(c, rc); }
+        AxShowBars(rc);
+    } else {
+        AxHideBars();
+        float asp = AxScreenAsp() * gAxSY / gAxSX; void *m = AxM("Camera", "set_aspect", 1);
+        for (NSValue *k in gAxCams) { NSArray *e = gAxCams[k]; void *c = k.pointerValue; if ([e[1] boolValue] || !UAlive(c)) continue; void *a[1] = { &asp }; Inv(m, c, a); }
+    }
+}
+static void AxTick(void) {
+    static BOOL ld; if (!ld) { ld = YES; AxLoad(); }   // saved ratio / stretch applies at launch even before the menu is opened
+    if (gAxMode == 0 && gAxApplied == 0) return; AxApply(); }   // 0.1 s, from Enforce
+static void AxFrame(void) {   // every display frame: the game must not be able to put its own aspect back
+    if (gAxMode != 2 || gVer != 656 || !gAxCams.count) return;
+    float asp = AxScreenAsp() * gAxSY / gAxSX; void *m = AxM("Camera", "set_aspect", 1);
+    for (NSValue *k in gAxCams) { NSArray *e = gAxCams[k]; void *c = k.pointerValue; if ([e[1] boolValue] || !UAlive(c)) continue; void *a[1] = { &asp }; Inv(m, c, a); }
+}
+// ---- stretched resolution ----
+static BOOL AxSetRes(int w, int h) {
+    void *m = AxM("Screen", "SetResolution", 3); int pc = 3;
+    if (!m) { m = AxM("Screen", "SetResolution", 4); pc = 4; }
+    if (!m) return NO;
+    BOOL fs = YES; int rr = 0; void *a3[3] = { &w, &h, &fs }, *a4[4] = { &w, &h, &fs, &rr }, *exc = NULL;
+    gIL2.runtime_invoke(m, NULL, pc == 3 ? a3 : a4, &exc);
+    return exc == NULL;
+}
+// aspect 0 = the display's own shape. The render size is the biggest size of that shape that fits the native pixels, times scale.
+static void AxApplyRes(float aspect, float scale) {
+    if (gVer != 656 || !IL2Ready()) { gAxMsg = @"Stretched resolution: 6.5.6 only"; return; }
+    if (!gAxOrigW) { gAxOrigW = ScreenW(); gAxOrigH = ScreenH(); }
+    if (gAxOrigW <= 0 || gAxOrigH <= 0) { gAxMsg = @"Stretched resolution: screen size unknown"; return; }
+    float nat = (float)gAxOrigW / (float)gAxOrigH, a = aspect > 0 ? aspect : nat, fw, fh;
+    if (a <= nat) { fh = (float)gAxOrigH; fw = fh * a; } else { fw = (float)gAxOrigW; fh = fw / a; }
+    int w = (int)(fw * scale) & ~1, h = (int)(fh * scale) & ~1; if (w < 160) w = 160; if (h < 160) h = 160;
+    gAxResAspect = aspect; gAxResScale = scale; gAxResOn = !(aspect <= 0 && scale >= 0.999f);
+    gAxMsg = AxSetRes(w, h) ? [NSString stringWithFormat:@"Render resolution %dx%d stretched over the screen", w, h] : @"Screen.SetResolution isn't available in this build";
+}
+static void AxResetRes(void) {
+    if (!gAxResOn || gAxOrigW <= 0) return;
+    AxSetRes(gAxOrigW, gAxOrigH); gAxResAspect = 0; gAxResScale = 1.f; gAxResOn = NO; gAxMsg = @"Render resolution back to native";
+}
+static void AxQueueRes(void) {   // slider drags: apply 0.4 s after the last change (changing the size is heavy)
+    int gen = ++gAxResGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (gen == gAxResGen) AxApplyRes(gAxResAspect, gAxResScale); });
+}
+static const struct { const char *l; float w, h; } kAxBars[] = {
+    { "Native", 448, 207 }, { "16:9", 16, 9 }, { "16:10", 16, 10 }, { "18:9", 18, 9 }, { "19.5:9", 39, 18 }, { "20:9", 20, 9 }, { "21:9", 21, 9 }, { "2.39:1", 239, 100 },
+    { "2.35:1", 235, 100 }, { "32:9", 32, 9 }, { "3:2", 3, 2 }, { "4:3", 4, 3 }, { "5:4", 5, 4 }, { "5:3", 5, 3 }, { "14:9", 14, 9 }, { "1:1", 1, 1 },
+    { "4:5", 4, 5 }, { "3:4", 3, 4 }, { "2:3", 2, 3 }, { "9:16", 9, 16 }, { "9:19.5", 18, 39 }, { "12:5", 12, 5 }, { "7:3", 7, 3 }, { "1.85:1", 185, 100 } };
+#define NAXB 24
+static const struct { const char *l; float w, h; } kAxStr[] = {
+    { "4:3", 4, 3 }, { "5:4", 5, 4 }, { "16:10", 16, 10 }, { "3:2", 3, 2 }, { "1:1", 1, 1 }, { "16:9", 16, 9 },
+    { "21:9", 21, 9 }, { "32:9", 32, 9 }, { "4:5", 4, 5 }, { "3:4", 3, 4 }, { "2:3", 2, 3 }, { "9:16", 9, 16 } };
+#define NAXS 12
+static const struct { const char *l; float w, h; } kAxRes[] = {
+    { "4:3", 4, 3 }, { "5:4", 5, 4 }, { "16:10", 16, 10 }, { "3:2", 3, 2 }, { "1:1", 1, 1 }, { "16:9", 16, 9 }, { "21:9", 21, 9 }, { "9:16", 9, 16 } };
+#define NAXR 8
+// custom tab icon: a screen with a left-right arrow in it
+static UIImage *OEAccessIcon(void) {
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(16, 16)];
+    UIImage *im = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [UIColor.blackColor setStroke];
+        UIBezierPath *f = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(1.2, 3, 13.6, 10) cornerRadius:2.2]; f.lineWidth = 1.5; [f stroke];
+        UIBezierPath *a = [UIBezierPath bezierPath]; a.lineWidth = 1.5; a.lineCapStyle = kCGLineCapRound; a.lineJoinStyle = kCGLineJoinRound;
+        [a moveToPoint:CGPointMake(4.4, 8)]; [a addLineToPoint:CGPointMake(11.6, 8)];
+        [a moveToPoint:CGPointMake(6.2, 6.2)]; [a addLineToPoint:CGPointMake(4.4, 8)]; [a addLineToPoint:CGPointMake(6.2, 9.8)];
+        [a moveToPoint:CGPointMake(9.8, 6.2)]; [a addLineToPoint:CGPointMake(11.6, 8)]; [a addLineToPoint:CGPointMake(9.8, 9.8)];
+        [a stroke];
+    }];
+    return [im imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+// Voxel tab preview: head box on top of body box, drawn at the current hitbox sizes
+static UIImage *VoxPreview(CGSize sz) {
+    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat]; f.opaque = NO;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:sz format:f] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        UIColor *ac = cAccent();
+        float bw = gSz[1][0] * 26.f, bh = gSz[1][1] * 26.f, hw = gSz[0][0] * 26.f, hh = gSz[0][1] * 26.f;
+        float sc = MIN(1.f, ((float)sz.height - 14.f) / (bh + hh + 4.f)), sx = MIN(1.f, (float)sz.width * 0.4f / MAX(bw, hw)); sc = MIN(sc, sx);
+        CGFloat cx = sz.width * 0.68, base = sz.height - 7;
+        CGRect body = CGRectMake(cx - bw * sc / 2, base - bh * sc, bw * sc, bh * sc);
+        CGRect head = CGRectMake(cx - hw * sc / 2, body.origin.y - hh * sc - 3, hw * sc, hh * sc);
+        for (int i = 0; i < 2; i++) {
+            UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:i ? body : head cornerRadius:3];
+            [[ac colorWithAlphaComponent:0.22] setFill]; [p fill]; [ac setStroke]; p.lineWidth = 1.5; [p stroke];
+        }
+        NSDictionary *at = @{ NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightSemibold], NSForegroundColorAttributeName: cTxt() };
+        [[NSString stringWithFormat:@"HEAD  %.2f x %.2f x %.2f", gSz[0][0], gSz[0][1], gSz[0][2]] drawAtPoint:CGPointMake(12, 14) withAttributes:at];
+        [[NSString stringWithFormat:@"BODY  %.2f x %.2f x %.2f", gSz[1][0], gSz[1][1], gSz[1][2]] drawAtPoint:CGPointMake(12, 32) withAttributes:at];
+    }];
+}
+
+#define NPAGES 12
 #define HDR_H 42
 #define TAB_H 46
 #define PILL_Y 7
 #define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 10, 8, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
-static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page -> tab slot
+static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
+static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // page -> tab slot
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
@@ -5570,6 +5781,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     // v21.1
     NSMutableArray *_heads, *_lines, *_pending, *_pendingS; NSMutableDictionary *_pt, *_ps; BOOL _saveQueued;
     UIView *_dot; CAGradientLayer *_sheen, *_glow;
+    // v24 layout kit
+    int _gc[NPAGES], _gi[NPAGES]; CGFloat _gh[NPAGES]; UIImageView *_voxIV;
 }
 + (instancetype)shared;
 - (void)selectTransform:(void *)t;
@@ -5641,8 +5854,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -5650,7 +5863,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         int i = kOrd[s];
         CGFloat tw = ceil([names[i] sizeWithAttributes:@{NSFontAttributeName: tfont}].width), bw = tw + 14 + 32;
         OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, PILL_Y, bw, PILL_H); t.layer.cornerRadius = PILL_H / 2;
-        UIImage *im = [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        UIImage *im = (i == 11) ? OEAccessIcon() : [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal];
         [t setTitle:names[i] forState:UIControlStateNormal]; t.titleLabel.font = tfont;
         t.imageEdgeInsets = UIEdgeInsetsMake(0, -3, 0, 3); t.titleEdgeInsets = UIEdgeInsetsMake(0, 3, 0, -3);
@@ -5673,136 +5886,9 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
         [_tracks addObject:[UIView new]]; [_thumbs addObject:[UIView new]];   // legacy slots (custom scrollbars were removed)
         _cy[i] = 8;
     }
-    NSArray *ax = @[@"X", @"Y", @"Z"];
-    // ==== General tab (pg:0) ====
-    [self nameRowPg:0];
-    [self check:@"Rainbow name (overrides the two colour codes)" pg:0 on:NO act:^(BOOL on) { gRainbow = on; [me updatePreview]; }];
-    [self check:@"Add SoftwareX to the end of the name" pg:0 on:NO act:^(BOOL on) { me->_soft = on; [me updatePreview]; }];
-    [self check:@"Broadcast name to others (repeats every 3 s in a match)" pg:0 on:NO act:^(BOOL on) {
-        gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
-        [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
-    [self header:@"PLAYER" pg:0];
-    [_mRows addObject:[self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }]];
-    [self action:@"Reset speed" pg:0 act:^{ [me resetMod:0]; }];
-    [_mRows addObject:[self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }]];
-    [self action:@"Reset jump" pg:0 act:^{ [me resetMod:1]; }];
-    [self slider:@"Player size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
-        gPScale = v; PlayerScaleTick();
-        [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Player size x%.3g", v] : @"Player size set - applies once a mission is running"]; }];
-    [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
-        gEScale = v; EnemyScaleTick();
-        [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
-    // v20.2: Telekill grabs EVERY other player in the match automatically (the radius slider is gone).
-    [self header:@"ABILITIES" pg:0];
-    [self check:@"Fly (floats you in the air where you are now - walk around smoothly)" pg:0 on:NO act:^(BOOL on) {
-        gFly = on; if (on) FlyCapture();
-        [me setInfo:on ? (MyPlayer() ? @"Fly ON - gravity off, height kept (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
-    [self stepper:@"Fly height - / +" pg:0 minus:^{ gFlyY -= 1.f; } plus:^{ gFlyY += 1.f; }];
-    [self check:@"Auto shoot (holds the shoot button down + fires your current weapon)" pg:0 on:NO act:^(BOOL on) {
-        gAutoShoot = on;
-        if (on) [me setInfo:AutoShootProbe()];
-        else { AutoShootObjs(0); [me setInfo:@"Auto shoot OFF"]; } }];
-    // v20.2: Akimbo - replica of the weapon in your hand placed in your empty hand.
-    [self check:@"Akimbo (copies the weapon in your hand into your empty hand)" pg:0 on:NO act:^(BOOL on) {
-        gAkimbo = on; gAkAt = 0; gAkMsg = @"";
-        if (!on) { AkimboClear(); [me setInfo:@"Akimbo OFF"]; return; }
-        if (gVer != 656) { [me setInfo:@"Akimbo is 6.5.6 only"]; return; }
-        if (!MyPlayer()) { [me setInfo:@"Akimbo ON - starts once a mission is running"]; return; }
-        AkimboTick(); [me setInfo:gAkMsg.length ? gAkMsg : @"Akimbo ON - hold a weapon"]; }];
-    [self slider:@"Weapon size (x scale, 0.1 - 20 - your weapons + the Akimbo copy)" pg:0 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
-        gWScale = v; WeaponScaleTick();
-        [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Weapon size x%.3g", v] : @"Weapon size set - applies once a mission is running"]; }];
-    [self header:@"COMBAT" pg:0];
-    [self check:@"Silent aim (treats your gun like a melee weapon, auto-aiming it at the nearest player in the radius below)" pg:0 on:NO act:^(BOOL on) {
-        gSilent = on; [me setInfo:on ? @"Silent aim ON" : @"Silent aim OFF"]; }];
-    [self slider:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
-        gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
-    [self check:@"God mode (immortal + full health/armor)" pg:0 on:NO act:^(BOOL on) { [me setGod:on]; }];
-    [self check:@"Rapid fire (fast fire + 300 bullets per shot)" pg:0 on:NO act:^(BOOL on) { [me setRapid:on]; }];
-    _noSpreadB = [self check:@"No spread (bullets straight, reticle still)" pg:0 on:NO act:^(BOOL on) { [me setNoSpread:on]; }];
-    _superB = [self check:@"Super spread (bullets go every direction)" pg:0 on:NO act:^(BOOL on) { [me setSuperSpread:on]; }];
-    [self check:@"Infinite range (every gun hits from any distance)" pg:0 on:NO act:^(BOOL on) { gInfRange = on; [me setInfo:on ? @"Infinite range ON (guns only - melee uses the toggle below)" : @"Infinite range OFF"]; }];
-    [self check:@"Melee soft aim (auto-faces the nearest player when they're in range)" pg:0 on:NO act:^(BOOL on) {
-        gMeleeAim = on; [me setInfo:on ? @"Melee soft aim ON" : @"Melee soft aim OFF"]; }];
-    [self slider:@"Melee aim range (metres)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
-        gMeleeRange = v; [me setInfo:[NSString stringWithFormat:@"Melee aim range = %.3g m", v]]; }];
-    [self check:@"One shot (99999999 damage on every weapon)" pg:0 on:NO act:^(BOOL on) { [me setOneShot:on]; }];
-    [self header:@"IMMUNITY" pg:0];
-    [self check:@"Anti-freeze (freeze weapons can't stop you)" pg:0 on:NO act:^(BOOL on) { [me setAntiFreeze:on]; }];
-    [self check:@"Anti-snow (snow weapons can't trip you)" pg:0 on:NO act:^(BOOL on) { [me setAntiSnow:on]; }];
-    [self check:@"No fall damage (off = fall damage is back)" pg:0 on:NO act:^(BOOL on) { [me setNoFall:on]; }];
-    [self check:@"Anti-water (water effects can't slow you)" pg:0 on:NO act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
-    [self check:@"Invisibility (hide your own model - local only)" pg:0 on:NO act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
-    [self header:@"WORLD" pg:0];
-    [self slider:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
-    [self check:@"Lock respawn position (saves where you stand now)" pg:0 on:NO act:^(BOOL on) {
-        gLockRespawn = on; if (on) LockRespawnCapture();
-        [me setInfo:on ? (gHaveLockedRespawn ? @"Lock respawn ON - after you die you are put back at this spot" : @"Lock respawn ON - but no player yet, turn it off and on again in a mission") : @"Lock respawn OFF"]; }];
-    [self check:@"Infinite jetpack (fuel never runs out)" pg:0 on:NO act:^(BOOL on) { [me setJet:on]; }];
-    [_mRows addObject:[self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }]];
-    [self action:@"Reset jetpack speed" pg:0 act:^{ [me resetMod:2]; }];
-    [self header:@"ENVIRONMENT" pg:0];
-    [self slider:@"Time Scale (0.1x - 10x)" pg:0 min:0.1f max:10.f def:1.f tmax:10.f log:YES act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
-    [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
-    [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
-        ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1}; if (f) ((void (*)(Col *))f)(&c); }];
-    [self check:@"FPS / position overlay" pg:0 on:NO act:^(BOOL on) { [me setHud:on]; }];
-    // ==== Photon / match administration discovery ====
-    [self header:@"ROOM TOOLS" pg:0];
-    [self note:@"ROOM / MATCH TOOLS: these scans inspect the live 6.5.6 runtime without calling network methods. A Photon Master Client can coordinate its room, but cannot shut down Photon Cloud. 'End my room session' must be wired only after the exact game/Photon signatures and callbacks are verified." pg:0];
-    [self action:@"Scan Photon room / Master Client API" pg:0 act:^{
-        NSString *r = OERoomAPIScan(NO);
-        for (NSUInteger i = 0; i < r.length; i += 60)
-            [me addLog:[r substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, r.length - i))] on:YES];
-        [me setInfo:@"Photon scan complete - see Log tab"];
-    }];
-    [self action:@"Scan game match start / end API" pg:0 act:^{
-        NSString *r = OERoomAPIScan(YES);
-        for (NSUInteger i = 0; i < r.length; i += 60)
-            [me addLog:[r substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, r.length - i))] on:YES];
-        [me setInfo:@"Match scan complete - see Log tab"];
-    }];
-    [self action:@"End my room session (not wired yet)" pg:0 act:^{
-        [me addLog:@"NOT RUN: exact room close/leave signatures and callback flow are not yet verified." on:NO];
-        [me setInfo:@"Not wired - run both API scans and share the Log output"];
-    }];
-    [self header:@"MISC" pg:0];
-    [self check:@"Auto-sync hitboxes" pg:0 on:YES act:^(BOOL on) { gAuto = on; }];
-    [self check:@"Hide gameplay controls (stay tappable, just invisible)" pg:0 on:NO act:^(BOOL on) { gHideControls = on; [me setInfo:@"Best effort - toggle off/on after a respawn if some reappear"]; }];
-    [self action:@"Hide controls diagnostics" pg:0 act:^{ [me logStr:HideControlsDiag()]; [me setInfo:@"Image names - see Log tab, [MATCH] = would be hidden"]; }];
-    for (int i = 0; i < 3; i++)
-        [self stepper:[@"Free camera " stringByAppendingString:ax[i]] pg:0 minus:^{ [me cam:i d:-1]; } plus:^{ [me cam:i d:1]; }];
-    [self action:@"Reset free camera (X/Y/Z back to 0)" pg:0 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];
-    // ==== Vehicles tab (pg:1) ====
-    [self header:@"SAFETY" pg:1];
-    [self note:@"Car and Titan mods (6.5.6). Nitro power works with the game's own boost button (CarBoostButton). Speed push and the nitro slider need the NEWER 6.5.6 build. Steal cars + cooldown are by-name best effort: if one does nothing, run its diagnostics button and read the Log tab." pg:1];
-    [self check:@"Anti-bulldoze (immune to being run over by cars)" pg:1 on:NO act:^(BOOL on) { [me setAntiBulldoze:on]; }];
-    [self header:@"CAR TOOLS" pg:1];
-    [self check:@"Steal cars (door button targets the nearest car within 12 m, even other players')" pg:1 on:NO act:^(BOOL on) { gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car now'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
-    [self action:@"Enter nearest car now" pg:1 act:^{ [me setInfo:EnterNearestCar()]; }];
-    void (^dumpLog)(NSString *) = ^(NSString *s) { for (NSUInteger i = 0; i < s.length; i += 60) [me addLog:[s substringWithRange:NSMakeRange(i, MIN((NSUInteger)60, s.length - i))] on:YES]; };
-    [self action:@"Steal cars diagnostics (stand next to a car)" pg:1 act:^{ dumpLog(StealDiag()); [me setInfo:@"Steal diagnostics done - see Log tab"]; }];
-    [self check:@"Remove car spawn cooldown (instant respawn of your car)" pg:1 on:NO act:^(BOOL on) {
-        gNoCarCD = on; [me setInfo:on ? (gVer == 656 ? @"Car cooldown removal ON - run 'Car cooldown diagnostics' if the wait is still there" : @"Car cooldown removal is 6.5.6 only") : @"Car cooldown removal OFF (original timers restored)"]; }];
-    [self action:@"Car cooldown diagnostics (open the car spawn menu first)" pg:1 act:^{ dumpLog(CooldownDiag()); [me setInfo:@"Cooldown scan done - see Log tab"]; }];
-    [self action:@"Scan car offsets (sit in a car first)" pg:1 act:^{ dumpLog(CarScan()); [me setInfo:@"Car scan done - see Log tab"]; }];
-    [self action:@"CHECK ALL car-tab mods (sit in a car first)" pg:1 act:^{ dumpLog(CarVerify()); [me setInfo:@"Check done - see Log tab"]; }];
-    [self action:@"Dump RCC float fields" pg:1 act:^{ dumpLog(CarFloatDump(0)); [me setInfo:@"RCC dump done - see Log tab"]; }];
-    [self action:@"Dump car float fields" pg:1 act:^{ dumpLog(CarFloatDump(1)); [me setInfo:@"Car dump done - see Log tab"]; }];
-    [self header:@"DRIVING" pg:1];
-    [self slider:@"Car jump height (x multiplier - game's own jump button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
-        gCarJumpMult = v; gCarJumpOn = (v != 1.f); [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
-    [self slider:@"Nitro boost power (x multiplier, CarBoostButton - up to 1000)" pg:1 min:0.1f max:1000.f def:1.f tmax:1000.f log:YES act:^(float v) {
-        gNitroMult = v; gNitroOn = (v > 1.001f); [me setInfo:[NSString stringWithFormat:@"Nitro boost power x%.3g (applies while CarBoostButton is held)", v]]; }];
-    [self check:@"Infinite nitro (nitro fuel locked at full while boosting)" pg:1 on:NO act:^(BOOL on) {
-        gInfNitro = on; [me setInfo:on ? (CurCar() ? @"Infinite nitro ON" : @"Infinite nitro ON - applies while you are driving a car") : @"Infinite nitro OFF"]; }];
-    [self check:@"Vehicle speed boost (while driving)" pg:1 on:NO act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
-    [self slider:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
-    [self header:@"TITAN" pg:1];
-    [self check:@"Titan: unlimited ammo (no reload wait)" pg:1 on:NO act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
-    [self check:@"Titan: rapid fire (reload + repeat-shot times x0.1)" pg:1 on:NO act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
-    [self slider:@"Titan speed (x multiplier, while driving a Titan)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
-        gTitanSpeedMod.on = (v != 1.f); gTitanSpeedMod.val = v; [me setInfo:NewMsg(@"Titan speed", gTitanSpeedMod.on)]; }];
+    // v24: General + Vehicles are built by their own tab builders (tile grids)
+    [self buildGeneralTab];
+    [self buildVehiclesTab];
     // ==== Edit tab (pg:2) ====
     {
         UIScrollView *sv = _scrolls[2];
@@ -5832,46 +5918,385 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     [self gbtn:@"Tp to enemy" pg:2 col:0 span:2 act:^{ [me tpEnemy]; }];
     [self gbtn:@"Tp to selected" pg:2 col:2 span:2 act:^{ [me tpSel]; }]; [self endRow:2];
     [self teleportSectionPg:2];   // v20.2: players in this match + POI teleports
-    // ==== Hitbox tab (pg:3) ====
+    [self buildVoxelTab];
+    [self buildEmotesTab];
+    [self buildCrosshairTab];
+    [self buildDevPanel];   // v22.0
+    [self buildSkyPanel];   // v22.15
+    [self buildSettingsTab];
+    [self buildLogTab];
+    [self buildAccessibilityTab];   // v24 (page 11)
+    [self buildPhotonPage];
+    [self applyTheme];
+    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9 || sp == 10 || sp == 11) ? sp : 0]; }
+    return self;
+}
+#import "oe_photon_ui.inc"
+// ===================== v24 LAYOUT KIT (grid cells, tiles, gauges, compact axis rows) =====================
+- (void)gridBegin:(int)pg cols:(int)c h:(CGFloat)h { _gc[pg] = c; _gi[pg] = 0; _gh[pg] = h; }
+- (CGRect)gridCell:(int)pg span:(int)sp {
+    int c = _gc[pg]; CGFloat gap = 8, h = _gh[pg], w = (_cw - gap * (c - 1)) / c;
+    if (sp > c) sp = c;
+    if (_gi[pg] % c + sp > c) { _cy[pg] += h + gap; _gi[pg] += c - _gi[pg] % c; }   // does not fit in this row: next row
+    int col = _gi[pg] % c; CGFloat y = _cy[pg];
+    CGRect fr = CGRectMake(col * (w + gap), y, w * sp + gap * (sp - 1), h);
+    _gi[pg] += sp;
+    if (_gi[pg] % c == 0) _cy[pg] += h + gap;
+    ((UIScrollView *)_scrolls[pg]).contentSize = CGSizeMake(_cw, MAX(_cy[pg], y + h + gap) + 8);
+    return fr;
+}
+- (void)gridEnd:(int)pg {
+    if (_gc[pg] && _gi[pg] % _gc[pg]) { _cy[pg] += _gh[pg] + 8; _gi[pg] = 0; }
+    ((UIScrollView *)_scrolls[pg]).contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+}
+// kind 2 = toggle tile, kind 3 = momentary tile. knob holds the icon view, box the glow dot.
+- (OEBtn *)tileIn:(CGRect)fr title:(NSString *)lab icon:(NSString *)sym toggle:(BOOL)tog on:(BOOL)on pg:(int)pg {
+    UIScrollView *sv = _scrolls[pg];
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = fr; b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous; b.layer.borderWidth = 1;
+    b.kind = tog ? 2 : 3;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
+    UIImage *ic = sym.length ? [[UIImage systemImageNamed:sym withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] : nil;
+    UIImageView *iv = [[UIImageView alloc] initWithImage:ic]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.frame = CGRectMake(11, 9, 24, 24); iv.userInteractionEnabled = NO;
+    [b addSubview:iv]; b.knob = iv;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(10, fr.size.height - 28, fr.size.width - 16, 20)]; l.text = lab;
+    l.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; l.userInteractionEnabled = NO;
+    if (!ic && fr.size.height < 56) { l.frame = CGRectMake(6, 0, fr.size.width - 12, fr.size.height); l.textAlignment = NSTextAlignmentCenter; }
+    [b addSubview:l]; b.lab = l;
+    if (tog) {
+        UIView *d = [[UIView alloc] initWithFrame:CGRectMake(fr.size.width - 19, 11, 8, 8)]; d.layer.cornerRadius = 4; d.userInteractionEnabled = NO;
+        d.layer.shadowRadius = 5; d.layer.shadowOffset = CGSizeZero; [b addSubview:d]; b.box = d;
+    }
+    b.selected = on;
+    [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    [sv addSubview:b]; [_checks addObject:b];
+    return b;
+}
+// toggle tile. `key` is the ORIGINAL long title, so saved toggle states from older versions still load.
+- (OEBtn *)tile:(NSString *)key label:(NSString *)lab icon:(NSString *)sym pg:(int)pg on:(BOOL)on span:(int)sp act:(void (^)(BOOL))a {
+    BOOL persist = (pg != 5); NSNumber *saved = persist ? _pt[key] : nil; BOOL start = saved ? saved.boolValue : on;
+    OEBtn *b = [self tileIn:[self gridCell:pg span:sp] title:lab icon:sym toggle:YES on:start pg:pg];
+    __unsafe_unretained OEBtn *wb = b; __unsafe_unretained OEPanel *me = self; NSString *title = OEClean(key);
+    if (persist) { b.pkey = key; b.onSet = a; if (start != on) [_pending addObject:b]; }
+    b.act = ^{ wb.selected = !wb.selected; [me styleCheck:wb]; if (a) a(wb.selected); [me addLog:title on:wb.selected]; if (wb.pkey) [me sweepToggles]; };
+    return b;
+}
+// momentary tile (flashes, runs a block)
+- (OEBtn *)tact:(NSString *)lab icon:(NSString *)sym pg:(int)pg span:(int)sp act:(void (^)(void))a {
+    OEBtn *b = [self tileIn:[self gridCell:pg span:sp] title:lab icon:sym toggle:NO on:NO pg:pg];
+    __unsafe_unretained OEBtn *wb = b; __unsafe_unretained OEPanel *me = self;
+    b.act = ^{ wb.selected = YES; [me styleCheck:wb]; if (a) a();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ wb.selected = NO; [me styleCheck:wb]; }); };
+    return b;
+}
+- (void)styleTile:(OEBtn *)b {
+    BOOL lit = b.selected; UIColor *ac = cAccent(), *hi = ContrastOn(cBg());
+    b.backgroundColor = lit ? [ac colorWithAlphaComponent:0.20] : cBox();
+    b.layer.borderColor = (lit ? ac : [cTxt() colorWithAlphaComponent:0.10]).CGColor; b.layer.borderWidth = lit ? 1.5 : 1;
+    if ([b.knob isKindOfClass:UIImageView.class]) ((UIImageView *)b.knob).tintColor = lit ? ac : cTxt();
+    b.lab.textColor = lit ? hi : cTxt();
+    if (b.box) { b.box.backgroundColor = lit ? ac : cThumb(); b.box.layer.shadowColor = ac.CGColor; b.box.layer.shadowOpacity = lit ? 0.9 : 0; }
+}
+// a row of preset chips that jump a slider to a value
+- (void)chips:(NSArray *)labels values:(NSArray *)vals slider:(OESldRow *)r pg:(int)pg {
+    int n = (int)labels.count; [self gridBegin:pg cols:n h:34];
+    for (int i = 0; i < n; i++) {
+        float v = [vals[i] floatValue]; __unsafe_unretained OESldRow *rr = r;
+        [self tact:labels[i] icon:nil pg:pg span:1 act:^{ [rr setV:v fire:YES]; }];
+    }
+    [self gridEnd:pg];
+}
+// big-readout slider card
+- (OESldRow *)gauge:(NSString *)t pg:(int)pg min:(float)mn max:(float)mx def:(float)d tmax:(float)tm log:(BOOL)lg act:(void (^)(float))a {
+    CGFloat y = _cy[pg];
+    OESldRow *r = [self slider:t pg:pg min:mn max:mx def:d tmax:tm log:lg act:a];
+    r.frame = CGRectMake(0, y, _cw, 74); [r makeGauge];
+    _cy[pg] = y + 80; ((UIScrollView *)_scrolls[pg]).contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    return r;
+}
+// slim X/Y/Z-style row with a coloured letter chip
+- (OESldRow *)compactSlider:(NSString *)t pg:(int)pg chip:(NSString *)chip color:(UIColor *)col min:(float)mn max:(float)mx def:(float)d tmax:(float)tm act:(void (^)(float))a {
+    CGFloat y = _cy[pg];
+    OESldRow *r = [self slider:t pg:pg min:mn max:mx def:d tmax:tm act:a];
+    r.frame = CGRectMake(0, y, _cw, 40); [r makeCompact:chip color:col];
+    _cy[pg] = y + 46; ((UIScrollView *)_scrolls[pg]).contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+    return r;
+}
+// three side-by-side - / + steppers for the free camera
+- (void)camPadPg:(int)pg {
+    UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg], h = 78, cw3 = _cw / 3; __unsafe_unretained OEPanel *me = self;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, h)]; card.layer.cornerRadius = 14; card.layer.cornerCurve = kCACornerCurveContinuous; card.layer.borderWidth = 1;
+    [sv addSubview:card]; [_boxes addObject:card];
+    NSArray *ax = @[@"X", @"Y", @"Z"];
+    for (int i = 0; i < 3; i++) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(i * cw3, 7, cw3, 16)]; l.text = [@"CAMERA " stringByAppendingString:ax[i]]; l.textAlignment = NSTextAlignmentCenter;
+        l.font = [UIFont systemFontOfSize:10 weight:UIFontWeightHeavy]; [card addSubview:l]; [_texts addObject:l];
+        for (int j = 0; j < 2; j++) {
+            CGFloat bw = (cw3 - 20) / 2;
+            OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(i * cw3 + 8 + j * (bw + 4), 28, bw, 40); b.layer.cornerRadius = 11; b.tag = 77;
+            [b setTitle:j ? @"+" : @"\u2212" forState:UIControlStateNormal]; b.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+            b.act = ^{ [me cam:i d:j ? 1 : -1]; }; [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+            [card addSubview:b]; [_boxes addObject:b]; [_stepBtns addObject:b];
+        }
+    }
+    _cy[pg] = y + h + 8; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+}
+- (void)refreshVoxPreview { if (_voxIV) _voxIV.image = VoxPreview(_voxIV.bounds.size); }
+- (void)copyLog {
+    NSMutableString *s = [NSMutableString string]; for (UILabel *l in _logLabels) [s appendFormat:@"%@\n", l.text];
+    UIPasteboard.generalPasteboard.string = s; [self setInfo:[NSString stringWithFormat:@"Copied %lu log line(s)", (unsigned long)_logLabels.count]];
+}
+- (void)logToEnd {
+    UIScrollView *sv = _scrolls[6]; CGFloat over = sv.contentSize.height - sv.bounds.size.height;
+    if (over > 0) [sv setContentOffset:CGPointMake(0, over) animated:YES];
+}
+- (void)axRefresh {
+    float scr = AxScreenAsp(); NSString *l1;
+    if (gAxMode == 1) l1 = [NSString stringWithFormat:@"BLACK BARS   %.3f : 1   (screen %.3f : 1)", gAxBars, scr];
+    else if (gAxMode == 2) l1 = [NSString stringWithFormat:@"STRETCHED LOOK   camera aspect %.3f   (x%.2f wider, x%.2f taller)", scr * gAxSY / gAxSX, gAxSX, gAxSY];
+    else l1 = [NSString stringWithFormat:@"NATIVE   %.3f : 1   (448:207, %dx%d)", scr, ScreenW(), ScreenH()];
+    NSString *l2 = gAxResOn ? [NSString stringWithFormat:@"Render resolution stretched: %dx%d (%.0f%%)", ScreenW(), ScreenH(), gAxResScale * 100.f] : @"Render resolution: native";
+    gAxInfoLab.text = [NSString stringWithFormat:@"%@\n%@", l1, l2];
+    for (NSArray *e in gAxBTiles) { OEBtn *b = e[0]; b.selected = (gAxMode == 1 && fabsf(gAxBars - [e[1] floatValue]) < 0.004f); [self styleCheck:b]; }
+    float cam = scr * gAxSY / gAxSX;
+    for (NSArray *e in gAxSTiles) { OEBtn *b = e[0]; b.selected = (gAxMode == 2 && fabsf(cam - [e[1] floatValue]) < 0.01f); [self styleCheck:b]; }
+    for (NSArray *e in gAxRTiles) { OEBtn *b = e[0]; b.selected = (gAxResOn && gAxResAspect > 0 && fabsf(gAxResAspect - [e[1] floatValue]) < 0.004f); [self styleCheck:b]; }
+}
+// small ratio-shaped outline drawn on a tile (so every ratio button shows its own shape)
+- (void)addRatioIcon:(float)r to:(OEBtn *)b {
+    CGFloat iw, ih; if (r >= 30.f / 18.f) { iw = 30; ih = 30 / r; } else { ih = 18; iw = 18 * r; }
+    iw = MAX(iw, 5); ih = MAX(ih, 5);
+    UIView *ri = [[UIView alloc] initWithFrame:CGRectMake((b.bounds.size.width - iw) / 2, 8 + (20 - ih) / 2, iw, ih)];
+    ri.layer.borderWidth = 1.5; ri.layer.cornerRadius = 2.5; ri.layer.borderColor = [UIColor colorWithWhite:0.55 alpha:1].CGColor; ri.userInteractionEnabled = NO; [b addSubview:ri];
+}
+// ===================== v24 TAB BUILDERS =====================
+// ---------- GENERAL: "command deck" - 3-column glow tiles + preset chips under the sliders ----------
+- (void)buildGeneralTab {
+    __unsafe_unretained OEPanel *me = self;
+    [self nameRowPg:0];
+    [self header:@"NAME TAGS" pg:0];
+    [self gridBegin:0 cols:3 h:62];
+    [self tile:@"Rainbow name (overrides the two colour codes)" label:@"Rainbow name" icon:@"paintpalette.fill" pg:0 on:NO span:1 act:^(BOOL on) { gRainbow = on; [me updatePreview]; }];
+    [self tile:@"Add SoftwareX to the end of the name" label:@"SoftwareX tag" icon:@"tag.fill" pg:0 on:NO span:1 act:^(BOOL on) { me->_soft = on; [me updatePreview]; }];
+    [self tile:@"Broadcast name to others (repeats every 3 s in a match)" label:@"Broadcast name" icon:@"dot.radiowaves.left.and.right" pg:0 on:NO span:1 act:^(BOOL on) {
+        gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
+        [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
+    [self gridEnd:0];
+
+    [self header:@"PLAYER" pg:0];
+    OESldRow *rs = [self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }];
+    [_mRows addObject:rs];
+    [self chips:@[@"1x", @"2x", @"5x", @"10x", @"25x"] values:@[@1, @2, @5, @10, @25] slider:rs pg:0];
+    OESldRow *rj = [self slider:@"Player jump height (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:1 value:v]; }];
+    [_mRows addObject:rj];
+    [self chips:@[@"1x", @"2x", @"5x", @"10x", @"25x"] values:@[@1, @2, @5, @10, @25] slider:rj pg:0];
+    OESldRow *rp = [self slider:@"Player size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
+        gPScale = v; PlayerScaleTick();
+        [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Player size x%.3g", v] : @"Player size set - applies once a mission is running"]; }];
+    [self chips:@[@"0.5x", @"1x", @"2x", @"5x"] values:@[@0.5f, @1, @2, @5] slider:rp pg:0];
+    OESldRow *re = [self slider:@"Enemy size (x scale, 0.1 - 100)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) {
+        gEScale = v; EnemyScaleTick();
+        [me setInfo:[NSString stringWithFormat:@"Enemy size x%.3g (%d enemy object(s) found)", v, gEN]]; }];
+    [self chips:@[@"0.5x", @"1x", @"2x", @"5x"] values:@[@0.5f, @1, @2, @5] slider:re pg:0];
+
+    [self header:@"ABILITIES" pg:0];
+    [self gridBegin:0 cols:3 h:62];
+    [self tile:@"Fly (floats you in the air where you are now - walk around smoothly)" label:@"Fly" icon:@"airplane" pg:0 on:NO span:1 act:^(BOOL on) {
+        gFly = on; if (on) FlyCapture();
+        [me setInfo:on ? (MyPlayer() ? @"Fly ON - gravity off, height kept (use Fly height +/- to move up/down)" : @"Fly ON - no player yet, turn it off and on in a mission") : @"Fly OFF"]; }];
+    [self tile:@"Auto shoot (holds the shoot button down + fires your current weapon)" label:@"Auto shoot" icon:@"scope" pg:0 on:NO span:1 act:^(BOOL on) {
+        gAutoShoot = on;
+        if (on) [me setInfo:AutoShootProbe()];
+        else { AutoShootObjs(0); [me setInfo:@"Auto shoot OFF"]; } }];
+    [self tile:@"Akimbo (copies the weapon in your hand into your empty hand)" label:@"Akimbo" icon:@"square.on.square" pg:0 on:NO span:1 act:^(BOOL on) {
+        gAkimbo = on; gAkAt = 0; gAkMsg = @"";
+        if (!on) { AkimboClear(); [me setInfo:@"Akimbo OFF"]; return; }
+        if (gVer != 656) { [me setInfo:@"Akimbo is 6.5.6 only"]; return; }
+        if (!MyPlayer()) { [me setInfo:@"Akimbo ON - starts once a mission is running"]; return; }
+        AkimboTick(); [me setInfo:gAkMsg.length ? gAkMsg : @"Akimbo ON - hold a weapon"]; }];
+    [self tile:@"Infinite jetpack (fuel never runs out)" label:@"Infinite jetpack" icon:@"arrow.up.circle.fill" pg:0 on:NO span:1 act:^(BOOL on) { [me setJet:on]; }];
+    [self gridEnd:0];
+    [self stepper:@"Fly height - / +" pg:0 minus:^{ gFlyY -= 1.f; } plus:^{ gFlyY += 1.f; }];
+    OESldRow *rw = [self slider:@"Weapon size (x scale, 0.1 - 20 - your weapons + the Akimbo copy)" pg:0 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
+        gWScale = v; WeaponScaleTick();
+        [me setInfo:MyPlayer() ? [NSString stringWithFormat:@"Weapon size x%.3g", v] : @"Weapon size set - applies once a mission is running"]; }];
+    [self chips:@[@"0.5x", @"1x", @"2x", @"4x"] values:@[@0.5f, @1, @2, @4] slider:rw pg:0];
+    [self header:@"JETPACK" pg:0];
+    OESldRow *rjp = [self slider:@"Jetpack speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:2 value:v]; }];
+    [_mRows addObject:rjp];
+    [self chips:@[@"1x", @"2x", @"5x", @"10x"] values:@[@1, @2, @5, @10] slider:rjp pg:0];
+
+    [self header:@"COMBAT" pg:0];
+    [self gridBegin:0 cols:3 h:62];
+    [self tile:@"Silent aim (treats your gun like a melee weapon, auto-aiming it at the nearest player in the radius below)" label:@"Silent aim" icon:@"target" pg:0 on:NO span:1 act:^(BOOL on) {
+        gSilent = on; [me setInfo:on ? @"Silent aim ON" : @"Silent aim OFF"]; }];
+    [self tile:@"God mode (immortal + full health/armor)" label:@"God mode" icon:@"shield.lefthalf.filled" pg:0 on:NO span:1 act:^(BOOL on) { [me setGod:on]; }];
+    [self tile:@"Rapid fire (fast fire + 300 bullets per shot)" label:@"Rapid fire" icon:@"bolt.fill" pg:0 on:NO span:1 act:^(BOOL on) { [me setRapid:on]; }];
+    _noSpreadB = [self tile:@"No spread (bullets straight, reticle still)" label:@"No spread" icon:@"scope" pg:0 on:NO span:1 act:^(BOOL on) { [me setNoSpread:on]; }];
+    _superB = [self tile:@"Super spread (bullets go every direction)" label:@"Super spread" icon:@"burst.fill" pg:0 on:NO span:1 act:^(BOOL on) { [me setSuperSpread:on]; }];
+    [self tile:@"Infinite range (every gun hits from any distance)" label:@"Infinite range" icon:@"arrow.up.left.and.arrow.down.right" pg:0 on:NO span:1 act:^(BOOL on) {
+        gInfRange = on; [me setInfo:on ? @"Infinite range ON (guns only - melee uses the toggle below)" : @"Infinite range OFF"]; }];
+    [self tile:@"Melee soft aim (auto-faces the nearest player when they're in range)" label:@"Melee soft aim" icon:@"hand.point.right.fill" pg:0 on:NO span:1 act:^(BOOL on) {
+        gMeleeAim = on; [me setInfo:on ? @"Melee soft aim ON" : @"Melee soft aim OFF"]; }];
+    [self tile:@"One shot (99999999 damage on every weapon)" label:@"One shot" icon:@"1.circle.fill" pg:0 on:NO span:1 act:^(BOOL on) { [me setOneShot:on]; }];
+    [self gridEnd:0];
+    [self gauge:@"Silent aim radius (metres, from you - slide or type up to 2000)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
+        gSilentR = v; [me setInfo:[NSString stringWithFormat:@"Silent aim radius = %.3g m%@", v, gSilent ? [NSString stringWithFormat:@"  (%d killed so far)", gSilentKills] : @""]]; }];
+    [self gauge:@"Melee aim range (metres)" pg:0 min:1.f max:500.f def:50.f tmax:2000.f log:YES act:^(float v) {
+        gMeleeRange = v; [me setInfo:[NSString stringWithFormat:@"Melee aim range = %.3g m", v]]; }];
+
+    [self header:@"IMMUNITY & SAFETY" pg:0];
+    [self gridBegin:0 cols:3 h:62];
+    [self tile:@"Anti-freeze (freeze weapons can't stop you)" label:@"Anti-freeze" icon:@"snowflake" pg:0 on:NO span:1 act:^(BOOL on) { [me setAntiFreeze:on]; }];
+    [self tile:@"Anti-snow (snow weapons can't trip you)" label:@"Anti-snow" icon:@"cloud.snow.fill" pg:0 on:NO span:1 act:^(BOOL on) { [me setAntiSnow:on]; }];
+    [self tile:@"No fall damage (off = fall damage is back)" label:@"No fall damage" icon:@"arrow.down.to.line" pg:0 on:NO span:1 act:^(BOOL on) { [me setNoFall:on]; }];
+    [self tile:@"Anti-water (water effects can't slow you)" label:@"Anti-water" icon:@"drop.fill" pg:0 on:NO span:1 act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
+    [self tile:@"Invisibility (hide your own model - local only)" label:@"Invisibility" icon:@"eye.slash.fill" pg:0 on:NO span:1 act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
+    [self tile:@"Lock respawn position (saves where you stand now)" label:@"Lock respawn" icon:@"mappin.and.ellipse" pg:0 on:NO span:1 act:^(BOOL on) {
+        gLockRespawn = on; if (on) LockRespawnCapture();
+        [me setInfo:on ? (gHaveLockedRespawn ? @"Lock respawn ON - after you die you are put back at this spot" : @"Lock respawn ON - but no player yet, turn it off and on again in a mission") : @"Lock respawn OFF"]; }];
+    [self gridEnd:0];
+
+    [self header:@"WORLD" pg:0];
+    [self gauge:@"FOV (-1 = game default)" pg:0 min:-1.f max:120.f def:-1.f tmax:170.f log:NO act:^(float v) { gFOV = v; FOVTick(); [me setInfo:NewMsg(@"FOV", v >= 0)]; }];
+    OESldRow *rt = [self slider:@"Time Scale (0.1x - 10x)" pg:0 min:0.1f max:10.f def:1.f tmax:10.f log:YES act:^(float v) { ICALL(f, "UnityEngine.Time::set_timeScale"); if (f) ((void (*)(float))f)(v); }];
+    [self chips:@[@"0.25x", @"0.5x", @"1x", @"2x", @"4x"] values:@[@0.25f, @0.5f, @1, @2, @4] slider:rt pg:0];
+    [self slider:@"Fog Density" pg:0 min:0.f max:0.1f def:0.f tmax:1.f act:^(float v) { ICALL(f, "UnityEngine.RenderSettings::set_fogDensity"); if (f) ((void (*)(float))f)(v); }];
+    [self slider:@"Ambient Light" pg:0 min:0.f max:2.f def:1.f tmax:4.f act:^(float v) {
+        ICALL(f, "UnityEngine.RenderSettings::INTERNAL_set_ambientLight"); Col c = {v, v, v, 1}; if (f) ((void (*)(Col *))f)(&c); }];
+    [self gridBegin:0 cols:3 h:62];
+    [self tile:@"FPS / position overlay" label:@"FPS overlay" icon:@"speedometer" pg:0 on:NO span:1 act:^(BOOL on) { [me setHud:on]; }];
+    [self tile:@"Hide gameplay controls (stay tappable, just invisible)" label:@"Hide controls" icon:@"rectangle.dashed" pg:0 on:NO span:1 act:^(BOOL on) { gHideControls = on; [me setInfo:@"Best effort - toggle off/on after a respawn if some reappear"]; }];
+    [self tile:@"Auto-sync hitboxes" label:@"Auto-sync hitboxes" icon:@"viewfinder" pg:0 on:YES span:1 act:^(BOOL on) { gAuto = on; }];
+    [self gridEnd:0];
+
+    [self header:@"FREE CAMERA" pg:0];
+    [self camPadPg:0];
+
+    [self header:@"TOOLS" pg:0];
+    [self gridBegin:0 cols:3 h:44];
+    [self tact:@"Reset speed" icon:nil pg:0 span:1 act:^{ [me resetMod:0]; }];
+    [self tact:@"Reset jump" icon:nil pg:0 span:1 act:^{ [me resetMod:1]; }];
+    [self tact:@"Reset jetpack" icon:nil pg:0 span:1 act:^{ [me resetMod:2]; }];
+    [self tact:@"Reset camera" icon:nil pg:0 span:1 act:^{ gCamOff[0] = gCamOff[1] = gCamOff[2] = 0; [me setInfo:@"Free camera reset to the game's own position"]; }];
+    [self tact:@"Controls diag" icon:nil pg:0 span:1 act:^{ [me logStr:HideControlsDiag()]; [me setInfo:@"Image names - see Log tab, [MATCH] = would be hidden"]; }];
+    [self tact:@"Photon scan" icon:nil pg:0 span:1 act:^{ [me logStr:OERoomAPIScan(NO)]; [me setInfo:@"Photon scan complete - see Log tab"]; }];
+    [self tact:@"Match scan" icon:nil pg:0 span:1 act:^{ [me logStr:OERoomAPIScan(YES)]; [me setInfo:@"Match scan complete - see Log tab"]; }];
+    [self tact:@"End session" icon:nil pg:0 span:1 act:^{
+        [me addLog:@"NOT RUN: exact room close/leave signatures and callback flow are not yet verified." on:NO];
+        [me setInfo:@"Not wired - run both API scans and share the Log output"]; }];
+    [self gridEnd:0];
+}
+
+// ---------- VEHICLES: "garage dash" - 2-column big tiles, big-number gauge cards, 3-column diagnostics ----------
+- (void)buildVehiclesTab {
+    __unsafe_unretained OEPanel *me = self;
+    [self header:@"GARAGE CONTROLS" pg:1];
+    [self gridBegin:1 cols:2 h:72];
+    [self tile:@"Anti-bulldoze (immune to being run over by cars)" label:@"Anti-bulldoze" icon:@"shield.fill" pg:1 on:NO span:1 act:^(BOOL on) { [me setAntiBulldoze:on]; }];
+    [self tile:@"Steal cars (door button targets the nearest car within 12 m, even other players')" label:@"Steal cars" icon:@"key.fill" pg:1 on:NO span:1 act:^(BOOL on) {
+        gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
+    [self tile:@"Remove car spawn cooldown (instant respawn of your car)" label:@"No car cooldown" icon:@"timer" pg:1 on:NO span:1 act:^(BOOL on) {
+        gNoCarCD = on; [me setInfo:on ? (gVer == 656 ? @"Car cooldown removal ON - run 'Cooldown diag' if the wait is still there" : @"Car cooldown removal is 6.5.6 only") : @"Car cooldown removal OFF (original timers restored)"]; }];
+    [self tile:@"Infinite nitro (nitro fuel locked at full while boosting)" label:@"Infinite nitro" icon:@"flame.fill" pg:1 on:NO span:1 act:^(BOOL on) {
+        gInfNitro = on; [me setInfo:on ? (CurCar() ? @"Infinite nitro ON" : @"Infinite nitro ON - applies while you are driving a car") : @"Infinite nitro OFF"]; }];
+    [self tile:@"Vehicle speed boost (while driving)" label:@"Speed boost" icon:@"speedometer" pg:1 on:NO span:1 act:^(BOOL on) { gCarSpeedOn = on; [me setInfo:NewMsg(@"Vehicle speed", on)]; }];
+    [self tact:@"Enter nearest car" icon:@"arrow.right.circle.fill" pg:1 span:1 act:^{ [me setInfo:EnterNearestCar()]; }];
+    [self gridEnd:1];
+    [self header:@"POWER" pg:1];
+    [self gauge:@"Car jump height (x multiplier - game's own jump button)" pg:1 min:0.1f max:50.f def:1.f tmax:1000.f log:YES act:^(float v) {
+        gCarJumpMult = v; gCarJumpOn = (v != 1.f); [me setInfo:NewMsg(@"Car jump", gCarJumpOn)]; }];
+    [self gauge:@"Nitro boost power (x multiplier, CarBoostButton - up to 1000)" pg:1 min:0.1f max:1000.f def:1.f tmax:1000.f log:YES act:^(float v) {
+        gNitroMult = v; gNitroOn = (v > 1.001f); [me setInfo:[NSString stringWithFormat:@"Nitro boost power x%.3g (applies while CarBoostButton is held)", v]]; }];
+    [self gauge:@"Vehicle speed (x multiplier - top speed + gas push)" pg:1 min:0.1f max:20.f def:1.f tmax:100.f log:YES act:^(float v) { gCarSpeedMult = v; [me setInfo:NewMsg(@"Vehicle speed", gCarSpeedOn)]; }];
+    [self header:@"TITAN" pg:1];
+    [self gridBegin:1 cols:2 h:64];
+    [self tile:@"Titan: unlimited ammo (no reload wait)" label:@"Unlimited ammo" icon:@"infinity" pg:1 on:NO span:1 act:^(BOOL on) { gTitanAmmo = on; [me setInfo:NewMsg(@"Titan ammo", on)]; }];
+    [self tile:@"Titan: rapid fire (reload + repeat-shot times x0.1)" label:@"Rapid fire" icon:@"bolt.fill" pg:1 on:NO span:1 act:^(BOOL on) { gTitanRapid = on; [me setInfo:NewMsg(@"Titan rapid fire", on)]; }];
+    [self gridEnd:1];
+    [self gauge:@"Titan speed (x multiplier, while driving a Titan)" pg:1 min:0.1f max:20.f def:1.f tmax:20.f log:YES act:^(float v) {
+        gTitanSpeedMod.on = (v != 1.f); gTitanSpeedMod.val = v; [me setInfo:NewMsg(@"Titan speed", gTitanSpeedMod.on)]; }];
+    [self header:@"DIAGNOSTICS" pg:1];
+    [self gridBegin:1 cols:3 h:44];
+    [self tact:@"Steal diag" icon:nil pg:1 span:1 act:^{ [me logStr:StealDiag()]; [me setInfo:@"Steal diagnostics done - see Log tab"]; }];
+    [self tact:@"Cooldown diag" icon:nil pg:1 span:1 act:^{ [me logStr:CooldownDiag()]; [me setInfo:@"Cooldown scan done - see Log tab"]; }];
+    [self tact:@"Scan offsets" icon:nil pg:1 span:1 act:^{ [me logStr:CarScan()]; [me setInfo:@"Car scan done - see Log tab"]; }];
+    [self tact:@"CHECK ALL" icon:nil pg:1 span:1 act:^{ [me logStr:CarVerify()]; [me setInfo:@"Check done - see Log tab"]; }];
+    [self tact:@"RCC floats" icon:nil pg:1 span:1 act:^{ [me logStr:CarFloatDump(0)]; [me setInfo:@"RCC dump done - see Log tab"]; }];
+    [self tact:@"Car floats" icon:nil pg:1 span:1 act:^{ [me logStr:CarFloatDump(1)]; [me setInfo:@"Car dump done - see Log tab"]; }];
+    [self gridEnd:1];
+}
+
+// ---------- VOXEL: live hitbox preview + X/Y/Z colour-coded slim sliders ----------
+- (void)buildVoxelTab {
+    __unsafe_unretained OEPanel *me = self;
+    NSArray *ax = @[@"X", @"Y", @"Z"];
+    UIColor *axc[3] = { RGB(0xFF5A5F), RGB(0x3DDC84), RGB(0x4DA3FF) };
+    [self header:@"PREVIEW" pg:3];
+    { UIScrollView *sv = _scrolls[3]; CGFloat y = _cy[3];
+      UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 92)]; card.layer.cornerRadius = 14; card.layer.cornerCurve = kCACornerCurveContinuous; card.layer.borderWidth = 1;
+      [sv addSubview:card]; [_boxes addObject:card];
+      _voxIV = [[UIImageView alloc] initWithFrame:card.bounds]; [card addSubview:_voxIV];
+      _cy[3] = y + 100; sv.contentSize = CGSizeMake(_cw, _cy[3] + 8); }
     for (int g = 0; g < 2; g++) {
+        [self header:g ? @"BODY HITBOX" : @"HEAD HITBOX" pg:3];
         NSMutableArray *rows = [NSMutableArray array];
         for (int i = 0; i < 3; i++) {
             NSString *nm = [NSString stringWithFormat:@"%@ hitbox %@", g ? @"Body" : @"Head", ax[i]];
-            OESldRow *r = [self slider:nm pg:3 min:0.1f max:55.f def:gDef[g][i] tmax:200.f act:^(float v) { gSz[g][i] = v; [me applyGroup:g]; }];
+            OESldRow *r = [self compactSlider:nm pg:3 chip:ax[i] color:axc[i] min:0.1f max:55.f def:gDef[g][i] tmax:200.f act:^(float v) { gSz[g][i] = v; [me applyGroup:g]; }];
             [rows addObject:r];
         }
         [_hRows addObject:rows];
-        [self typedRow:g pg:3];
-        [self action:[NSString stringWithFormat:@"Apply typed %@ values", g ? @"body" : @"head"] pg:3 act:^{ [me commitTyped:g]; }];
-        [self action:(g ? @"Reset body hitbox" : @"Reset head hitbox") pg:3 act:^{ [me resetGroup:g]; }];
+        [self gridBegin:3 cols:1 h:40];
+        [self tact:g ? @"Reset body hitbox" : @"Reset head hitbox" icon:nil pg:3 span:1 act:^{ [me resetGroup:g]; }];
+        [self gridEnd:3];
     }
-    [self action:@"Load picked box collider values (pick one on the Edit tab)" pg:3 act:^{ [me loadCol]; }];
+    [self header:@"PICKED COLLIDER" pg:3];
+    [self gridBegin:3 cols:1 h:44];
+    [self tact:@"Load picked box collider values (pick one on the Edit tab)" icon:@"square.and.arrow.down" pg:3 span:1 act:^{ [me loadCol]; }];
+    [self gridEnd:3];
     NSArray *cn = @[@"Box Size X", @"Box Size Y", @"Box Size Z", @"Box Center X", @"Box Center Y", @"Box Center Z"];
     for (int i = 0; i < 6; i++) {
-        OESldRow *r = [self slider:cn[i] pg:3 min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:100.f act:^(float v) { [me colChanged]; }];
+        OESldRow *r = [self compactSlider:cn[i] pg:3 chip:ax[i % 3] color:axc[i % 3] min:(i < 3 ? 0.05f : -10.f) max:(i < 3 ? 20.f : 10.f) def:(i < 3 ? 1.f : 0.f) tmax:100.f act:^(float v) { [me colChanged]; }];
         [_colRows addObject:r];
     }
-    // ==== Emotes tab (pg:4) ====
+    [self refreshVoxPreview];
+}
+// ---------- EMOTES: glow effect tiles, 3 move tiles, a pill grid of emotes, 4x2 save/load strip ----------
+- (void)buildEmotesTab {
+    __unsafe_unretained OEPanel *me = self;
     [self header:@"EFFECTS" pg:4];
-    [self note:@"EFFECTS: shown on you, and sent to other players with 0 damage. MOVES: everyone sees them. EMOTES: you, plus friends with this mod if sharing is on. For prison emotes, visit the prison map once per game launch." pg:4];
+    static const char *fxIcon[3] = { "flame.fill", "leaf.fill", "snowflake" };
+    [self gridBegin:4 cols:3 h:74];
     for (int i = 0; i < 3; i++)
-        [self check:@(kFx[i].label) pg:4 on:NO act:^(BOOL on) {
+        [self tile:@(kFx[i].label) label:@(kFx[i].label) icon:@(fxIcon[i]) pg:4 on:NO span:1 act:^(BOOL on) {
             gFx[i] = on; gFxSent[i] = 0; if (!on) FxClear(i);
             [me setInfo:[NSString stringWithFormat:@"%s %@", kFx[i].label, on ? @"ON" : @"OFF (gone for others within 3 s)"]]; }];
-    [self action:@"Others can't see effects? Try next RPC method" pg:4 act:^{
+    [self gridEnd:4];
+    [self gridBegin:4 cols:2 h:42];
+    [self tact:@"Try next RPC method" icon:nil pg:4 span:1 act:^{
         gRpcPick++; memset(gFxSent, 0, sizeof gFxSent); [me setInfo:[NSString stringWithFormat:@"Now using RPC choice %d (last: %@)", gRpcPick + 1, gRpcMsg]]; }];
-    [self action:@"Effect send status" pg:4 act:^{ [me logStr:gRpcMsg]; [me setInfo:gRpcMsg]; }];
-    [self header:@"EMOTES & MOVES" pg:4];
-    [self check:@"Share emotes with mod friends (adds a hidden tag to your name)" pg:4 on:NO act:^(BOOL on) {
-        gShare = on; SendTag(on ? gEmote : -1); [me setInfo:on ? @"Sharing ON (friends need it on too)" : @"Sharing OFF"]; }];
+    [self tact:@"Effect send status" icon:nil pg:4 span:1 act:^{ [me logStr:gRpcMsg]; [me setInfo:gRpcMsg]; }];
+    [self gridEnd:4];
+
+    [self header:@"MOVES (EVERYONE SEES)" pg:4];
+    static const char *mvIcon[3] = { "arrow.triangle.2.circlepath", "arrow.up.and.down", "music.note" };
     NSMutableArray *moveBtns = [NSMutableArray array];
+    [self gridBegin:4 cols:3 h:64];
     for (int i = 0; i < 3; i++)
-        [moveBtns addObject:[self check:[@"Move (everyone sees): " stringByAppendingString:@(kMoves[i])] pg:4 on:NO act:^(BOOL on) {
+        [moveBtns addObject:[self tile:[@"Move (everyone sees): " stringByAppendingString:@(kMoves[i])] label:@(kMoves[i]) icon:@(mvIcon[i]) pg:4 on:NO span:1 act:^(BOOL on) {
             for (int j = 0; j < 3; j++) if (j != i) { OEBtn *o = moveBtns[j]; o.selected = NO; [me styleCheck:o]; }
             gMove = on ? i : -1; gMoveP = NULL; }]];
+    [self gridEnd:4];
+
+    [self header:@"EMOTES" pg:4];
+    [self gridBegin:4 cols:1 h:50];
+    [self tile:@"Share emotes with mod friends (adds a hidden tag to your name)" label:@"Share emotes with mod friends" icon:@"person.2.fill" pg:4 on:NO span:1 act:^(BOOL on) {
+        gShare = on; SendTag(on ? gEmote : -1); [me setInfo:on ? @"Sharing ON (friends need it on too)" : @"Sharing OFF"]; }];
+    [self gridEnd:4];
     NSMutableArray *emoteBtns = [NSMutableArray array];
+    [self gridBegin:4 cols:3 h:40];
     for (int i = 0; i < NEMOTE; i++) {
-        OEBtn *b = [self check:[@"Emote: " stringByAppendingString:@(kEmotes[i])] pg:4 on:NO act:^(BOOL on) {
+        OEBtn *b = [self tile:[@"Emote: " stringByAppendingString:@(kEmotes[i])] label:@(kEmotes[i]) icon:nil pg:4 on:NO span:1 act:^(BOOL on) {
             if (gEmote >= 0) EmoteApply(gEmote, NO);
             for (int j = 0; j < (int)emoteBtns.count; j++) if (j != i) { OEBtn *o = emoteBtns[j]; o.selected = NO; [me styleCheck:o]; }
             gEmote = on ? i : -1;
@@ -5880,170 +6305,286 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
             [me setInfo:!on ? @"Emote OFF" : (n ? [NSString stringWithFormat:@"Playing %s", kEmotes[i]] : @"Clip not loaded here or not compatible with your model")]; }];
         [emoteBtns addObject:b];
     }
+    [self gridEnd:4];
+
     [self header:@"SAVE SLOTS" pg:4];
-    for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Save slot %d (selected object)", i + 1] pg:4 act:^{ [me saveSlot:i]; }];
-    for (int i = 0; i < 4; i++) [self action:[NSString stringWithFormat:@"Load slot %d (onto selected)", i + 1] pg:4 act:^{ [me loadSlot:i]; }];
-    // ==== Crosshair tab (pg:8) ====
-    [self header:@"GAME CROSSHAIR" pg:8];
-    [self check:@"Disable game crosshair" pg:8 on:NO act:^(BOOL on) {
+    [self gridBegin:4 cols:4 h:38];
+    for (int i = 0; i < 4; i++) [self tact:[NSString stringWithFormat:@"Save %d", i + 1] icon:nil pg:4 span:1 act:^{ [me saveSlot:i]; }];
+    for (int i = 0; i < 4; i++) [self tact:[NSString stringWithFormat:@"Load %d", i + 1] icon:nil pg:4 span:1 act:^{ [me loadSlot:i]; }];
+    [self gridEnd:4];
+}
+
+// ---------- CROSSHAIR: live preview card, a picture grid of every style, round colour chips ----------
+- (void)buildCrosshairTab {
+    __unsafe_unretained OEPanel *me = self;
+    { NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+      NSString *sh = [ud stringForKey:@"oe_xh_hex"]; unsigned hv = 0; if (sh.length && HexParse(sh, &hv)) gCrossHex = hv;
+      NSInteger ss = [ud integerForKey:@"oe_xh_style"]; gCrossStyle = (ss >= 0 && ss < XH_COUNT) ? (int)ss : 0; }
+    [self header:@"PREVIEW" pg:8];
+    { UIScrollView *sv = _scrolls[8]; CGFloat y = _cy[8];
+      UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 108)]; card.layer.cornerRadius = 16; card.layer.cornerCurve = kCACornerCurveContinuous; card.clipsToBounds = YES;
+      card.layer.borderWidth = 1; card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+      CAGradientLayer *gl = [CAGradientLayer layer]; gl.frame = card.bounds; gl.colors = @[(id)RGB(0x2A3B2C).CGColor, (id)RGB(0x1A2430).CGColor]; [card.layer addSublayer:gl];
+      gXhPrev = [[OECrosshair alloc] initWithFrame:CGRectMake(0, 0, 80, 80)]; gXhPrev.center = CGPointMake(_cw / 2, 54); gXhPrev.userInteractionEnabled = NO; gXhPrev.backgroundColor = UIColor.clearColor;
+      gXhPrev.style = gCrossStyle; gXhPrev.color = RGB((int)gCrossHex); [gXhPrev redraw]; [card addSubview:gXhPrev];
+      [sv addSubview:card]; _cy[8] = y + 116; sv.contentSize = CGSizeMake(_cw, _cy[8] + 8); }
+    [self gridBegin:8 cols:2 h:52];
+    [self tile:@"Disable game crosshair" label:@"Hide game crosshair" icon:@"eye.slash" pg:8 on:NO span:1 act:^(BOOL on) {
         gHideGameCrosshair = on; [me setInfo:on ? @"Game crosshair hidden (best effort)" : @"Game crosshair restored"]; }];
-    [self header:@"CUSTOM CROSSHAIR" pg:8];
-    [self check:@"Show custom crosshair" pg:8 on:NO act:^(BOOL on) { gCustomCrosshair = on; UpdateCrosshair(); [me setInfo:on ? @"Custom crosshair ON" : @"Custom crosshair OFF"]; }];
+    [self tile:@"Show custom crosshair" label:@"Custom crosshair" icon:@"plus.viewfinder" pg:8 on:NO span:1 act:^(BOOL on) { gCustomCrosshair = on; UpdateCrosshair(); [me setInfo:on ? @"Custom crosshair ON" : @"Custom crosshair OFF"]; }];
+    [self gridEnd:8];
+    [self header:@"STYLE" pg:8];
     NSArray *styleNames = @[@"Dot", @"Cross", @"Circle", @"Circle + dot", @"T-shape", @"Tight cross", @"Wide cross", @"X mark", @"Corner brackets", @"Micro dot",
         @"Dot + ticks", @"X + dot", @"Sniper scope", @"Double ring", @"Diamond", @"Chevron", @"Four dots", @"Hex ring", @"Tactical ring", @"Triangle",
         @"Arrows in", @"Ring + cross", @"Ring + long cross", @"Star", @"Square brackets", @"Radar"];
     NSMutableArray *styleBtns = [NSMutableArray array];
-    { NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;   // v23.7: colour + style are remembered after the app closes
-      NSString *sh = [ud stringForKey:@"oe_xh_hex"]; unsigned hv = 0; if (sh.length && HexParse(sh, &hv)) gCrossHex = hv;
-      NSInteger ss = [ud integerForKey:@"oe_xh_style"]; gCrossStyle = (ss >= 0 && ss < XH_COUNT) ? (int)ss : 0; }
+    [self gridBegin:8 cols:4 h:70];
     for (int i = 0; i < XH_COUNT; i++) {
         int idx = i;
-        OEBtn *b = [self check:styleNames[i] pg:8 on:(i == gCrossStyle) act:^(BOOL on) {
-            if (!on) return;
+        OEBtn *b = [self tile:styleNames[i] label:styleNames[i] icon:nil pg:8 on:(i == gCrossStyle) span:1 act:^(BOOL on) {
+            OEBtn *self_ = styleBtns[idx];
+            if (!on) { self_.selected = YES; [me styleCheck:self_]; }   // one style is always selected
             for (int j = 0; j < XH_COUNT; j++) if (j != idx) { OEBtn *o = styleBtns[j]; o.selected = NO; [me styleCheck:o]; }
             gCrossStyle = idx; [NSUserDefaults.standardUserDefaults setInteger:idx forKey:@"oe_xh_style"]; UpdateCrosshair();
         }];
+        OECrosshair *m = [[OECrosshair alloc] initWithFrame:CGRectMake(0, 0, 80, 80)]; m.style = i; m.color = UIColor.whiteColor; m.userInteractionEnabled = NO; m.backgroundColor = UIColor.clearColor;
+        [m redraw]; m.transform = CGAffineTransformMakeScale(0.46, 0.46); m.center = CGPointMake(b.bounds.size.width / 2, 24); [b addSubview:m];
+        b.lab.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightSemibold];
         [styleBtns addObject:b];
     }
+    [self gridEnd:8];
     [self header:@"COLOR" pg:8];
-    {
-        UIScrollView *sv8 = _scrolls[8]; CGFloat y = _cy[8];
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Crosshair hex";
-        l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv8 addSubview:l]; [_texts addObject:l]; y += 18;
-        _crossHexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
-        _crossHexTf.layer.cornerRadius = 8; _crossHexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _crossHexTf.textAlignment = NSTextAlignmentCenter;
-        _crossHexTf.placeholder = @"Hex, e.g. FF2D55"; _crossHexTf.text = [NSString stringWithFormat:@"%06X", gCrossHex]; _crossHexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-        _crossHexTf.autocorrectionType = UITextAutocorrectionTypeNo; _crossHexTf.returnKeyType = UIReturnKeyDone; _crossHexTf.delegate = self; _crossHexTf.tag = 310;
-        [sv8 addSubview:_crossHexTf]; [_typed addObject:_crossHexTf];
-        OEBtn *applyBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyBtn.layer.cornerRadius = 8;
-        [applyBtn setTitle:@"Apply" forState:UIControlStateNormal]; applyBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-        applyBtn.act = ^{ [me applyCrossHex]; };
-        [applyBtn addTarget:applyBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-        [sv8 addSubview:applyBtn]; [_boxes addObject:applyBtn]; [_stepBtns addObject:applyBtn];
-        _cy[8] = y + 40; sv8.contentSize = CGSizeMake(_cw, _cy[8] + 8);
+    static const struct { const char *n; unsigned v; } pre[8] = { {"Red", 0xFF2D55}, {"Cyan", 0x00E5FF}, {"Yellow", 0xFFE600}, {"White", 0xFFFFFF},
+                                                               {"Orange", 0xFF8A00}, {"Purple", 0xB14CFF}, {"Blue", 0x3D8BFF}, {"Magenta", 0xFF00E5} };
+    [self gridBegin:8 cols:4 h:42];
+    for (int i = 0; i < 8; i++) {
+        unsigned v = pre[i].v; UIScrollView *sv = _scrolls[8];
+        OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = [self gridCell:8 span:1]; b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.backgroundColor = RGB((int)v); b.layer.borderWidth = 2; b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        [b setTitle:@(pre[i].n) forState:UIControlStateNormal]; b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightHeavy];
+        [b setTitleColor:ContrastOn(RGB((int)v)) forState:UIControlStateNormal];
+        b.act = ^{ [me setCrossHexValue:v]; }; [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [sv addSubview:b];
     }
-    {   // v23.7: colour presets (none green by default)
-        static const struct { const char *n; unsigned v; } pre[8] = { {"Red", 0xFF2D55}, {"Cyan", 0x00E5FF}, {"Yellow", 0xFFE600}, {"White", 0xFFFFFF},
-                                                                   {"Orange", 0xFF8A00}, {"Purple", 0xB14CFF}, {"Blue", 0x3D8BFF}, {"Magenta", 0xFF00E5} };
-        for (int r = 0; r < 2; r++) {
-            for (int k = 0; k < 4; k++) { unsigned v = pre[r * 4 + k].v;
-                [self gbtn:@(pre[r * 4 + k].n) pg:8 col:k span:1 act:^{ [me setCrossHexValue:v]; }]; }
-            [self endRow:8];
-        }
-    }
-    [self buildDevPanel];   // v22.0
-    [self buildSkyPanel];   // v22.15
-    // ==== Settings (pg:5): theme picker + custom hex + close ====
+    [self gridEnd:8];
+    { UIScrollView *sv8 = _scrolls[8]; CGFloat y = _cy[8];
+      UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Crosshair hex";
+      l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv8 addSubview:l]; [_texts addObject:l]; y += 18;
+      _crossHexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
+      _crossHexTf.layer.cornerRadius = 8; _crossHexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _crossHexTf.textAlignment = NSTextAlignmentCenter;
+      _crossHexTf.placeholder = @"Hex, e.g. FF2D55"; _crossHexTf.text = [NSString stringWithFormat:@"%06X", gCrossHex]; _crossHexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+      _crossHexTf.autocorrectionType = UITextAutocorrectionTypeNo; _crossHexTf.returnKeyType = UIReturnKeyDone; _crossHexTf.delegate = self; _crossHexTf.tag = 310;
+      [sv8 addSubview:_crossHexTf]; [_typed addObject:_crossHexTf];
+      OEBtn *applyBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyBtn.layer.cornerRadius = 8;
+      [applyBtn setTitle:@"Apply" forState:UIControlStateNormal]; applyBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+      applyBtn.act = ^{ [me applyCrossHex]; }; [applyBtn addTarget:applyBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+      [sv8 addSubview:applyBtn]; [_boxes addObject:applyBtn]; [_stepBtns addObject:applyBtn];
+      _cy[8] = y + 40; sv8.contentSize = CGSizeMake(_cw, _cy[8] + 8); }
+}
+
+// ---------- SETTINGS: theme swatch grid ----------
+- (void)buildSettingsTab {
+    __unsafe_unretained OEPanel *me = self;
     [self header:@"THEME" pg:5];
+    [self gridBegin:5 cols:3 h:80];
     for (int i = 0; i < NTHEMES; i++) {
         int idx = i;
-        OEBtn *b = [self check:kThemeNames[i] pg:5 on:(i == gTheme) act:^(BOOL on) {
-            if (on) [me setThemeIndex:idx]; else { [(OEBtn *)me->_themeChecks[idx] setSelected:YES]; [me styleCheck:me->_themeChecks[idx]]; }
-        }];
+        OEBtn *b = [self tile:kThemeNames[i] label:kThemeNames[i] icon:nil pg:5 on:(i == gTheme) span:1 act:^(BOOL on) {
+            if (on) [me setThemeIndex:idx]; else { [(OEBtn *)me->_themeChecks[idx] setSelected:YES]; [me styleCheck:me->_themeChecks[idx]]; } }];
         [_themeChecks addObject:b];
-        {   // v21.1: little preview swatch (this theme's background + accent) next to each theme switch
-            int savedTh = gTheme; gTheme = i; UIColor *swA = cAccent(), *swB = cBg(); gTheme = savedTh;
-            UIView *sw = [[UIView alloc] initWithFrame:CGRectMake(_cw - 14 - 46 - 36, 11, 24, 24)]; sw.layer.cornerRadius = 12; sw.backgroundColor = swB;
-            sw.layer.borderWidth = 2; sw.layer.borderColor = swA.CGColor; sw.userInteractionEnabled = NO;
-            UIView *dotv = [[UIView alloc] initWithFrame:CGRectMake(6, 6, 12, 12)]; dotv.layer.cornerRadius = 6; dotv.backgroundColor = swA; [sw addSubview:dotv]; [b addSubview:sw];
-        }
+        int savedTh = gTheme; gTheme = i; UIColor *swA = cAccent(), *swB = cBg(); gTheme = savedTh;
+        UIView *sw = [[UIView alloc] initWithFrame:CGRectMake((b.bounds.size.width - 44) / 2, 9, 44, 28)]; sw.layer.cornerRadius = 9; sw.backgroundColor = swB;
+        sw.layer.borderWidth = 2; sw.layer.borderColor = swA.CGColor; sw.userInteractionEnabled = NO;
+        UIView *dotv = [[UIView alloc] initWithFrame:CGRectMake(14, 7, 14, 14)]; dotv.layer.cornerRadius = 7; dotv.backgroundColor = swA; [sw addSubview:dotv]; [b addSubview:sw];
     }
-    {
-        UIScrollView *sv5 = _scrolls[5]; CGFloat y = _cy[5];
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Custom hex";
-        l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv5 addSubview:l]; [_texts addObject:l]; y += 18;
-        _hexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
-        _hexTf.layer.cornerRadius = 8; _hexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _hexTf.textAlignment = NSTextAlignmentCenter;
-        _hexTf.placeholder = @"Hex, e.g. FF8800"; _hexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-        _hexTf.autocorrectionType = UITextAutocorrectionTypeNo; _hexTf.returnKeyType = UIReturnKeyDone; _hexTf.delegate = self; _hexTf.tag = 300;
-        [sv5 addSubview:_hexTf]; [_typed addObject:_hexTf];
-        OEBtn *applyHexBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyHexBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyHexBtn.layer.cornerRadius = 8;
-        [applyHexBtn setTitle:@"Apply" forState:UIControlStateNormal]; applyHexBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-        applyHexBtn.act = ^{ [me applyHex]; };
-        [applyHexBtn addTarget:applyHexBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-        [sv5 addSubview:applyHexBtn]; [_boxes addObject:applyHexBtn]; [_stepBtns addObject:applyHexBtn];
-        _cy[5] = y + 40; sv5.contentSize = CGSizeMake(_cw, _cy[5] + 8);
-    }
+    [self gridEnd:5];
+    { UIScrollView *sv5 = _scrolls[5]; CGFloat y = _cy[5];
+      UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(4, y, _cw - 4, 16)]; l.text = @"Custom hex";
+      l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; [sv5 addSubview:l]; [_texts addObject:l]; y += 18;
+      _hexTf = [[UITextField alloc] initWithFrame:CGRectMake(0, y, _cw - 90, 34)];
+      _hexTf.layer.cornerRadius = 8; _hexTf.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; _hexTf.textAlignment = NSTextAlignmentCenter;
+      _hexTf.placeholder = @"Hex, e.g. FF8800"; _hexTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+      _hexTf.autocorrectionType = UITextAutocorrectionTypeNo; _hexTf.returnKeyType = UIReturnKeyDone; _hexTf.delegate = self; _hexTf.tag = 300;
+      [sv5 addSubview:_hexTf]; [_typed addObject:_hexTf];
+      OEBtn *applyHexBtn = [OEBtn buttonWithType:UIButtonTypeCustom]; applyHexBtn.frame = CGRectMake(_cw - 84, y, 84, 34); applyHexBtn.layer.cornerRadius = 8;
+      [applyHexBtn setTitle:@"Apply" forState:UIControlStateNormal]; applyHexBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+      applyHexBtn.act = ^{ [me applyHex]; }; [applyHexBtn addTarget:applyHexBtn action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+      [sv5 addSubview:applyHexBtn]; [_boxes addObject:applyHexBtn]; [_stepBtns addObject:applyHexBtn];
+      _cy[5] = y + 40; sv5.contentSize = CGSizeMake(_cw, _cy[5] + 8); }
     [self header:@"MENU" pg:5];
-    [self action:@"Close menu" pg:5 act:^{ [me closeMenu]; }];
-    // ==== Log (pg:6) ====
-    [self action:@"Clear log" pg:6 act:^{ [me clearLog]; }];
-    _logStart = _cy[6];
-    [self buildPhotonPage];
-    [self applyTheme];
-    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9 || sp == 10) ? sp : 0]; }
-    return self;
+    [self gridBegin:5 cols:1 h:48];
+    [self tact:@"Close menu" icon:@"xmark.circle.fill" pg:5 span:1 act:^{ [me closeMenu]; }];
+    [self gridEnd:5];
 }
-#import "oe_photon_ui.inc"
-// ===== v22.3 Dev Panel tab (page 9) =====
+
+// ---------- LOG: toolbar + monospaced lines ----------
+- (void)buildLogTab {
+    __unsafe_unretained OEPanel *me = self;
+    [self gridBegin:6 cols:3 h:44];
+    [self tact:@"Clear log" icon:@"trash" pg:6 span:1 act:^{ [me clearLog]; }];
+    [self tact:@"Copy all" icon:@"doc.on.doc" pg:6 span:1 act:^{ [me copyLog]; }];
+    [self tact:@"Jump to end" icon:@"arrow.down.to.line" pg:6 span:1 act:^{ [me logToEnd]; }];
+    [self gridEnd:6];
+    _logStart = _cy[6];
+}
+// ---------- DEV PANEL: "spawn board" - drop icons, NPC tiles, species chips ----------
 - (void)buildDevPanel {
     __unsafe_unretained OEPanel *me = self;
     [self header:@"DROPS AT YOUR FEET" pg:9];
-    [self slider:@"Amount per tap (x items)" pg:9 min:1.f max:25.f def:1.f tmax:50.f act:^(float v) {
+    [self gauge:@"Amount per tap (x items)" pg:9 min:1.f max:25.f def:1.f tmax:50.f log:NO act:^(float v) {
         gDevCount = MIN(MAX((int)lroundf(v), 1), 50); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d, spread around you", gDevCount]]; }];
-    [self slider:@"Reward amount (XP / stars)" pg:9 min:1.f max:100000.f def:100.f tmax:10000000.f log:YES act:^(float v) {
-        gDevAmount = v; [me setInfo:[NSString stringWithFormat:@"Reward amount = %d", (int)v]]; }];
+    static const char *dkIcon[NDK] = { "dollarsign.circle.fill", "heart.fill", "capsule.fill", "airplane", "star.fill", "sparkles", "bolt.fill", "shield.fill", "hand.thumbsup.fill", "gift.fill" };
+    [self gridBegin:9 cols:3 h:64];
     for (int i = 0; i < NDK; i++) {
         int idx = i;
-        [self action:[NSString stringWithFormat:@"Drop %s", kDK[i].label] pg:9 act:^{ gDevLastIdx = idx; [me setInfo:DevDropIdx(idx, gDevCount)]; }];
+        [self tact:@(kDK[i].label).capitalizedString icon:@(dkIcon[i]) pg:9 span:1 act:^{ gDevLastIdx = idx; [me setInfo:DevDropIdx(idx, gDevCount)]; }];
     }
-    [self action:@"Drop everything (like dying)" pg:9 act:^{ gDevLastIdx = -1; [me setInfo:DevDropIdx(-1, gDevCount)]; }];
-    [self check:@"Keep dropping the last choice every second" pg:9 on:NO act:^(BOOL on) {
+    [self tact:@"Drop everything (like dying)" icon:@"xmark.octagon.fill" pg:9 span:3 act:^{ gDevLastIdx = -1; [me setInfo:DevDropIdx(-1, gDevCount)]; }];
+    [self gridEnd:9];
+    [self gridBegin:9 cols:2 h:58];
+    [self tile:@"Keep dropping the last choice every second" label:@"Repeat last drop" icon:@"repeat" pg:9 on:NO span:1 act:^(BOOL on) {
         gDevRepeat = on; gDevAt = 0;
         [me setInfo:on ? (gDevLastIdx != -99 ? @"Repeating the last drop" : @"Tap one of the drop buttons first") : @"Repeat OFF"]; }];
-    [self check:@"Drops visible to other players (network methods first)" pg:9 on:YES act:^(BOOL on) {
+    [self tile:@"Drops visible to other players (network methods first)" label:@"Visible to others" icon:@"antenna.radiowaves.left.and.right" pg:9 on:YES span:1 act:^(BOOL on) {
         gDevNetDrops = on; gDevGoodMp = NULL; [me setInfo:on ? @"Network drop methods first (falls back to local if they do nothing)" : @"Local-only drops (only you see them)"]; }];
+    [self gridEnd:9];
     [self header:@"REWARDS (DIRECT)" pg:9];
-    [self action:@"Give XP now" pg:9 act:^{ [me setInfo:DevReward(0)]; }];
-    [self action:@"Give stars now" pg:9 act:^{ [me setInfo:DevReward(1)]; }];
-    [self action:@"Reward diagnostics" pg:9 act:^{ [me logStr:DevRewardDiag()]; [me setInfo:@"Reward diagnostics - see Log tab"]; }];
+    [self gauge:@"Reward amount (XP / stars)" pg:9 min:1.f max:100000.f def:100.f tmax:10000000.f log:YES act:^(float v) {
+        gDevAmount = v; [me setInfo:[NSString stringWithFormat:@"Reward amount = %d", (int)v]]; }];
+    [self gridBegin:9 cols:3 h:44];
+    [self tact:@"Give XP" icon:nil pg:9 span:1 act:^{ [me setInfo:DevReward(0)]; }];
+    [self tact:@"Give stars" icon:nil pg:9 span:1 act:^{ [me setInfo:DevReward(1)]; }];
+    [self tact:@"Reward diag" icon:nil pg:9 span:1 act:^{ [me logStr:DevRewardDiag()]; [me setInfo:@"Reward diagnostics - see Log tab"]; }];
+    [self gridEnd:9];
+
     [self header:@"NPCS" pg:9];
-    [self slider:@"Spawned NPC size (x)" pg:9 min:0.1f max:10.f def:1.f tmax:20.f log:YES act:^(float v) {
+    [self gauge:@"Spawned NPC size (x)" pg:9 min:0.1f max:10.f def:1.f tmax:20.f log:YES act:^(float v) {
         gDevMobScale = v; [me setInfo:[NSString stringWithFormat:@"NPCs spawn at x%.2f size", v]]; }];
-    [self action:@"Spawn human (visible to others)" pg:9 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
-    [self action:@"Spawn dog (tries network)" pg:9 act:^{ NSString *r = DevNetSpawn("mobtypes/dog", gDevCount); if ([r hasPrefix:@"'"] || [r hasPrefix:@"Photon refused"] || [r hasPrefix:@"PUN"]) r = [r stringByAppendingString:@" | local copy: "]; [me setInfo:[r containsString:@"local copy"] ? [r stringByAppendingString:DevSpawnMob("dog", gDevCount)] : r]; }];
-    [self action:@"Spawn bunny (tries network)" pg:9 act:^{ NSString *r = DevNetSpawn("mobtypes/bunny", gDevCount); if ([r hasPrefix:@"'"] || [r hasPrefix:@"Photon refused"] || [r hasPrefix:@"PUN"]) r = [r stringByAppendingString:@" | local copy: "]; [me setInfo:[r containsString:@"local copy"] ? [r stringByAppendingString:DevSpawnMob("bunny", gDevCount)] : r]; }];
-    [self action:@"Scan which mobs can be networked" pg:9 act:^{ [me logStr:DevNetScan()]; [me setInfo:@"Network scan - see Log tab"]; }];
-    [self action:@"Spawn next networked mob (cycles)" pg:9 act:^{ [me setInfo:DevNetNext()]; }];
-    [self action:@"Spawn bear (only you see it)" pg:9 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
-    [self action:@"Remove NPCs I spawned" pg:9 act:^{ [me setInfo:DevClearMobs()]; }];
-    [self header:@"PIXELMON" pg:9];
-    [self action:@"Pixelmon: game spawn trigger (to my feet)" pg:9 act:^{ [me setInfo:DevPxTrigger(gDevCount)]; }];
-    [self action:@"Pixelmon: bring all existing to my feet" pg:9 act:^{ [me setInfo:DevPxBringAll()]; }];
-    [self action:@"Pixelmon: random species at my feet" pg:9 act:^{ [me setInfo:DevPxDirect(-1, gDevCount)]; }];
-    for (int i = 0; i < NPX; i++) {
-        int idx = i;
-        [self action:[NSString stringWithFormat:@"Pixelmon: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirect(idx, gDevCount)]; }];
-    }
-    [self header:@"PIXELMON (NETWORKED - VISIBLE TO OTHERS)" pg:9];
-    for (int i = 0; i < NPX; i++) {
-        int idx = i;
-        [self action:[NSString stringWithFormat:@"Pixelmon net: %@", [@(kPx[i]) capitalizedString]] pg:9 act:^{ [me setInfo:DevPxDirectNet(idx, gDevCount)]; }];
-    }
-    [self header:@"VEHICLES" pg:9];
-    [self action:@"Open vehicle spawner menu" pg:9 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
-    [self action:@"Vehicle scan (which are networked)" pg:9 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
-    [self action:@"Icon + garage diagnostics" pg:9 act:^{ [me logStr:DevIconDiag()]; [me logStr:DevOwnDiag()]; [me setInfo:@"Icon + garage diagnostics - see Log tab"]; }];
-    [self action:@"Test screenshot icon (car_hearse)" pg:9 act:^{
+    NSString *(^netOrLocal)(const char *, const char *) = ^NSString *(const char *path, const char *key) {
+        NSString *r = DevNetSpawn(path, gDevCount);
+        if ([r hasPrefix:@"'"] || [r hasPrefix:@"Photon refused"] || [r hasPrefix:@"PUN"]) return [[r stringByAppendingString:@" | local copy: "] stringByAppendingString:DevSpawnMob(key, gDevCount)];
+        return r; };
+    [self gridBegin:9 cols:2 h:62];
+    [self tact:@"Human (visible to others)" icon:@"person.fill" pg:9 span:1 act:^{ [me setInfo:DevSpawnMob("human", gDevCount)]; }];
+    [self tact:@"Dog (tries network)" icon:@"pawprint.fill" pg:9 span:1 act:^{ [me setInfo:netOrLocal("mobtypes/dog", "dog")]; }];
+    [self tact:@"Bunny (tries network)" icon:@"hare.fill" pg:9 span:1 act:^{ [me setInfo:netOrLocal("mobtypes/bunny", "bunny")]; }];
+    [self tact:@"Bear (only you see it)" icon:@"tortoise.fill" pg:9 span:1 act:^{ [me setInfo:DevSpawnMob("bear", gDevCount)]; }];
+    [self tact:@"Next networked mob" icon:@"forward.fill" pg:9 span:1 act:^{ [me setInfo:DevNetNext()]; }];
+    [self tact:@"Scan networkable mobs" icon:@"magnifyingglass" pg:9 span:1 act:^{ [me logStr:DevNetScan()]; [me setInfo:@"Network scan - see Log tab"]; }];
+    [self tact:@"Remove NPCs I spawned" icon:@"trash.fill" pg:9 span:2 act:^{ [me setInfo:DevClearMobs()]; }];
+    [self gridEnd:9];
+    [self header:@"NPC SKINS & VEHICLES" pg:9];
+    [self gridBegin:9 cols:2 h:62];
+    [self tact:@"NPC spawner menu" icon:@"person.crop.square.fill" pg:9 span:1 act:^{ OENpcMenuToggle(); [me setInfo:@"NPC spawner opened - close the SoftwareX menu if it covers the grid"]; }];
+    [self tact:@"Vehicle spawner menu" icon:@"car.fill" pg:9 span:1 act:^{ OEVehMenuToggle(); [me setInfo:@"Vehicle spawner opened - close the SoftwareX menu if it covers the grid"]; }];
+    [self gridEnd:9];
+    [self gridBegin:9 cols:3 h:44];
+    [self tact:@"NPC icon diag" icon:nil pg:9 span:1 act:^{ [me logStr:DevNpcIconDiag()]; [me setInfo:@"NPC icon diagnostics - see Log tab"]; }];
+    [self tact:@"Vehicle scan" icon:nil pg:9 span:1 act:^{ [me logStr:DevVehScan()]; [me setInfo:@"Vehicle scan - see Log tab"]; }];
+    [self tact:@"Garage diag" icon:nil pg:9 span:1 act:^{ [me logStr:DevIconDiag()]; [me logStr:DevOwnDiag()]; [me setInfo:@"Icon + garage diagnostics - see Log tab"]; }];
+    [self tact:@"Test icon shot" icon:nil pg:9 span:3 act:^{
         DevVehIconAsync(@"privatecars/car_hearse", ^(UIImage *im) { [me setInfo:im ? @"Screenshot icon worked - open the vehicle menu" : @"Screenshot icon failed too - send the Log"]; }); }];
-    [self header:@"NPC SKINS" pg:9];
-    [self action:@"Open NPC spawner menu" pg:9 act:^{ OENpcMenuToggle(); [me setInfo:@"NPC spawner opened - close the SoftwareX menu if it covers the grid"]; }];
-    [self action:@"NPC icon diagnostics" pg:9 act:^{ [me logStr:DevNpcIconDiag()]; [me setInfo:@"NPC icon diagnostics - see Log tab"]; }];
-    [self header:@"MORE NETWORKED SPAWNS (real scan, not guessed)" pg:9];
-    {
-        static const char *kScanFolders[] = { "mobtypes", "enemies", "pixelmon", "titans", "effects", "cars", "privatecars", "mapobjects" };
-        for (int i = 0; i < 8; i++) {
-            const char *folder = kScanFolders[i];
-            [self action:[NSString stringWithFormat:@"Scan '%s/' (lists real names + [PV])", folder] pg:9 act:^{
-                [me logStr:DevFolderScan(folder)]; [me setInfo:@"Scan done - see Log tab for the real names found"]; }];
-        }
-    }
-    [self action:@"Spawn next found-with-PV (cycles the last scan)" pg:9 act:^{ [me setInfo:DevFolderNext()]; }];
+    [self gridEnd:9];
+
+    [self header:@"PIXELMON" pg:9];
+    [self gridBegin:9 cols:3 h:44];
+    [self tact:@"Game trigger" icon:nil pg:9 span:1 act:^{ [me setInfo:DevPxTrigger(gDevCount)]; }];
+    [self tact:@"Bring all here" icon:nil pg:9 span:1 act:^{ [me setInfo:DevPxBringAll()]; }];
+    [self tact:@"Random" icon:nil pg:9 span:1 act:^{ [me setInfo:DevPxDirect(-1, gDevCount)]; }];
+    for (int i = 0; i < NPX; i++) { int idx = i; [self tact:[@(kPx[i]) capitalizedString] icon:nil pg:9 span:1 act:^{ [me setInfo:DevPxDirect(idx, gDevCount)]; }]; }
+    [self gridEnd:9];
+    [self header:@"PIXELMON NETWORKED (OTHERS SEE)" pg:9];
+    [self gridBegin:9 cols:3 h:44];
+    for (int i = 0; i < NPX; i++) { int idx = i; [self tact:[@(kPx[i]) capitalizedString] icon:nil pg:9 span:1 act:^{ [me setInfo:DevPxDirectNet(idx, gDevCount)]; }]; }
+    [self gridEnd:9];
+
+    [self header:@"FOLDER SCANS (REAL NAMES + [PV])" pg:9];
+    static const char *kScanFolders[] = { "mobtypes", "enemies", "pixelmon", "titans", "effects", "cars", "privatecars", "mapobjects" };
+    [self gridBegin:9 cols:4 h:42];
+    for (int i = 0; i < 8; i++) { const char *folder = kScanFolders[i];
+        [self tact:@(folder) icon:nil pg:9 span:1 act:^{ [me logStr:DevFolderScan(folder)]; [me setInfo:@"Scan done - see Log tab for the real names found"]; }]; }
+    [self gridEnd:9];
+    [self gridBegin:9 cols:1 h:44];
+    [self tact:@"Spawn next found-with-PV (cycles the last scan)" icon:nil pg:9 span:1 act:^{ [me setInfo:DevFolderNext()]; }];
+    [self gridEnd:9];
+
     [self header:@"DIAGNOSTICS" pg:9];
-    [self action:@"Dev diagnostics" pg:9 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
-    [self action:@"Emote RPC diagnostics" pg:9 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];
-    [self action:@"Pixelmon diagnostics" pg:9 act:^{ [me logStr:DevPxDiag()]; [me setInfo:@"Pixelmon diagnostics - see Log tab"]; }];
-    [self action:@"Dog / bunny network check" pg:9 act:^{ [me logStr:DevNetCheck()]; [me setInfo:@"Network check - see Log tab"]; }];
+    [self gridBegin:9 cols:2 h:44];
+    [self tact:@"Dev diagnostics" icon:nil pg:9 span:1 act:^{ [me logStr:DevDiag()]; [me setInfo:@"Dev diagnostics - see Log tab"]; }];
+    [self tact:@"Emote RPC diag" icon:nil pg:9 span:1 act:^{ [me logStr:DevEmoteDiag()]; [me setInfo:@"Emote diagnostics - see Log tab"]; }];
+    [self tact:@"Pixelmon diag" icon:nil pg:9 span:1 act:^{ [me logStr:DevPxDiag()]; [me setInfo:@"Pixelmon diagnostics - see Log tab"]; }];
+    [self tact:@"Dog / bunny network check" icon:nil pg:9 span:1 act:^{ [me logStr:DevNetCheck()]; [me setInfo:@"Network check - see Log tab"]; }];
+    [self gridEnd:9];
+}
+
+// ---------- ACCESSIBILITY (new): ratio shape tiles, stretched look, stretched resolution ----------
+- (void)buildAccessibilityTab {
+    __unsafe_unretained OEPanel *me = self;
+    AxLoad();
+    gAxBTiles = [NSMutableArray array]; gAxSTiles = [NSMutableArray array]; gAxRTiles = [NSMutableArray array];
+    [self header:@"SCREEN" pg:11];
+    { UIScrollView *sv = _scrolls[11]; CGFloat y = _cy[11];
+      UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 64)]; card.layer.cornerRadius = 14; card.layer.cornerCurve = kCACornerCurveContinuous; card.layer.borderWidth = 1;
+      [sv addSubview:card]; [_boxes addObject:card];
+      gAxInfoLab = [[UILabel alloc] initWithFrame:CGRectMake(14, 6, _cw - 28, 52)]; gAxInfoLab.numberOfLines = 3; gAxInfoLab.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+      gAxInfoLab.adjustsFontSizeToFitWidth = YES; gAxInfoLab.minimumScaleFactor = 0.7; [card addSubview:gAxInfoLab]; [_texts addObject:gAxInfoLab];
+      _cy[11] = y + 72; sv.contentSize = CGSizeMake(_cw, _cy[11] + 8); }
+    [self gridBegin:11 cols:1 h:48];
+    [self tact:@"Back to normal (native screen)" icon:@"arrow.counterclockwise" pg:11 span:1 act:^{
+        gAxMode = 0; gAxSX = 1.f; gAxSY = 1.f; [gAxRowX setV:1.f fire:NO]; [gAxRowY setV:1.f fire:NO];
+        AxSave(); gAxDirty = YES; AxApply(); if (gAxResOn) { [gAxRowR setV:100.f fire:NO]; AxResetRes(); }
+        [me axRefresh]; [me setInfo:@"Screen back to native"]; }];
+    [self gridEnd:11];
+
+    [self header:@"ASPECT RATIO - BLACK BARS" pg:11];
+    [self gridBegin:11 cols:4 h:58];
+    for (int i = 0; i < NAXB; i++) {
+        float r = kAxBars[i].w / kAxBars[i].h;
+        OEBtn *b = [self tileIn:[self gridCell:11 span:1] title:@(kAxBars[i].l) icon:nil toggle:YES on:NO pg:11];
+        [self addRatioIcon:r to:b];
+        b.act = ^{ gAxMode = 1; gAxBars = r; AxSave(); gAxDirty = YES; AxApply(); [me axRefresh]; [me setInfo:[NSString stringWithFormat:@"Black bars %.3f : 1", r]]; };
+        [gAxBTiles addObject:@[b, @(r)]];
+    }
+    [self gridEnd:11];
+
+    [self header:@"STRETCHED LOOK (FULL SCREEN)" pg:11];
+    [self gridBegin:11 cols:4 h:58];
+    for (int i = 0; i < NAXS; i++) {
+        float r = kAxStr[i].w / kAxStr[i].h;
+        OEBtn *b = [self tileIn:[self gridCell:11 span:1] title:[@(kAxStr[i].l) stringByAppendingString:@" \u2194"] icon:nil toggle:YES on:NO pg:11];
+        [self addRatioIcon:r to:b];
+        b.act = ^{
+            float nat = AxScreenAsp(); gAxMode = 2;
+            if (r < nat) { gAxSX = nat / r; gAxSY = 1.f; } else { gAxSX = 1.f; gAxSY = r / nat; }
+            gAxSX = MIN(gAxSX, 5.f); gAxSY = MIN(gAxSY, 5.f);
+            [gAxRowX setV:gAxSX fire:NO]; [gAxRowY setV:gAxSY fire:NO]; AxSave(); gAxDirty = YES; AxApply(); [me axRefresh];
+            [me setInfo:[NSString stringWithFormat:@"Stretched look %.3f : 1", r]]; };
+        [gAxSTiles addObject:@[b, @(r)]];
+    }
+    [self gridEnd:11];
+    gAxRowX = [self gauge:@"Screen stretch width (x - the bigger, the wider everything looks)" pg:11 min:1.f max:3.f def:1.f tmax:5.f log:NO act:^(float v) {
+        gAxSX = v; gAxMode = 2; AxSave(); gAxDirty = YES; AxApply(); [me axRefresh]; }];
+    gAxRowY = [self gauge:@"Screen stretch height (x - the bigger, the taller everything looks)" pg:11 min:1.f max:3.f def:1.f tmax:5.f log:NO act:^(float v) {
+        gAxSY = v; gAxMode = 2; AxSave(); gAxDirty = YES; AxApply(); [me axRefresh]; }];
+    [gAxRowX setV:gAxSX fire:NO]; [gAxRowY setV:gAxSY fire:NO];
+
+    [self header:@"STRETCHED RESOLUTION (RENDER SIZE)" pg:11];
+    [self gridBegin:11 cols:4 h:58];
+    for (int i = 0; i < NAXR; i++) {
+        float r = kAxRes[i].w / kAxRes[i].h;
+        OEBtn *b = [self tileIn:[self gridCell:11 span:1] title:@(kAxRes[i].l) icon:nil toggle:YES on:NO pg:11];
+        [self addRatioIcon:r to:b];
+        b.act = ^{ AxApplyRes(r, gAxResScale); [me axRefresh]; [me setInfo:gAxMsg]; };
+        [gAxRTiles addObject:@[b, @(r)]];
+    }
+    [self gridEnd:11];
+    gAxRowR = [self gauge:@"Screen render scale (% of the native pixels - lower = blockier)" pg:11 min:25.f max:100.f def:100.f tmax:100.f log:NO act:^(float v) {
+        gAxResScale = v / 100.f; AxQueueRes(); [me setInfo:[NSString stringWithFormat:@"Render scale %.0f%% (applies in a moment)", v]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [me axRefresh]; }); }];
+    [self gridBegin:11 cols:1 h:46];
+    [self tact:@"Native resolution (undo stretched resolution)" icon:@"arrow.uturn.backward" pg:11 span:1 act:^{
+        [gAxRowR setV:100.f fire:NO]; AxResetRes(); [me axRefresh]; [me setInfo:gAxResOn ? gAxMsg : @"Render resolution is already native"]; }];
+    [self gridEnd:11];
+    [self axRefresh];
 }
 // ===== v23.5 Sky tab (page 10) =====
 // Colour row: hex box + live swatch + Apply. The value is remembered and re-applied at launch. Typing your own colour switches off a skybox template.
@@ -6181,7 +6722,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
             SkRefreshAll();
             [me setInfo:gVer != 656 ? @"Stars: 6.5.6 only" : (on ? @"Stars ON - drawn on the custom sky (pick a template that matches your map)" : @"Stars OFF")]; } copy] } ]];
     [self skyGallery];
-    [self slider:@"Star amount" pg:10 min:100.f max:4000.f def:1200.f tmax:8000.f act:^(float v) { gSkStarN = (int)v; gSkBoxDirty = YES; SkRefreshAll(); }];
+    [self slider:@"Star amount (per quarter sky)" pg:10 min:50.f max:1500.f def:350.f tmax:3000.f act:^(float v) { gSkStarN = (int)v; gSkBoxDirty = YES; SkRefreshAll(); }];
     [self slider:@"Star size x" pg:10 min:0.5f max:3.f def:1.f tmax:6.f act:^(float v) { gSkStarSize = v; gSkBoxDirty = YES; SkRefreshAll(); }];
     // ---- FOG ----
     [self header:@"FOG" pg:10];
@@ -6494,7 +7035,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     _cy[pg] = y + 26; sv.contentSize = CGSizeMake(_cw, _cy[pg] + 8);
 }
 - (void)sweepToggles {
-    for (OEBtn *b in _checks) if (b.pkey && b.kind == 0) _pt[b.pkey] = @(b.selected);
+    for (OEBtn *b in _checks) if (b.pkey && (b.kind == 0 || b.kind == 2)) _pt[b.pkey] = @(b.selected);
     [self queueSave];
 }
 - (void)queueSave {
@@ -6557,6 +7098,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
 
 // ---------- styling / theming (all 14 themes + custom hex) ----------
 - (void)styleCheck:(OEBtn *)b {
+    if (b.kind >= 2) { [self styleTile:b]; return; }   // v24 tiles
     BOOL on = b.selected; UIColor *hi = ContrastOn(cBg()), *ac = cAccent();
     b.lab.textColor = on ? hi : cTxt();
     b.box.backgroundColor = on ? ac : cThumb();
@@ -6594,7 +7136,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     for (OESldRow *r in _sliders) [r restyle];
     for (UITextField *t in _typed) { t.backgroundColor = cBox(); t.textColor = cTxt(); t.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor; t.layer.cornerRadius = 12; }
     if (_plView) [self layoutPlayerRows];
-    [self tintAccents]; [self styleTabs]; [self setupAnim]; [self skyRefreshTiles];
+    [self tintAccents]; [self styleTabs]; [self setupAnim]; [self skyRefreshTiles]; [self refreshVoxPreview];
 }
 - (void)setupAnim {
     BOOL border = ThemeHasBorder(gTheme), anim = ThemeIsAnimated(gTheme);
@@ -6798,7 +7340,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 9, 10, 4, 7, 8, 6 };   // page
     void *me = MyPlayer(); void *mt = me ? GetTransform(me) : NULL; if (!mt) { [self setInfo:@"No player found"]; return; }
     V3 p = GetPos(_sel); p.y += 2.f; Push(mt); SetPos(mt, p); [self setInfo:@"Teleported to the selected object"];
 }
-- (void)syncTyped:(int)g { for (int i = 0; i < 3; i++) ((UITextField *)_hTf[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]]; }
+- (void)syncTyped:(int)g { [self refreshVoxPreview]; if (g >= (int)_hTf.count) return; for (int i = 0; i < 3; i++) ((UITextField *)_hTf[g][i]).text = [NSString stringWithFormat:@"%.3g", gSz[g][i]]; }
 - (void)applyGroup:(int)g {
     int c[2]; ApplyBoxes(c); [self syncTyped:g];
     [self setInfo:[NSString stringWithFormat:@"%@ hitbox %.3g x %.3g x %.3g applied to %d box(es)", g ? @"Body" : @"Head", gSz[g][0], gSz[g][1], gSz[g][2], c[g]]];
@@ -7149,7 +7691,7 @@ static void OEVehMenuToggle(void) { [[OEVehGrid shared] toggle]; }
     OEPanel *p = [OEPanel shared];
     if (p.superview) [p dismiss]; else [self.w addSubview:p];
 }
-- (void)frame { SkFrameTick(); CrosshairRecenter(); }   // v23.5: Sky tab writes fog / ambient every display frame
+- (void)frame { SkFrameTick(); CrosshairRecenter(); AxFrame(); }   // v23.5: Sky tab writes fog / ambient every display frame
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
 @end
 static OEOpener *gOpener;

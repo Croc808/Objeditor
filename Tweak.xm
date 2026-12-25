@@ -6062,13 +6062,26 @@ static UIImage *VoxPreview(CGSize sz) {
     }];
 }
 
-#define NPAGES 12
+#define NPAGES 13
 #define HDR_H 42
 #define TAB_H 46
 #define PILL_Y 7
 #define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
-static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // page -> tab slot
+static const int kOrd[NPAGES]  = { 0, 1, 12, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
+static const int kSlot[NPAGES] = { 0, 1, 3, 4, 6, 11, 12, 5, 8, 10, 7, 9, 2 };   // page -> tab slot
+// ===== v26 Weapon Lab UI state =====
+static CAGradientLayer *gWkScan; static CAShapeLayer *gWkBr; static UIView *gWkAmmoTrack, *gWkAmmoFill; static UILabel *gWkLegend;
+static int gWkPickIdx; static UIImageView *gWkPickIV; static double gWkMul[WK_N]; static BOOL gWkHas[WK_N]; static NSString *gWkSavedSig = @"";
+static NSString *WkFmt(double v) { return [NSString stringWithFormat:@"%.4g", v]; }
+// the AG_ sprite name of the held weapon: its own preview sprite when the game gives one, else matched from the weapon's object name
+static NSString *WkAGName(NSString *sp, NSString *key) {
+    if (sp.length) return [sp.lowercaseString hasPrefix:@"ag_"] ? sp : [@"AG_" stringByAppendingString:sp];
+    for (int i = 0; kWkSprites[i]; i++) { NSString *c = @(kWkSprites[i]); if ([[c substringFromIndex:3].lowercaseString isEqualToString:key.lowercaseString]) return c; }
+    return nil;
+}
+static const double kWkPre[6][WK_N] = { {1,1,1,1,1,1,1}, {3,5,2,2,1.3,1.5,0.5}, {1,2,10,0.6,1,5,0}, {5,5,1,4,1.2,1,1}, {2,3,3,3,1,20,0}, {1,1,50,1,1,2,1} };
+static NSString *const kWkPreName[6] = { @"Stock", @"Beast", @"Sniper", @"Spray", @"Laser", @"Boom" };
+static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill", @"scope", @"bolt.horizontal.fill", @"rays", @"burst.fill" };
 @interface OEPickLayer : UIView @end
 @interface OEPanel : UIView <UIScrollViewDelegate, UITextFieldDelegate> {
     UILabel *_phLobby, *_phRoom, *_phFeed; CGFloat _phTop;
@@ -6154,8 +6167,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -6226,10 +6239,10 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
     [self buildSettingsTab];
     [self buildLogTab];
     [self buildAccessibilityTab];   // v24 (page 11)
-    [self buildWeaponLab];          // v25 (page 11, under the screen tools)
+    [self buildWeaponLab];          // v25 (page 12, its own "Weapons" tab)
     [self buildPhotonPage];
     [self applyTheme];
-    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9 || sp == 10 || sp == 11) ? sp : 0]; }
+    { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9 || sp == 10 || sp == 11 || sp == 12) ? sp : 0]; }
     return self;
 }
 #import "oe_photon_ui.inc"
@@ -6820,55 +6833,260 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
 }
 
 // ---------- ACCESSIBILITY (new): ratio shape tiles, stretched look, stretched resolution ----------
-// ---------- WEAPON LAB (v25): edits the weapon in your hand; every edit is saved per weapon and re-applied whenever you hold it ----------
+// ---------- WEAPON LAB (own tab = page 12): hero card with the held weapon's AG icon + name, stat radar, loadouts, per-stat tuning, icon picker, saved weapons ----------
 - (void)buildWeaponLab {
     __unsafe_unretained OEPanel *me = self;
-    [self header:@"WEAPON LAB (HELD WEAPON)" pg:11];
-    { UIScrollView *sv = _scrolls[11]; CGFloat y = _cy[11];
-      UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 64)]; card.layer.cornerRadius = 14; card.layer.cornerCurve = kCACornerCurveContinuous; card.layer.borderWidth = 1;
-      [sv addSubview:card]; [_boxes addObject:card];
-      gWkName = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, _cw - 28, 22)]; gWkName.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightHeavy];
-      gWkName.adjustsFontSizeToFitWidth = YES; gWkName.minimumScaleFactor = 0.7; gWkName.text = @"No weapon held - hold one in a match"; [card addSubview:gWkName]; [_texts addObject:gWkName];
-      gWkAmmo = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, _cw - 28, 22)]; gWkAmmo.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
-      gWkAmmo.adjustsFontSizeToFitWidth = YES; gWkAmmo.minimumScaleFactor = 0.6; gWkAmmo.text = @""; [card addSubview:gWkAmmo]; [_texts addObject:gWkAmmo];
-      _cy[11] = y + 72; sv.contentSize = CGSizeMake(_cw, _cy[11] + 8); }
+    WkLoad();
+    for (int p = 0; p < WK_N; p++) gWkMul[p] = 1.0;
+    UIScrollView *sv = _scrolls[12];
+    { CGFloat y = _cy[12];   // ---- HERO ----
+      UIView *hero = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 156)]; hero.layer.cornerRadius = 20; hero.layer.cornerCurve = kCACornerCurveContinuous; hero.layer.borderWidth = 1.5; hero.clipsToBounds = YES;
+      gWkHero = hero;
+      gWkHeroGrad = [CAGradientLayer layer]; gWkHeroGrad.frame = hero.bounds; gWkHeroGrad.startPoint = CGPointMake(0, 0); gWkHeroGrad.endPoint = CGPointMake(1, 1); [hero.layer addSublayer:gWkHeroGrad];
+      UIView *fr = [[UIView alloc] initWithFrame:CGRectMake(12, 12, 92, 92)]; fr.layer.cornerRadius = 18; fr.layer.cornerCurve = kCACornerCurveContinuous; fr.clipsToBounds = YES;
+      fr.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30]; fr.layer.borderWidth = 1; fr.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+      gWkIcon = [[UIImageView alloc] initWithFrame:CGRectInset(fr.bounds, 8, 8)]; gWkIcon.contentMode = UIViewContentModeScaleAspectFit; [fr addSubview:gWkIcon];
+      gWkScan = [CAGradientLayer layer]; gWkScan.frame = CGRectMake(0, -20, 92, 20); gWkScan.startPoint = CGPointMake(0.5, 0); gWkScan.endPoint = CGPointMake(0.5, 1); [fr.layer addSublayer:gWkScan];
+      CABasicAnimation *an = [CABasicAnimation animationWithKeyPath:@"position.y"]; an.fromValue = @(-10); an.toValue = @(104); an.duration = 2.4; an.repeatCount = HUGE_VALF; an.removedOnCompletion = NO; [gWkScan addAnimation:an forKey:@"scan"];
+      gWkBr = [CAShapeLayer layer]; gWkBr.frame = fr.bounds; gWkBr.fillColor = nil; gWkBr.lineWidth = 2.5; gWkBr.lineCap = kCALineCapRound; gWkBr.shadowOpacity = 0.9; gWkBr.shadowRadius = 4; gWkBr.shadowOffset = CGSizeZero;
+      { UIBezierPath *bp = [UIBezierPath bezierPath]; CGFloat L = 14, m = 5, W = 92;
+        [bp moveToPoint:CGPointMake(m, m + L)]; [bp addLineToPoint:CGPointMake(m, m)]; [bp addLineToPoint:CGPointMake(m + L, m)];
+        [bp moveToPoint:CGPointMake(W - m - L, m)]; [bp addLineToPoint:CGPointMake(W - m, m)]; [bp addLineToPoint:CGPointMake(W - m, m + L)];
+        [bp moveToPoint:CGPointMake(m, W - m - L)]; [bp addLineToPoint:CGPointMake(m, W - m)]; [bp addLineToPoint:CGPointMake(m + L, W - m)];
+        [bp moveToPoint:CGPointMake(W - m - L, W - m)]; [bp addLineToPoint:CGPointMake(W - m, W - m)]; [bp addLineToPoint:CGPointMake(W - m, W - m - L)];
+        gWkBr.path = bp.CGPath; }
+      [fr.layer addSublayer:gWkBr]; gWkTile = fr; [hero addSubview:fr];
+      gWkName = [[UILabel alloc] initWithFrame:CGRectMake(116, 12, _cw - 128, 26)]; gWkName.font = [UIFont systemFontOfSize:19 weight:UIFontWeightHeavy];
+      gWkName.adjustsFontSizeToFitWidth = YES; gWkName.minimumScaleFactor = 0.6; gWkName.text = @"No weapon held"; [hero addSubview:gWkName]; [_texts addObject:gWkName];
+      gWkPill = [[UILabel alloc] initWithFrame:CGRectMake(116, 44, 110, 20)]; gWkPill.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold]; gWkPill.textAlignment = NSTextAlignmentCenter;
+      gWkPill.layer.cornerRadius = 10; gWkPill.layer.borderWidth = 1; gWkPill.clipsToBounds = YES; gWkPill.text = @"AG_?"; [hero addSubview:gWkPill];
+      gWkSub = [[UILabel alloc] initWithFrame:CGRectMake(116, 70, _cw - 128, 34)]; gWkSub.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightMedium]; gWkSub.numberOfLines = 2;
+      gWkSub.text = @"Hold a weapon in a match to edit it"; [hero addSubview:gWkSub];
+      gWkAmmoTrack = [[UIView alloc] initWithFrame:CGRectMake(12, 118, _cw - 24, 10)]; gWkAmmoTrack.layer.cornerRadius = 5; gWkAmmoTrack.clipsToBounds = YES;
+      gWkAmmoFill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 10)]; [gWkAmmoTrack addSubview:gWkAmmoFill]; [hero addSubview:gWkAmmoTrack];
+      gWkAmmo = [[UILabel alloc] initWithFrame:CGRectMake(12, 132, _cw - 24, 16)]; gWkAmmo.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightSemibold];
+      gWkAmmo.adjustsFontSizeToFitWidth = YES; gWkAmmo.minimumScaleFactor = 0.6; gWkAmmo.text = @""; [hero addSubview:gWkAmmo]; [_texts addObject:gWkAmmo];
+      [sv addSubview:hero]; _cy[12] = y + 164; sv.contentSize = CGSizeMake(_cw, _cy[12] + 8); }
+    [self header:@"STAT RADAR" pg:12];
+    { CGFloat y = _cy[12];
+      UIView *rc = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 176)]; rc.layer.cornerRadius = 18; rc.layer.cornerCurve = kCACornerCurveContinuous; rc.layer.borderWidth = 1;
+      [sv addSubview:rc]; [_boxes addObject:rc];
+      gWkRadar = [[UIImageView alloc] initWithFrame:CGRectMake(4, 4, 168, 168)]; [rc addSubview:gWkRadar];
+      gWkLegend = [[UILabel alloc] initWithFrame:CGRectMake(176, 12, _cw - 184, 152)]; gWkLegend.numberOfLines = 7; gWkLegend.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
+      gWkLegend.adjustsFontSizeToFitWidth = YES; gWkLegend.minimumScaleFactor = 0.6; [rc addSubview:gWkLegend]; [_texts addObject:gWkLegend];
+      _cy[12] = y + 184; sv.contentSize = CGSizeMake(_cw, _cy[12] + 8); }
+    [self header:@"LOADOUTS" pg:12];
+    [self gridBegin:12 cols:3 h:58];
+    for (int i = 0; i < 6; i++) { int idx = i; [self tact:kWkPreName[i] icon:kWkPreIcon[i] pg:12 span:1 act:^{ [me wkPreset:idx]; }]; }
+    [self gridEnd:12];
+    [self header:@"TOOLS" pg:12];
+    [self gridBegin:12 cols:4 h:44];
+    [self tact:@"Reset this" icon:nil pg:12 span:1 act:^{ [me setInfo:WkResetCurrent()]; [me wkSync]; }];
+    [self tact:@"Refill ammo" icon:nil pg:12 span:1 act:^{
+        if (gWkCur && gWkCurKey.length && UAlive(gWkCur)) { WkApply(gWkCur, gWkCurKey, 3, YES); [me setInfo:@"Clip + reserve refilled"]; } else [me setInfo:@"Hold a weapon in a match first"]; }];
+    [self tact:@"Reset all" icon:nil pg:12 span:1 act:^{ [me setInfo:WkResetAll()]; [me wkSync]; }];
+    [self tact:@"Diag" icon:nil pg:12 span:1 act:^{ [me logStr:WkDiag()]; [me setInfo:@"Weapon diagnostics - see Log tab"]; }];
+    [self gridEnd:12];
+    [self header:@"TUNING (x THE WEAPON'S OWN VALUE)" pg:12];
     static const float lo[WK_N] = { 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.f }, hi[WK_N] = { 20.f, 20.f, 100.f, 20.f, 5.f, 20.f, 5.f }, tm[WK_N] = { 100.f, 100.f, 1000.f, 50.f, 10.f, 100.f, 10.f };
     for (int p = 0; p < WK_N; p++) {
         int pp = p;
-        OESldRow *r = [self gauge:[NSString stringWithFormat:@"%@ (x the weapon's own value)", kWkTitle[p]] pg:11 min:lo[p] max:hi[p] def:1.f tmax:tm[p] log:(p != 6) act:^(float v) { [me wkSlide:pp v:v]; }];
+        OESldRow *r = [self gauge:kWkTitle[p] pg:12 min:lo[p] max:hi[p] def:1.f tmax:tm[p] log:(p != 6) act:^(float v) { [me wkSlide:pp v:v]; }];
         r.persist = nil;   // per-weapon edits are saved by the Weapon Lab itself, not as one global slider value
         gWkRows[p] = r;
+        if (p == 6) [self chips:@[@"0", @"0.5x", @"1x", @"2x"] values:@[@0, @0.5f, @1, @2] slider:r pg:12];
+        else [self chips:@[@"0.5x", @"1x", @"2x", @"5x", @"10x"] values:@[@0.5f, @1, @2, @5, @10] slider:r pg:12];
     }
-    [self gridBegin:11 cols:3 h:44];
-    [self tact:@"Reset this weapon" icon:nil pg:11 span:1 act:^{ [me setInfo:WkResetCurrent()]; [me wkSync]; }];
-    [self tact:@"Reset all weapons" icon:nil pg:11 span:1 act:^{ [me setInfo:WkResetAll()]; [me wkSync]; }];
-    [self tact:@"Weapon diag" icon:nil pg:11 span:1 act:^{ [me logStr:WkDiag()]; [me setInfo:@"Weapon diagnostics - see Log tab"]; }];
-    [self gridEnd:11];
-    gWkWant = ^BOOL { return me->_page == 11 && me.superview != nil; };
+    [self header:@"AG ICON PICKER" pg:12];
+    { CGFloat y = _cy[12];
+      UIView *pc = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 72)]; pc.layer.cornerRadius = 16; pc.layer.cornerCurve = kCACornerCurveContinuous; pc.layer.borderWidth = 1;
+      [sv addSubview:pc]; [_boxes addObject:pc];
+      gWkPickIV = [[UIImageView alloc] initWithFrame:CGRectMake(9, 9, 54, 54)]; gWkPickIV.contentMode = UIViewContentModeScaleAspectFit; gWkPickIV.layer.cornerRadius = 12; gWkPickIV.clipsToBounds = YES;
+      gWkPickIV.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25]; [pc addSubview:gWkPickIV];
+      gWkSpriteLab = [[UILabel alloc] initWithFrame:CGRectMake(72, 8, _cw - 80, 56)]; gWkSpriteLab.numberOfLines = 3; gWkSpriteLab.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
+      gWkSpriteLab.adjustsFontSizeToFitWidth = YES; gWkSpriteLab.minimumScaleFactor = 0.6; [pc addSubview:gWkSpriteLab]; [_texts addObject:gWkSpriteLab];
+      _cy[12] = y + 80; sv.contentSize = CGSizeMake(_cw, _cy[12] + 8); }
+    [self gridBegin:12 cols:4 h:44];
+    [self tact:@"\u25C0 Prev" icon:nil pg:12 span:1 act:^{ gWkPickIdx--; [me wkPickShow]; }];
+    [self tact:@"Next \u25B6" icon:nil pg:12 span:1 act:^{ gWkPickIdx++; [me wkPickShow]; }];
+    [self tact:@"Preview" icon:nil pg:12 span:1 act:^{ [me wkIconFor:@(kWkSprites[gWkPickIdx]) into:gWkPickIV tries:0]; [me setInfo:@"Loading the picture - the menu hides for a moment"]; }];
+    [self tact:@"Apply" icon:nil pg:12 span:1 act:^{
+        if (!gWkCurKey.length) { [me setInfo:@"Hold a weapon in a match first"]; return; }
+        WkSetSprite(@(kWkSprites[gWkPickIdx])); [me wkSync]; [me setInfo:[NSString stringWithFormat:@"%@ now uses the %s icon", gWkCurKey, kWkSprites[gWkPickIdx]]]; }];
+    [self gridEnd:12];
+    [self gridBegin:12 cols:1 h:42];
+    [self tact:@"Back to the weapon's own icon" icon:nil pg:12 span:1 act:^{
+        if (!gWkCurKey.length) { [me setInfo:@"Hold a weapon in a match first"]; return; }
+        WkSetSprite(nil); [me wkSync]; [me setInfo:@"Icon back to the game's own"]; }];
+    [self gridEnd:12];
+    [self header:@"SAVED WEAPONS (TAP \u2715 TO RESET)" pg:12];
+    gWkSavedBox = [[UIView alloc] initWithFrame:CGRectMake(0, _cy[12], _cw, 36)]; [sv addSubview:gWkSavedBox]; gWkSavedTop = _cy[12];
+    sv.contentSize = CGSizeMake(_cw, _cy[12] + 36 + 48);
+    gWkWant = ^BOOL { return me->_page == 12 && me.superview != nil; };
     gWkOnChange = ^{ [me wkSync]; };
-    gWkOnLive = ^(NSString *t) { gWkAmmo.text = t; };
+    gWkOnLive = ^(NSString *t) {
+        gWkAmmo.text = t; double a = 0, b = 0; BOOL ranged = (sscanf(t.UTF8String, "AMMO %lf / %lf", &a, &b) == 2 && b > 0);
+        CGRect r = gWkAmmoTrack.bounds; r.size.width = ranged ? r.size.width * MIN(MAX(a / b, 0.0), 1.0) : 0;
+        [UIView animateWithDuration:0.18 animations:^{ gWkAmmoFill.frame = r; }]; };
+    [self wkPickShow]; [self wkSync];
+}
+- (void)wkPreset:(int)i {
+    if (!gWkCurKey.length) { [self setInfo:@"Hold a weapon in a match first"]; return; }
+    for (int p = 0; p < WK_N; p++) WkSetMult(p, kWkPre[i][p]);
+    [self wkSync]; [self setInfo:[NSString stringWithFormat:@"%@ loadout on %@", kWkPreName[i], gWkCurKey]];
 }
 - (void)wkSlide:(int)p v:(float)v {
     if (!gWkCurKey.length) { [self setInfo:@"Hold a weapon in a match first"]; return; }
     WkSetMult(p, v);
+    [self wkReadouts:WkSnapshot()]; [self wkSavedForce:NO];
     [self setInfo:[NSString stringWithFormat:@"%@ - %@ x%.3g", gWkCurKey, kWkTitle[p].capitalizedString, v]];
 }
-// shows the held weapon's name and puts every slider on that weapon's saved multiplier
+// legend, radar, gauge titles (real numbers: the game's own value -> the value now) and the hero's small line
+- (void)wkReadouts:(NSDictionary *)s {
+    static NSString *const lab[WK_N] = { @"CLIP", @"RSRV", @"DMG", @"ROF", @"MOB", @"RNG", @"SPR" };
+    NSMutableString *leg = [NSMutableString string]; NSArray *o = s[@"o"], *c = s[@"c"], *h = s[@"h"];
+    for (int p = 0; p < WK_N; p++) {
+        BOOL has = s && [h[p] boolValue]; double ov = has ? [o[p] doubleValue] : 0, cv = has ? [c[p] doubleValue] : 0;
+        gWkHas[p] = has; gWkMul[p] = (has && ov > 1e-9) ? cv / ov : 1.0;
+        OESldRow *r = gWkRows[p];
+        if (has) {
+            [leg appendFormat:@"%@ %@\u2192%@ x%.2g\n", lab[p], WkFmt(ov), WkFmt(cv), gWkMul[p]];
+            r.titleLab.text = [NSString stringWithFormat:@"%@   %@ \u2192 %@%@", kWkTitle[p], WkFmt(ov), WkFmt(cv), p == 3 ? @" /s" : @""];
+        } else {
+            [leg appendFormat:@"%@ n/a\n", lab[p]];
+            r.titleLab.text = [NSString stringWithFormat:@"%@   n/a for this weapon", kWkTitle[p]];
+        }
+    }
+    gWkLegend.text = leg; [self wkRadarDraw];
+    if (s) {
+        NSUInteger n = [gWkEdits[gWkCurKey] count];
+        gWkSub.text = [NSString stringWithFormat:@"%@  \u2022  %@%@", gWkCurKey, s[@"cls"], n ? [NSString stringWithFormat:@"\n%lu STAT%@ EDITED", (unsigned long)n, n == 1 ? @"" : @"S"] : @""];
+    }
+}
+// heptagon radar: dashed ring = the game's own value (x1), filled shape = now (log scale: x0.1 centre ... x1 ring ... x10 edge)
+- (void)wkRadarDraw {
+    if (!gWkRadar) return;
+    CGSize sz = gWkRadar.bounds.size; static NSString *const lab[WK_N] = { @"CLP", @"RES", @"DMG", @"ROF", @"MOB", @"RNG", @"SPR" };
+    UIColor *ac = cAccent(), *tx = cTxt();
+    gWkRadar.image = [[[UIGraphicsImageRenderer alloc] initWithSize:sz] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef g = ctx.CGContext; CGPoint ct = CGPointMake(sz.width / 2, sz.height / 2); CGFloat R = sz.width / 2 - 24;
+        for (int ring = 1; ring <= 4; ring++) {
+            UIBezierPath *rp = [UIBezierPath bezierPath];
+            for (int i = 0; i < WK_N; i++) { CGFloat a = -M_PI_2 + i * 2 * M_PI / WK_N, rr = R * ring / 4.0; CGPoint pt = CGPointMake(ct.x + cos(a) * rr, ct.y + sin(a) * rr); if (i) [rp addLineToPoint:pt]; else [rp moveToPoint:pt]; }
+            [rp closePath]; rp.lineWidth = 1;
+            if (ring == 2) { CGFloat d[2] = { 3, 3 }; [rp setLineDash:d count:2 phase:0]; [[tx colorWithAlphaComponent:0.35] setStroke]; } else [[tx colorWithAlphaComponent:0.12] setStroke];
+            [rp stroke];
+        }
+        CGContextSetLineWidth(g, 1); [[tx colorWithAlphaComponent:0.12] setStroke];
+        for (int i = 0; i < WK_N; i++) { CGFloat a = -M_PI_2 + i * 2 * M_PI / WK_N; CGContextMoveToPoint(g, ct.x, ct.y); CGContextAddLineToPoint(g, ct.x + cos(a) * R, ct.y + sin(a) * R); CGContextStrokePath(g); }
+        UIBezierPath *dp = [UIBezierPath bezierPath]; CGPoint pts[WK_N];
+        for (int i = 0; i < WK_N; i++) {
+            double m = gWkMul[i], n = m <= 0.1 ? 0 : 0.5 + 0.5 * fmin(fmax(log10(m), -1.0), 1.0); CGFloat a = -M_PI_2 + i * 2 * M_PI / WK_N;
+            pts[i] = CGPointMake(ct.x + cos(a) * R * n, ct.y + sin(a) * R * n); if (i) [dp addLineToPoint:pts[i]]; else [dp moveToPoint:pts[i]];
+        }
+        [dp closePath]; [[ac colorWithAlphaComponent:0.30] setFill]; [dp fill]; [ac setStroke]; dp.lineWidth = 2; dp.lineJoinStyle = kCGLineJoinRound; [dp stroke];
+        [ac setFill]; for (int i = 0; i < WK_N; i++) [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pts[i].x - 3, pts[i].y - 3, 6, 6)] fill];
+        NSDictionary *at = @{ NSFontAttributeName: [UIFont monospacedSystemFontOfSize:8.5 weight:UIFontWeightBold], NSForegroundColorAttributeName: [tx colorWithAlphaComponent:0.85] };
+        for (int i = 0; i < WK_N; i++) {
+            CGFloat a = -M_PI_2 + i * 2 * M_PI / WK_N; CGSize ts = [lab[i] sizeWithAttributes:at];
+            [lab[i] drawAtPoint:CGPointMake(ct.x + cos(a) * (R + 13) - ts.width / 2, ct.y + sin(a) * (R + 13) - ts.height / 2) withAttributes:at];
+        }
+    }];
+}
+// hero icon: cached picture of the weapon's AG_ sprite, fetched once (the menu hides for a moment while the game draws it) and then kept on disk
+- (void)wkIconFor:(NSString *)ag into:(UIImageView *)iv tries:(int)tries {
+    UIImage *ph = [[UIImage systemImageNamed:@"scope"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    iv.accessibilityIdentifier = ag ?: @"";
+    if (!ag.length) { iv.image = ph; iv.tintColor = [cTxt() colorWithAlphaComponent:0.4]; return; }
+    UIImage *im = WkIconGet(ag);
+    if (im) { iv.image = im; return; }
+    iv.image = ph; iv.tintColor = [cTxt() colorWithAlphaComponent:0.4];
+    if (gWkIcons[ag]) return;   // tried this session, the game has no picture for it
+    __unsafe_unretained OEPanel *me = self; __unsafe_unretained UIImageView *wiv = iv;
+    if (gWkIconBusy) {
+        if (tries < 10) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if ([wiv.accessibilityIdentifier isEqualToString:ag]) [me wkIconFor:ag into:wiv tries:tries + 1]; });
+        return;
+    }
+    WkIconFetch(ag, ^(BOOL h) { [OEPanel shared].alpha = h ? 0 : 1; }, ^(UIImage *i) { if (i && [wiv.accessibilityIdentifier isEqualToString:ag]) wiv.image = i; });
+}
+- (void)wkPickShow {
+    int n = WK_NSPR - 1; if (n <= 0) return;
+    gWkPickIdx = ((gWkPickIdx % n) + n) % n; NSString *nm = @(kWkSprites[gWkPickIdx]);
+    gWkSpriteLab.text = [NSString stringWithFormat:@"%@\n%d / %d\nPreview loads the picture, Apply gives it to the held weapon", nm, gWkPickIdx + 1, n];
+    UIImage *im = WkIconGet(nm);
+    gWkPickIV.image = im ?: [[UIImage systemImageNamed:@"photo"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]; gWkPickIV.tintColor = [cTxt() colorWithAlphaComponent:0.35];
+}
+// the weapon's name, AG_ sprite pill + icon, ammo bar, and every slider on this weapon's saved multiplier
 - (void)wkSync {
     if (!gWkRows[0]) return;
     NSDictionary *s = WkSnapshot();
+    [self wkReadouts:s];
     if (!s) {
-        gWkName.text = @"No weapon held - hold one in a match"; gWkAmmo.text = @"";
+        gWkName.text = @"No weapon held"; gWkPill.text = @"AG_?"; gWkSub.text = @"Hold a weapon in a match to edit it"; gWkAmmo.text = @"";
+        gWkAmmoFill.frame = CGRectMake(0, 0, 0, 10);
         for (int p = 0; p < WK_N; p++) { OESldRow *r = gWkRows[p]; [r setV:1.f fire:NO]; r.alpha = 0.45; }
+        [self wkIconFor:nil into:gWkIcon tries:0]; [self wkSavedForce:NO];
         return;
     }
-    NSString *dn = s[@"dn"];
-    gWkName.text = (dn.length && ![dn isEqualToString:gWkCurKey]) ? [NSString stringWithFormat:@"%@  \u2022  %@", gWkCurKey, dn] : gWkCurKey;
+    NSString *dn = s[@"dn"], *ag = WkAGName(s[@"sp"], gWkCurKey);
+    gWkName.text = dn.length ? dn : gWkCurKey;
+    gWkPill.text = ag ?: @"AG_?";
+    { CGSize ts = [gWkPill.text sizeWithAttributes:@{ NSFontAttributeName: gWkPill.font }]; gWkPill.frame = CGRectMake(116, 44, MIN(ts.width + 20, _cw - 128), 20); }
+    [self wkIconFor:ag into:gWkIcon tries:0];
     NSArray *o = s[@"o"], *c = s[@"c"], *h = s[@"h"];
     for (int p = 0; p < WK_N; p++) {
         OESldRow *r = gWkRows[p]; BOOL has = [h[p] boolValue]; double ov = [o[p] doubleValue], cv = [c[p] doubleValue];
         [r setV:(has && ov > 1e-9) ? (float)(cv / ov) : 1.f fire:NO]; r.alpha = has ? 1.0 : 0.45;
     }
+    if (ag) for (int i = 0; kWkSprites[i]; i++) if ([@(kWkSprites[i]) caseInsensitiveCompare:ag] == NSOrderedSame) { gWkPickIdx = i; [self wkPickShow]; break; }
+    [self wkSavedForce:NO];
+}
+// list of every weapon that has saved edits, each with its own reset button
+- (void)wkSavedForce:(BOOL)force {
+    if (!gWkSavedBox) return;
+    NSArray *keys = [gWkEdits.allKeys sortedArrayUsingSelector:@selector(compare:)]; NSMutableString *sig = [NSMutableString string];
+    for (NSString *k in keys) [sig appendFormat:@"%@:%lu,", k, (unsigned long)[gWkEdits[k] count]];
+    if (!force && [sig isEqualToString:gWkSavedSig]) return;
+    gWkSavedSig = [sig copy];
+    for (UIView *v in [gWkSavedBox.subviews copy]) [v removeFromSuperview];
+    __unsafe_unretained OEPanel *me = self; CGFloat y = 0; int n = 0; UIColor *ac = cAccent();
+    for (NSString *k in keys) {
+        if (n++ >= 14) break;
+        UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 40)]; row.layer.cornerRadius = 12; row.layer.cornerCurve = kCACornerCurveContinuous; row.layer.borderWidth = 1;
+        row.backgroundColor = cBox(); row.layer.borderColor = [cTxt() colorWithAlphaComponent:0.10].CGColor;
+        UILabel *nl = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, _cw - 128, 40)]; nl.text = k; nl.textColor = cTxt(); nl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        nl.adjustsFontSizeToFitWidth = YES; nl.minimumScaleFactor = 0.7; [row addSubview:nl];
+        UILabel *cl = [[UILabel alloc] initWithFrame:CGRectMake(_cw - 112, 0, 72, 40)]; NSUInteger ec = [gWkEdits[k] count];
+        cl.text = [NSString stringWithFormat:@"%lu edit%@", (unsigned long)ec, ec == 1 ? @"" : @"s"]; cl.textAlignment = NSTextAlignmentRight; cl.textColor = ac;
+        cl.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold]; [row addSubview:cl];
+        OEBtn *x = [OEBtn buttonWithType:UIButtonTypeCustom]; x.frame = CGRectMake(_cw - 34, 7, 26, 26); x.layer.cornerRadius = 13; x.backgroundColor = cSide();
+        [x setTitle:@"\u2715" forState:UIControlStateNormal]; [x setTitleColor:cTxt() forState:UIControlStateNormal]; x.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+        NSString *key = k; x.act = ^{ [me setInfo:WkResetKey(key)]; [me wkSync]; [me wkSavedForce:YES]; };
+        [x addTarget:x action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [row addSubview:x];
+        [gWkSavedBox addSubview:row]; y += 46;
+    }
+    if (!keys.count) {
+        UILabel *e = [[UILabel alloc] initWithFrame:CGRectMake(6, 0, _cw - 12, 36)]; e.text = @"No saved weapon edits yet - edit a weapon and it shows up here"; e.numberOfLines = 2;
+        e.textColor = [cTxt() colorWithAlphaComponent:0.55]; e.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; [gWkSavedBox addSubview:e]; y = 36;
+    }
+    CGRect f = gWkSavedBox.frame; f.size.height = y; gWkSavedBox.frame = f;
+    UIScrollView *sv = _scrolls[12]; sv.contentSize = CGSizeMake(_cw, f.origin.y + y + 48);
+}
+// theme colours for the hand-drawn parts
+- (void)wkStyle {
+    if (!gWkHero) return;
+    UIColor *ac = cAccent();
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    gWkHeroGrad.colors = @[(id)[ac colorWithAlphaComponent:0.34].CGColor, (id)[cBox() colorWithAlphaComponent:0.96].CGColor];
+    gWkScan.colors = @[(id)[ac colorWithAlphaComponent:0].CGColor, (id)[ac colorWithAlphaComponent:0.55].CGColor, (id)[ac colorWithAlphaComponent:0].CGColor];
+    gWkBr.strokeColor = ac.CGColor; gWkBr.shadowColor = ac.CGColor;
+    [CATransaction commit];
+    gWkHero.layer.borderColor = [ac colorWithAlphaComponent:0.55].CGColor;
+    gWkSub.textColor = [cTxt() colorWithAlphaComponent:0.68];
+    gWkPill.backgroundColor = [ac colorWithAlphaComponent:0.28]; gWkPill.textColor = cTxt(); gWkPill.layer.borderColor = [ac colorWithAlphaComponent:0.7].CGColor;
+    gWkAmmoTrack.backgroundColor = cThumb(); gWkAmmoFill.backgroundColor = ac;
+    [self wkRadarDraw]; [self wkSavedForce:YES];
 }
 - (void)buildAccessibilityTab {
     __unsafe_unretained OEPanel *me = self;
@@ -7489,7 +7707,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
     for (OESldRow *r in _sliders) [r restyle];
     for (UITextField *t in _typed) { t.backgroundColor = cBox(); t.textColor = cTxt(); t.layer.borderColor = [cTxt() colorWithAlphaComponent:0.22].CGColor; t.layer.cornerRadius = 12; }
     if (_plView) [self layoutPlayerRows];
-    [self tintAccents]; [self styleTabs]; [self setupAnim]; [self skyRefreshTiles]; [self refreshVoxPreview];
+    [self tintAccents]; [self styleTabs]; [self setupAnim]; [self skyRefreshTiles]; [self refreshVoxPreview]; [self wkStyle];
 }
 - (void)setupAnim {
     BOOL border = ThemeHasBorder(gTheme), anim = ThemeIsAnimated(gTheme);

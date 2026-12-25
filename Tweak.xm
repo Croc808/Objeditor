@@ -1,3 +1,4 @@
+// v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
 // v23.8: stars: sky texture now Repeat (the game's dome wraps it 4x around, Clamp left 3/4 of the sky empty/streaked); stars sized + spread by the dome's real mapping; amount is per quarter sky.
 // v23.6: Sky tab: fog colour / start / end / ambient now also written into LodCamera (the far-city camera that draws the pale distant buildings); stars are generated (all over the sky, any template, amount + size sliders).
@@ -3472,6 +3473,303 @@ static void DevIconChain(NSArray *tries, BOOL sprites, void (^done)(UIImage *)) 
     };
     holder[0] = step; step();
 }
+
+// oe_weapon.h  (v25)  - Anti-fire + Weapon Lab engine (weapon stat editor with per-weapon saved edits). 6.5.6 only.
+// Field names come from the IPA's global-metadata (BaseWeapon / WeaponEffectWatcher); offsets are found at runtime through FieldList() like the rest of the mod.
+// Cost model: while no weapon is edited and the Accessibility tab is closed, WkTick() returns on its first line. Otherwise it only reads the cached held weapon (0.1 s)
+// and writes a field only when its value differs. Icons are captured once per sprite and cached on disk.
+
+// ===================== ANTI-FIRE =====================
+// WeaponEffectWatcher.fireImmun (bool). Set to 1 = fire effects can't be applied to you, so no burn damage. Original value is restored when switched off.
+static __attribute__((unused)) BOOL gAntiFire;
+static __attribute__((unused)) void AntiFireTick(void) {
+    static void *wo; static unsigned char orig; static BOOL applied; static int off = -1;
+    if (!gAntiFire && !applied) return;
+    if (gVer != 656 || !IL2Ready()) return;
+    void *p = MyPlayer(); if (!p) return;
+    void *w = FindWatcher(p); if (!w || !UAlive(w)) return;
+    if (w != wo) {
+        wo = w; applied = NO; off = -1;
+        for (NSArray *f in FieldList(w)) if ([f[1] intValue] == 2 && !strcmp([f[0] UTF8String], "fireImmun")) off = [f[2] intValue];
+        if (off >= 0) { unsigned char c = 9; if (SafeRead((char *)w + off, &c, 1) && c <= 1) orig = c; else off = -1; }
+    }
+    if (off < 0) return;
+    unsigned char *pv = (unsigned char *)w + off;
+    if (gAntiFire) { if (*pv != 1) *pv = 1; applied = YES; }
+    else if (applied) { *pv = orig; applied = NO; }
+}
+
+// ===================== WEAPON LAB ENGINE =====================
+#define WK_N 7   // 0 clip, 1 reserve, 2 damage, 3 fire rate, 4 mobility, 5 range, 6 spread
+static __attribute__((unused)) NSString *const kWkP[WK_N] = { @"clip", @"res", @"dmg", @"rate", @"mob", @"rng", @"spr" };
+static __attribute__((unused)) NSString *const kWkTitle[WK_N] = { @"CLIP CAPACITY", @"RESERVE AMMO", @"DAMAGE", @"FIRE RATE", @"MOBILITY", @"RANGE", @"BULLET SPREAD" };
+// every weapon icon sprite name found in the IPA (NGUI atlas "AG_" sprites; vehicles / armor / hair removed)
+static __attribute__((unused)) const char *const kWkSprites[] = {
+    "AG_AA24", "AG_Blaster", "AG_Blaster_up1", "AG_Bow_Explosion", "AG_Bow_Love", "AG_Candy",
+    "AG_ChristmaKnife", "AG_Christmaszooka", "AG_CloverBatP", "AG_Combat_PWD", "AG_CompoundBow", "AG_CompoundBowmb",
+    "AG_Crossbow", "AG_Crowbar", "AG_FamasP", "AG_FamasUP1", "AG_FamasUP2", "AG_Fist",
+    "AG_FistZoombie", "AG_Flaregun", "AG_Freezer", "AG_FrostGrenade", "AG_Grinders", "AG_ICS",
+    "AG_JudgeP", "AG_KelTec_up1", "AG_Lightsaber", "AG_MacheteHallowen", "AG_Maxigun_up0", "AG_P90",
+    "AG_Petard", "AG_PlasmagunP", "AG_PumkinGun", "AG_Railrevolver", "AG_Railrevolver_up1", "AG_Railrevolver_up2",
+    "AG_Remington_870P", "AG_Remington_870_up1P", "AG_Remington_870_up2P", "AG_Revolver_UP1", "AG_RockGuitar", "AG_SML37",
+    "AG_Sledge_Hammer", "AG_Snowboll", "AG_Stinger", "AG_ToxicFlame", "AG_UnikaP", "AG_Unika_up1P",
+    "AG_Wektor", "AG_Wektor_up1", "AG_Wektor_up2", "AG_ak47", "AG_ak47_up1", "AG_ak47_up2",
+    "AG_ak_74_gold", "AG_ak_74_gold_up1", "AG_ak_74_gold_up2", "AG_axe_carbon", "AG_axe_fire", "AG_axe_golden",
+    "AG_barrett", "AG_barrett_up1", "AG_barrett_up2", "AG_bat", "AG_bat_up1", "AG_bat_up2",
+    "AG_beretta", "AG_beretta_arx_160", "AG_beretta_arx_160_up1", "AG_beretta_dual", "AG_beretta_up1", "AG_beretta_up2",
+    "AG_berreta_dual_up1", "AG_bow", "AG_brass_knuckles", "AG_brass_knuckles_up1", "AG_brass_knuckles_up2", "AG_c4",
+    "AG_chainsaw", "AG_chainsaw_up1", "AG_desert_eagle", "AG_desert_eagle_dualP", "AG_desert_eagle_goldP", "AG_desert_eagle_gold_dual",
+    "AG_desert_eagle_gold_dual_up1", "AG_desert_eagle_gold_up1P", "AG_electroshock", "AG_electroshok_up1", "AG_ferrarri", "AG_flamethrower",
+    "AG_glock18", "AG_glock18_dual", "AG_glock18_dual_up1", "AG_glock18_up1", "AG_golf_carbon", "AG_golf_clubP",
+    "AG_golf_goldP", "AG_grenade", "AG_hunter", "AG_hunter_up1", "AG_isc190", "AG_isc190_up1",
+    "AG_isc190_up2", "AG_katana", "AG_katana_up1", "AG_kel_tec", "AG_kel_tec_dual", "AG_kel_tec_dual_up1",
+    "AG_kel_tex_sgk", "AG_kel_tex_sgk_up1", "AG_kel_tex_sgk_up2", "AG_knifeP", "AG_knife_up1P", "AG_lmg_249",
+    "AG_m14", "AG_m14_up1", "AG_m14_up2", "AG_m16", "AG_m16_up1", "AG_m202",
+    "AG_m202_up2", "AG_m249", "AG_m249_up1", "AG_m249_up2", "AG_m2_tactical", "AG_m3",
+    "AG_machete", "AG_mine", "AG_minigun", "AG_minigun_up1", "AG_minigun_up2", "AG_molotov",
+    "AG_mp5", "AG_obrezP", "AG_obrez_up1P", "AG_obrez_up2P", "AG_police_baton", "AG_police_baton_up1",
+    "AG_railgun", "AG_railgun_up1", "AG_railgun_up2", "AG_revolver", "AG_revolver_dualP", "AG_revolver_dual_up1P",
+    "AG_rpg", "AG_rpg_up2", "AG_shotgun", "AG_silence_deagle", "AG_silence_deagle_up1", "AG_smg",
+    "AG_smg_dual", "AG_smg_dual_up1", "AG_smg_up1", "AG_smg_up2", "AG_sniper_rifle", "AG_sniper_rifle_up1",
+    "AG_sniper_rifle_up2", "AG_spas12", "AG_spas12_up1", "AG_springfield", "AG_svd", "AG_tommyP",
+    "AG_tommy_up1P", "AG_tommy_up2P", NULL
+};
+#define WK_NSPR ((int)(sizeof kWkSprites / sizeof *kWkSprites))
+
+static __attribute__((unused)) NSMutableDictionary *gWkEdits;   // weapon key -> NSMutableDictionary( param -> NSNumber multiplier, "ic" -> sprite name )
+static __attribute__((unused)) NSMutableDictionary *gWkOrig;    // weapon key -> NSDictionary( field name -> NSNumber / NSString ) = the game's own values
+static __attribute__((unused)) NSMutableDictionary *gWkMaps;    // class pointer -> field map
+static __attribute__((unused)) BOOL gWkLoaded, gWkSaveQ;
+static __attribute__((unused)) void *gWkCur, *gWkCurK; static __attribute__((unused)) NSString *gWkCurKey;
+static __attribute__((unused)) BOOL (^gWkWant)(void);           // UI: is the Accessibility tab on screen right now?
+static __attribute__((unused)) void (^gWkOnChange)(void);       // UI: weapon changed / tab opened
+static __attribute__((unused)) void (^gWkOnLive)(NSString *);   // UI: live ammo text
+static __attribute__((unused)) CFAbsoluteTime gWkLiveAt;
+// UI objects (built in oe_weapon_ui.inc)
+static __attribute__((unused)) UIView *gWkHero, *gWkTile, *gWkPickBox, *gWkSavedBox; static __attribute__((unused)) CAGradientLayer *gWkHeroGrad;
+static __attribute__((unused)) UIImageView *gWkIcon, *gWkRadar; static __attribute__((unused)) UILabel *gWkName, *gWkSub, *gWkPill, *gWkAmmo, *gWkSpriteLab;
+static __attribute__((unused)) id gWkRows[WK_N]; static __attribute__((unused)) UITextField *gWkSearch; static __attribute__((unused)) NSMutableArray *gWkPills; static __attribute__((unused)) id gWkPrevB, gWkNextB, gWkPageLab, gWkStockB;
+static __attribute__((unused)) NSMutableArray *gWkMatches; static __attribute__((unused)) int gWkPickPage; static __attribute__((unused)) NSString *gWkQuery = @""; static __attribute__((unused)) CGFloat gWkSavedTop;
+
+static __attribute__((unused)) void WkLoad(void) {
+    if (gWkLoaded) return; gWkLoaded = YES;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    gWkEdits = [NSMutableDictionary dictionary]; gWkOrig = [NSMutableDictionary dictionary]; gWkMaps = [NSMutableDictionary dictionary];
+    NSDictionary *e = [d dictionaryForKey:@"oe_wk_edits"];
+    for (NSString *k in e) if ([e[k] isKindOfClass:NSDictionary.class]) gWkEdits[k] = [e[k] mutableCopy];
+    NSDictionary *o = [d dictionaryForKey:@"oe_wk_orig"];
+    for (NSString *k in o) if ([o[k] isKindOfClass:NSDictionary.class]) gWkOrig[k] = o[k];
+}
+static __attribute__((unused)) void WkSaveSoon(void) {
+    if (gWkSaveQ) return; gWkSaveQ = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        gWkSaveQ = NO; NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        [d setObject:[gWkEdits copy] forKey:@"oe_wk_edits"]; [d setObject:[gWkOrig copy] forKey:@"oe_wk_orig"];
+    });
+}
+static __attribute__((unused)) NSDictionary *WkMap(void *w) {
+    void *k = NULL; if (!w || !SafeRead(w, &k, 8) || !k) return nil;
+    NSValue *key = [NSValue valueWithPointer:k]; NSDictionary *m = gWkMaps[key]; if (m) return m;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary]; NSMutableArray *rng = [NSMutableArray array];
+    for (NSArray *f in FieldList(w)) {
+        NSString *n = f[0]; if (d[n]) continue;
+        d[n] = @[f[1], f[2]];
+        int t = [f[1] intValue]; const char *cn = [n UTF8String];
+        if ((t == 12 || t == 8) && RangeFieldName(cn) && !strcasestr(cn, "last") && !strcasestr(cn, "cur") && !strcasestr(cn, "time")) [rng addObject:n];
+    }
+    d[@"__rng"] = rng; gWkMaps[key] = d; return d;
+}
+static __attribute__((unused)) NSArray *WkParamNames(NSDictionary *m, int p) {
+    static NSArray *tbl[WK_N];
+    if (!tbl[0]) {
+        tbl[0] = @[@"maxChargerAmmo"]; tbl[1] = @[@"maxAmmo"]; tbl[2] = @[@"_strength", @"minStrenght"]; tbl[3] = @[@"timeBetweenShots"];
+        tbl[4] = @[@"mobility"]; tbl[5] = @[]; tbl[6] = @[@"minSpreadWeapon", @"maxSpreadWeapon", @"spreadGrowth", @"_spreadWeapon"];
+    }
+    NSArray *base = p == 5 ? m[@"__rng"] : tbl[p]; NSMutableArray *r = [NSMutableArray array];
+    for (NSString *n in base) if ([m[n] isKindOfClass:NSArray.class]) [r addObject:n];
+    return r;
+}
+static __attribute__((unused)) BOOL WkOff(NSDictionary *m, NSString *n, int *t, int *o) {
+    NSArray *e = m[n]; if (![e isKindOfClass:NSArray.class]) return NO; *t = [e[0] intValue]; *o = [e[1] intValue]; return YES;
+}
+static __attribute__((unused)) BOOL WkReadNum(void *w, NSDictionary *m, NSString *n, double *out) {
+    int t, o; if (!WkOff(m, n, &t, &o)) return NO;
+    if (t == 12) { float v; if (!SafeRead((char *)w + o, &v, 4) || v != v || fabsf(v) > 1e12f) return NO; *out = v; return YES; }
+    if (t == 8) { int v; if (!SafeRead((char *)w + o, &v, 4)) return NO; *out = v; return YES; }
+    return NO;
+}
+static __attribute__((unused)) void WkWriteNum(void *w, NSDictionary *m, NSString *n, double v) {
+    int t, o; if (!WkOff(m, n, &t, &o)) return;
+    if (t == 12) { float nv = (float)v, cur; if (SafeRead((char *)w + o, &cur, 4) && cur != nv) *(float *)((char *)w + o) = nv; }
+    else if (t == 8) { int nv = (int)llround(v), cur; if (SafeRead((char *)w + o, &cur, 4) && cur != nv) *(int *)((char *)w + o) = nv; }
+}
+static __attribute__((unused)) NSString *WkReadStr(void *w, NSDictionary *m, NSString *n) {
+    int t, o; if (!WkOff(m, n, &t, &o) || t != 14) return nil;
+    void *s = NULL; if (!SafeRead((char *)w + o, &s, 8) || !s) return nil;
+    return ReadMStr(s);
+}
+static __attribute__((unused)) void WkWriteStr(void *w, NSDictionary *m, NSString *n, NSString *v) {
+    int t, o; if (!v.length || !WkOff(m, n, &t, &o) || t != 14) return;
+    NSString *cur = WkReadStr(w, m, n); if ([cur isEqualToString:v]) return;
+    void *ns = gIL2.string_new(v.UTF8String); if (ns) *(void **)((char *)w + o) = ns;
+}
+static __attribute__((unused)) NSString *WkKeyOf(void *w) {
+    NSString *n = NameOf(GOOf(w));
+    if (!n.length || [n isEqualToString:@"?"]) n = ObjClassName(w);
+    n = [n stringByReplacingOccurrencesOfString:@"(Clone)" withString:@""];
+    return [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+}
+// the game's own values for this weapon, captured the first time it is ever seen (and saved, so they survive restarts)
+static __attribute__((unused)) NSDictionary *WkOrigFor(void *w, NSString *key) {
+    NSDictionary *o = gWkOrig[key]; if (o) return o;
+    NSDictionary *m = WkMap(w); if (!m) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (int p = 0; p < WK_N; p++) for (NSString *n in WkParamNames(m, p)) { double v; if (WkReadNum(w, m, n, &v)) d[n] = @(v); }
+    for (NSString *n in @[@"nameSpritePreview", @"nameSpriteShootBtn", @"defaultName"]) { NSString *s = WkReadStr(w, m, n); if (s.length) d[n] = s; }
+    gWkOrig[key] = d; WkSaveSoon(); return d;
+}
+// fill: bit0 = refill the clip to the new capacity, bit1 = refill the reserve. all = also write the stock value of every parameter that has no edit (used by reset).
+static __attribute__((unused)) void WkApply(void *w, NSString *key, int fill, BOOL all) {
+    NSDictionary *m = WkMap(w), *o = WkOrigFor(w, key); if (!m || !o) return;
+    NSDictionary *ed = gWkEdits[key];
+    for (int p = 0; p < WK_N; p++) {
+        NSNumber *mn = ed[kWkP[p]]; if (!mn && !all) continue;
+        double mult = mn ? mn.doubleValue : 1.0, newMax = -1;
+        for (NSString *n in WkParamNames(m, p)) {
+            NSNumber *ov = o[n]; if (![ov isKindOfClass:NSNumber.class]) continue;
+            double v = ov.doubleValue;
+            if ((p < 2 || p == 3) && v <= 0) continue;   // melee: no ammo / no repeat time
+            v = (p == 3) ? v / MAX(mult, 0.01) : v * mult;
+            if (p < 2) v = MAX(1.0, round(v)); else if (p == 3) v = MAX(v, 0.004);
+            WkWriteNum(w, m, n, v); if (p < 2) newMax = v;
+        }
+        if (p < 2 && newMax > 0) {
+            NSString *cn = p == 0 ? @"_chargerAmmo" : @"_ammo"; double cv;
+            if (WkReadNum(w, m, cn, &cv)) { if (fill & (1 << p)) WkWriteNum(w, m, cn, newMax); else if (cv > newMax) WkWriteNum(w, m, cn, newMax); }
+        }
+    }
+    NSString *ic = ed[@"ic"];
+    if (ic.length) { WkWriteStr(w, m, @"nameSpritePreview", ic); WkWriteStr(w, m, @"nameSpriteShootBtn", ic); }
+    else if (all) { WkWriteStr(w, m, @"nameSpritePreview", o[@"nameSpritePreview"]); WkWriteStr(w, m, @"nameSpriteShootBtn", o[@"nameSpriteShootBtn"]); }
+}
+static __attribute__((unused)) void WkTick(void) {   // 0.1 s, from Enforce
+    if (gVer != 656 || !IL2Ready()) return;
+    static BOOL wasUI;
+    WkLoad();
+    BOOL ui = gWkWant && gWkWant(), any = gWkEdits.count > 0;
+    if (!any && !ui) { gWkCur = NULL; gWkCurKey = nil; wasUI = NO; return; }
+    if (!MyPlayer()) { if (gWkCur) { gWkCur = NULL; gWkCurKey = nil; if (ui && gWkOnChange) gWkOnChange(); } wasUI = ui; return; }
+    void *w = HeldWeaponCached(), *k = NULL; if (w) SafeRead(w, &k, 8);
+    if (w != gWkCur || k != gWkCurK) {
+        gWkCur = w; gWkCurK = k; gWkCurKey = w ? WkKeyOf(w) : nil;
+        if (w && gWkCurKey.length) { WkOrigFor(w, gWkCurKey); if (gWkEdits[gWkCurKey]) WkApply(w, gWkCurKey, 3, NO); }
+        if (ui && gWkOnChange) gWkOnChange();
+    } else if (w && gWkCurKey && gWkEdits[gWkCurKey]) WkApply(w, gWkCurKey, 0, NO);
+    if (ui && !wasUI && gWkOnChange) gWkOnChange();
+    wasUI = ui;
+    if (ui && w && gWkOnLive) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - gWkLiveAt > 0.25) {
+            gWkLiveAt = now; NSDictionary *m = WkMap(w); double a = 0, b = 0, c = 0, d = 0;
+            BOOL ha = WkReadNum(w, m, @"_chargerAmmo", &a), hb = WkReadNum(w, m, @"maxChargerAmmo", &b), hc = WkReadNum(w, m, @"_ammo", &c), hd = WkReadNum(w, m, @"maxAmmo", &d);
+            gWkOnLive((ha && hb && b > 0) ? [NSString stringWithFormat:@"AMMO  %.0f / %.0f clip   \u2022   %.0f / %.0f reserve", a, b, hc ? c : 0, hd ? d : 0] : @"MELEE / NO AMMO");
+        }
+    }
+}
+static __attribute__((unused)) NSMutableDictionary *WkEd(BOOL create) {
+    if (!gWkCurKey.length) return nil;
+    NSMutableDictionary *d = gWkEdits[gWkCurKey];
+    if (!d && create) { d = [NSMutableDictionary dictionary]; gWkEdits[gWkCurKey] = d; }
+    return d;
+}
+static __attribute__((unused)) void WkAfterEdit(int fill) {
+    NSMutableDictionary *d = WkEd(NO); if (d && !d.count) [gWkEdits removeObjectForKey:gWkCurKey];
+    if (gWkCur && gWkCurKey && UAlive(gWkCur)) WkApply(gWkCur, gWkCurKey, fill, YES);
+    WkSaveSoon();
+}
+static __attribute__((unused)) void WkSetMult(int p, double mult) {
+    NSMutableDictionary *d = WkEd(YES); if (!d) return;
+    if (fabs(mult - 1.0) < 0.0005) [d removeObjectForKey:kWkP[p]]; else d[kWkP[p]] = @(mult);
+    WkAfterEdit(p < 2 ? (1 << p) : 0);
+}
+static __attribute__((unused)) void WkSetSprite(NSString *name) {
+    NSMutableDictionary *d = WkEd(YES); if (!d) return;
+    if (name.length) d[@"ic"] = name; else [d removeObjectForKey:@"ic"];
+    WkAfterEdit(0);
+}
+static __attribute__((unused)) NSString *WkResetCurrent(void) {
+    if (!gWkCurKey.length) return @"Equip a weapon first";
+    [gWkEdits removeObjectForKey:gWkCurKey];
+    if (gWkCur && UAlive(gWkCur)) WkApply(gWkCur, gWkCurKey, 0, YES);
+    WkSaveSoon(); return [NSString stringWithFormat:@"%@ back to the game's own values", gWkCurKey];
+}
+static __attribute__((unused)) NSString *WkResetKey(NSString *key) {
+    [gWkEdits removeObjectForKey:key];
+    if ([key isEqualToString:gWkCurKey] && gWkCur && UAlive(gWkCur)) WkApply(gWkCur, key, 0, YES);
+    WkSaveSoon(); return [NSString stringWithFormat:@"%@ reset", key];
+}
+static __attribute__((unused)) NSString *WkResetAll(void) {
+    NSUInteger n = gWkEdits.count; NSString *cur = gWkCurKey;
+    [gWkEdits removeAllObjects];
+    if (cur && gWkCur && UAlive(gWkCur)) WkApply(gWkCur, cur, 0, YES);
+    WkSaveSoon(); return [NSString stringWithFormat:@"Reset %lu edited weapon(s)", (unsigned long)n];
+}
+// values for the UI: orig / current / has, for every parameter (fire rate in shots per second)
+static __attribute__((unused)) NSDictionary *WkSnapshot(void) {
+    if (!gWkCur || !gWkCurKey.length || !UAlive(gWkCur)) return nil;
+    NSDictionary *m = WkMap(gWkCur), *o = gWkOrig[gWkCurKey]; if (!m || !o) return nil;
+    NSMutableArray *ov = [NSMutableArray array], *cv = [NSMutableArray array], *hv = [NSMutableArray array];
+    for (int p = 0; p < WK_N; p++) {
+        NSString *n = WkParamNames(m, p).firstObject; double a = 0, b = 0;
+        BOOL has = n && [o[n] isKindOfClass:NSNumber.class] && WkReadNum(gWkCur, m, n, &b);
+        if (has && (p < 2 || p == 3) && [o[n] doubleValue] <= 0) has = NO;
+        if (has) a = [o[n] doubleValue];
+        if (has && p == 3) { a = a > 0 ? 1.0 / a : 0; b = b > 0 ? 1.0 / b : 0; }
+        [ov addObject:@(a)]; [cv addObject:@(b)]; [hv addObject:@(has)];
+    }
+    return @{ @"o": ov, @"c": cv, @"h": hv, @"sp": WkReadStr(gWkCur, m, @"nameSpritePreview") ?: @"", @"sp0": o[@"nameSpritePreview"] ?: @"",
+              @"dn": o[@"defaultName"] ?: @"", @"cls": ObjClassName(gWkCur) };
+}
+static __attribute__((unused)) NSString *WkDiag(void) {
+    if (!gWkCur || !UAlive(gWkCur)) return @"Weapon diagnostics: hold a weapon in a match first";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@ [%@] fields: ", gWkCurKey, ObjClassName(gWkCur)];
+    NSDictionary *m = WkMap(gWkCur);
+    for (NSArray *f in FieldList(gWkCur)) {
+        int t = [f[1] intValue]; NSString *n = f[0];
+        if (t == 12 || t == 8) { double v; if (WkReadNum(gWkCur, m, n, &v)) [s appendFormat:@"%@=%.4g, ", n, v]; }
+        else if (t == 14) { NSString *v = WkReadStr(gWkCur, m, n); if (v.length < 40) [s appendFormat:@"%@='%@', ", n, v ?: @""]; }
+    }
+    [s appendFormat:@"| range fields: %@", [m[@"__rng"] componentsJoinedByString:@","]];
+    return s;
+}
+// ---- icons: captured once per sprite name with the existing GPU-quad screenshot, cached in memory + Library/Caches/oe_wicons ----
+static __attribute__((unused)) NSMutableDictionary *gWkIcons; static __attribute__((unused)) BOOL gWkIconBusy;
+static __attribute__((unused)) NSString *WkIconPath(NSString *sprite) {
+    NSString *d = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"oe_wicons"];
+    [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    return [d stringByAppendingPathComponent:[sprite stringByAppendingString:@".png"]];
+}
+static __attribute__((unused)) UIImage *WkIconGet(NSString *sprite) {
+    if (!sprite.length) return nil; if (!gWkIcons) gWkIcons = [NSMutableDictionary dictionary];
+    id c = gWkIcons[sprite]; if ([c isKindOfClass:UIImage.class]) return c; if (c) return nil;   // NSNull = tried this session, no picture
+    UIImage *im = [UIImage imageWithContentsOfFile:WkIconPath(sprite)];
+    if (im) gWkIcons[sprite] = im; return im;
+}
+static __attribute__((unused)) void WkIconFetch(NSString *sprite, void (^hide)(BOOL), void (^done)(UIImage *)) {
+    if (!sprite.length || gWkIconBusy || gVer != 656 || !IL2Ready()) return;
+    if (!gWkIcons) gWkIcons = [NSMutableDictionary dictionary];
+    if (gWkIcons[sprite]) return;
+    NSString *lo = sprite.lowercaseString, *b = [@"atlasgame/" stringByAppendingString:lo];
+    NSMutableArray *t = [NSMutableArray arrayWithObjects:b, [b stringByAppendingString:@"_up0"], nil];
+    if ([lo hasSuffix:@"p"] && lo.length > 4) { NSString *b2 = [b substringToIndex:b.length - 1]; [t addObject:b2]; [t addObject:[b2 stringByAppendingString:@"_up0"]]; }
+    gWkIconBusy = YES; if (hide) hide(YES);
+    DevIconChain(t, YES, ^(UIImage *im) {
+        if (hide) hide(NO); gWkIconBusy = NO;
+        if (im) { gWkIcons[sprite] = im; [UIImagePNGRepresentation(im) writeToFile:WkIconPath(sprite) atomically:YES]; }
+        else gWkIcons[sprite] = NSNull.null;
+        if (done) done(im);
+    });
+}
 static void DevVehIconAsync(NSString *vpath, void (^done)(UIImage *)) {
     NSString *name = vpath.lastPathComponent; NSMutableArray *tries = [NSMutableArray array];
     static const char *pre[] = { "ASG_", "AG_", "SB_", NULL };
@@ -4597,6 +4895,7 @@ static NSString *SkyDiag(void) {
 
 static void OEEmoteTick(void);
 static void AxTick(void);   // v24: defined with the Accessibility engine further down
+static void AntiFireTick(void); static void WkTick(void);   // v25: defined with the Weapon Lab engine further down
 static void Enforce(void) {
     static int tick;
     for (int m = 0; m < 3; m++) if (gMod[m].on) FApply(&gMod[m], gMod[m].val);
@@ -4608,6 +4907,7 @@ static void Enforce(void) {
     InvisTick();
     FOVTick();
     AxTick();   // v24: aspect ratio / stretched look
+    AntiFireTick(); WkTick();   // v25: anti-fire + Weapon Lab
     StealTick();
     tick++;
     if (tick % 3 == 0) EnemyScaleTick();
@@ -5926,6 +6226,7 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
     [self buildSettingsTab];
     [self buildLogTab];
     [self buildAccessibilityTab];   // v24 (page 11)
+    [self buildWeaponLab];          // v25 (page 11, under the screen tools)
     [self buildPhotonPage];
     [self applyTheme];
     { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9 || sp == 10 || sp == 11) ? sp : 0]; }
@@ -6148,6 +6449,8 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
     [self gridBegin:0 cols:3 h:62];
     [self tile:@"Anti-freeze (freeze weapons can't stop you)" label:@"Anti-freeze" icon:@"snowflake" pg:0 on:NO span:1 act:^(BOOL on) { [me setAntiFreeze:on]; }];
     [self tile:@"Anti-snow (snow weapons can't trip you)" label:@"Anti-snow" icon:@"cloud.snow.fill" pg:0 on:NO span:1 act:^(BOOL on) { [me setAntiSnow:on]; }];
+    [self tile:@"Anti-fire (fire effects can't be applied to you, so no burn damage)" label:@"Anti-fire" icon:@"flame" pg:0 on:NO span:1 act:^(BOOL on) {
+        gAntiFire = on; [me setInfo:on ? (gVer == 656 ? @"Anti-fire ON - fire weapons can't burn you" : @"Anti-fire is 6.5.6 only") : @"Anti-fire OFF"]; }];
     [self tile:@"No fall damage (off = fall damage is back)" label:@"No fall damage" icon:@"arrow.down.to.line" pg:0 on:NO span:1 act:^(BOOL on) { [me setNoFall:on]; }];
     [self tile:@"Anti-water (water effects can't slow you)" label:@"Anti-water" icon:@"drop.fill" pg:0 on:NO span:1 act:^(BOOL on) { gAntiWater = on; IceWaterTick(); [me setInfo:NewMsg(@"Anti-water", on)]; }];
     [self tile:@"Invisibility (hide your own model - local only)" label:@"Invisibility" icon:@"eye.slash.fill" pg:0 on:NO span:1 act:^(BOOL on) { gInvis = on; InvisTick(); [me setInfo:NewMsg(@"Invisibility", on)]; }];
@@ -6517,6 +6820,56 @@ static const int kSlot[NPAGES] = { 0, 1, 2, 3, 5, 10, 11, 4, 7, 9, 6, 8 };   // 
 }
 
 // ---------- ACCESSIBILITY (new): ratio shape tiles, stretched look, stretched resolution ----------
+// ---------- WEAPON LAB (v25): edits the weapon in your hand; every edit is saved per weapon and re-applied whenever you hold it ----------
+- (void)buildWeaponLab {
+    __unsafe_unretained OEPanel *me = self;
+    [self header:@"WEAPON LAB (HELD WEAPON)" pg:11];
+    { UIScrollView *sv = _scrolls[11]; CGFloat y = _cy[11];
+      UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 64)]; card.layer.cornerRadius = 14; card.layer.cornerCurve = kCACornerCurveContinuous; card.layer.borderWidth = 1;
+      [sv addSubview:card]; [_boxes addObject:card];
+      gWkName = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, _cw - 28, 22)]; gWkName.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightHeavy];
+      gWkName.adjustsFontSizeToFitWidth = YES; gWkName.minimumScaleFactor = 0.7; gWkName.text = @"No weapon held - hold one in a match"; [card addSubview:gWkName]; [_texts addObject:gWkName];
+      gWkAmmo = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, _cw - 28, 22)]; gWkAmmo.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+      gWkAmmo.adjustsFontSizeToFitWidth = YES; gWkAmmo.minimumScaleFactor = 0.6; gWkAmmo.text = @""; [card addSubview:gWkAmmo]; [_texts addObject:gWkAmmo];
+      _cy[11] = y + 72; sv.contentSize = CGSizeMake(_cw, _cy[11] + 8); }
+    static const float lo[WK_N] = { 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.f }, hi[WK_N] = { 20.f, 20.f, 100.f, 20.f, 5.f, 20.f, 5.f }, tm[WK_N] = { 100.f, 100.f, 1000.f, 50.f, 10.f, 100.f, 10.f };
+    for (int p = 0; p < WK_N; p++) {
+        int pp = p;
+        OESldRow *r = [self gauge:[NSString stringWithFormat:@"%@ (x the weapon's own value)", kWkTitle[p]] pg:11 min:lo[p] max:hi[p] def:1.f tmax:tm[p] log:(p != 6) act:^(float v) { [me wkSlide:pp v:v]; }];
+        r.persist = nil;   // per-weapon edits are saved by the Weapon Lab itself, not as one global slider value
+        gWkRows[p] = r;
+    }
+    [self gridBegin:11 cols:3 h:44];
+    [self tact:@"Reset this weapon" icon:nil pg:11 span:1 act:^{ [me setInfo:WkResetCurrent()]; [me wkSync]; }];
+    [self tact:@"Reset all weapons" icon:nil pg:11 span:1 act:^{ [me setInfo:WkResetAll()]; [me wkSync]; }];
+    [self tact:@"Weapon diag" icon:nil pg:11 span:1 act:^{ [me logStr:WkDiag()]; [me setInfo:@"Weapon diagnostics - see Log tab"]; }];
+    [self gridEnd:11];
+    gWkWant = ^BOOL { return me->_page == 11 && me.superview != nil; };
+    gWkOnChange = ^{ [me wkSync]; };
+    gWkOnLive = ^(NSString *t) { gWkAmmo.text = t; };
+}
+- (void)wkSlide:(int)p v:(float)v {
+    if (!gWkCurKey.length) { [self setInfo:@"Hold a weapon in a match first"]; return; }
+    WkSetMult(p, v);
+    [self setInfo:[NSString stringWithFormat:@"%@ - %@ x%.3g", gWkCurKey, kWkTitle[p].capitalizedString, v]];
+}
+// shows the held weapon's name and puts every slider on that weapon's saved multiplier
+- (void)wkSync {
+    if (!gWkRows[0]) return;
+    NSDictionary *s = WkSnapshot();
+    if (!s) {
+        gWkName.text = @"No weapon held - hold one in a match"; gWkAmmo.text = @"";
+        for (int p = 0; p < WK_N; p++) { OESldRow *r = gWkRows[p]; [r setV:1.f fire:NO]; r.alpha = 0.45; }
+        return;
+    }
+    NSString *dn = s[@"dn"];
+    gWkName.text = (dn.length && ![dn isEqualToString:gWkCurKey]) ? [NSString stringWithFormat:@"%@  \u2022  %@", gWkCurKey, dn] : gWkCurKey;
+    NSArray *o = s[@"o"], *c = s[@"c"], *h = s[@"h"];
+    for (int p = 0; p < WK_N; p++) {
+        OESldRow *r = gWkRows[p]; BOOL has = [h[p] boolValue]; double ov = [o[p] doubleValue], cv = [c[p] doubleValue];
+        [r setV:(has && ov > 1e-9) ? (float)(cv / ov) : 1.f fire:NO]; r.alpha = has ? 1.0 : 0.45;
+    }
+}
 - (void)buildAccessibilityTab {
     __unsafe_unretained OEPanel *me = self;
     AxLoad();

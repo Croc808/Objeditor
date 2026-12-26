@@ -1,4 +1,4 @@
-// v27.4: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v27.5: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.4): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v27.5): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -4165,21 +4165,32 @@ static void OgSprites(void *w, NSString *wid) {
         if (![have containsObject:k]) { gOgLearned[wid] = [have arrayByAddingObject:k]; OgSave(); }
     }
 }
-static void OgIcons(void);   // defined after the texture helpers
-static void OgTick(void) {   // 0.1 s, from Enforce
+static void OgIcons(void); static void TxTick(void);   // defined after the texture helpers
+static BOOL gOgForce;   // set after a button press: apply on the next tick without waiting
+static void OgTick(void) {   // 0.1 s, from Enforce. Heavy work only when the gun changes or every 0.4 s
     if (gVer != 656 || !IL2Ready()) return;
-    OgLoad();
-    if (gOgAll || gOgIds.count) gOgTouched = YES;
+    OgLoad(); TxTick();
     if (gOgOnTick) gOgOnTick();
+    if (gOgAll || gOgIds.count) gOgTouched = YES;
     if (!gOgTouched) return;
-    void *w = MyPlayer() ? HeldWeaponCached() : NULL;
-    if (w && UAlive(w)) { NSString *wid = OgIdFor(w); BOOL og = OgWanted(wid); OgRenderers(w, og); if (og) OgSprites(w, wid); }
-    OgIcons();
+    static void *lastW; static CFAbsoluteTime lastT; static NSString *lastId;
+    void *w = MyPlayer() ? HeldWeaponCached() : NULL; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (w && UAlive(w)) {
+        BOOL changed = w != lastW || gOgForce;
+        if (changed || now - lastT > 0.4) {
+            if (changed || !lastId) lastId = OgIdFor(w);
+            lastW = w; lastT = now; BOOL og = OgWanted(lastId); OgRenderers(w, og); if (og) OgSprites(w, lastId);
+        }
+    } else lastW = NULL;
+    OgIcons(); gOgForce = NO;
 }
 // the OG AG picture shipped in the patched IPA (<app>/OGWeapons/<weapon id>.png)
 static UIImage *OgPicture(const char *wid) {
-    NSString *p = [NSString stringWithFormat:@"%@/OGWeapons/%s.png", NSBundle.mainBundle.bundlePath, wid];
-    return [UIImage imageWithContentsOfFile:p];
+    static NSCache *cache; if (!cache) { cache = [NSCache new]; cache.countLimit = 220; }
+    NSString *k = @(wid); id hit = [cache objectForKey:k];
+    if (hit) return hit == NSNull.null ? nil : hit;
+    UIImage *im = [UIImage imageWithContentsOfFile:[NSString stringWithFormat:@"%@/OGWeapons/%@.png", NSBundle.mainBundle.bundlePath, k]];
+    [cache setObject:im ?: (id)NSNull.null forKey:k]; return im;
 }
 static void OgSetAll(void) { OgLoad(); gOgAll = YES; [gOgOff removeAllObjects]; OgSave(); }
 static void OgResetAll(void) { OgLoad(); gOgAll = NO; [gOgIds removeAllObjects]; [gOgOff removeAllObjects]; [gOgLearned removeAllObjects]; OgSave(); }
@@ -4995,6 +5006,8 @@ static void SkRestore(unsigned g) {
                   if (o->ok & SK_ST) SkSetF("set_fogStartDistance", o->st); if (o->ok & SK_EN) SkSetF("set_fogEndDistance", o->en); SkGameRestore(1); }
     if (g == 2) { if (o->ok & SK_AMB) SkAmbFlat(o->amb); SkGameRestore(2); }
 }
+static UIImage *gSkPhoto;
+static NSString *SkPhotoFile(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_sky.png"]; }
 static void SkApply(unsigned g) {
     if (g == 1) {
         Col c; SkFogColorNow(&c); float d = gSkDens, s = gSkStart, e = gSkEnd;
@@ -5082,6 +5095,7 @@ static void SkGradient(unsigned char *px, int W, int H) {
 }
 // The image generator: same pixels as the in-game texture, as a UIImage (top row first).
 static UIImage *SkImage(int W, int H) {
+    if (gSkPhoto) return gSkPhoto;   // your uploaded sky
     unsigned char *px = (unsigned char *)calloc((size_t)W * H, 4), *fl = (unsigned char *)calloc((size_t)W * H, 4);
     if (!px || !fl) { free(px); free(fl); return nil; }
     SkGradient(px, W, H);
@@ -5215,7 +5229,7 @@ static NSString *SkFillTex(void *tex) {
     void *tk = SkTexK(); if (!tk || !IL2XReady()) return @"Texture2D class not found";
     NSMutableString *why = [NSMutableString string];
     void *li = IL2FindMethod(tk, "LoadImage", 1), *li2 = li ? NULL : IL2FindMethod(tk, "LoadImage", 2);
-    int pw = SkStarsNow() ? 1024 : 16, ph = SkStarsNow() ? 1024 : 256;   // the starry night sky is a full 1024x1024 picture, the others a thin gradient strip
+    int pw = gSkPhoto ? 512 : (SkStarsNow() ? 1024 : 16), ph = gSkPhoto ? 512 : (SkStarsNow() ? 1024 : 256);   // the starry night sky is a full 1024x1024 picture, the others a thin gradient strip
     UIImage *im = SkImage(pw, ph); NSData *png = im ? UIImagePNGRepresentation(im) : nil;
     if (!(li || li2)) [why appendString:@"LoadImage missing; "];
     else if (!png.length) [why appendString:@"PNG encode failed; "];
@@ -5227,7 +5241,7 @@ static NSString *SkFillTex(void *tex) {
             void *exc = NULL, *r = NULL; BOOL nr = NO; void *a2[2] = { arr, &nr }, *a1[1] = { arr };
             r = gIL2.runtime_invoke(li ? li : li2, tex, li ? a1 : a2, &exc);
             unsigned char ok = 0; BOOL ran = !exc && r && SafeRead((char *)r + 0x10, &ok, 1) && ok;
-            int v = ran ? SkVerify(tex) : 0;
+            int v = ran ? (gSkPhoto ? -1 : SkVerify(tex)) : 0;
             if (ran && v != 0) { SkWrapClamp(tex); return nil; }
             [why appendFormat:@"LoadImage %@; ", exc ? @"threw" : (ran ? @"read-back mismatch" : @"returned false")];
         }
@@ -5552,11 +5566,12 @@ static long long OgFindNGUI(const char *cn, const char **img, void **arr) {
     return n;
 }
 static void OgIcons(void) {
-    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < 0.09) return; last = now;
+    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); static CFAbsoluteTime lastSprite; if (!gOgForce && now - last < 0.25) return; last = now;
+    if (!gOgAll && !gOgIds.count && !gOgForce) { static int idle; if (++idle % 8) return; }
     if (!gOgPainted) gOgPainted = [NSMutableDictionary dictionary];
     const char *img = NULL; void *arr = NULL;
     // 1) NGUI UISprite on the runtime-built atlas (weapon slot)
-    long long n = OgFindNGUI("UISprite", &img, &arr);
+    long long n = 0; if (gOgForce || now - lastSprite > 0.6) { lastSprite = now; n = OgFindNGUI("UISprite", &img, &arr); }
     if (n > 0) {
         void *gn = MethodOn(img, "", "UISprite", "get_spriteName", 0), *ga = MethodOn(img, "", "UISprite", "get_atlas", 0);
         void *gs = MethodOn(img, "", "UIAtlas", "GetSprite", 1), *gt = MethodOn(img, "", "UIAtlas", "get_texture", 0);
@@ -6634,13 +6649,161 @@ static UIImage *VoxPreview(CGSize sz) {
     }];
 }
 
-#define NPAGES 14
+// ===================== PHOTOS, TEXTURE STUDIO, HANGER ICON =====================
+#import <objc/message.h>
+typedef void (^OEPicked)(UIImage *);
+@interface OEPhoto : NSObject
+@property (nonatomic, copy) OEPicked done; @property (nonatomic, strong) UIWindow *win;
+@end
+@implementation OEPhoto
+- (void)picker:(UIViewController *)vc didFinishPicking:(NSArray *)results {
+    OEPicked done = self.done; self.done = nil; UIWindow *win = self.win;
+    [vc dismissViewControllerAnimated:YES completion:^{ win.hidden = YES; }]; self.win = nil;
+    NSItemProvider *p = [results.firstObject valueForKey:@"itemProvider"];
+    if (![p canLoadObjectOfClass:UIImage.class]) return;
+    [p loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done && [(id)obj isKindOfClass:UIImage.class]) done((UIImage *)obj); }); }];
+}
+@end
+// the system photo picker in its own window, so the menu can't cover it (works in landscape, needs no permission)
+static BOOL OEPickPhoto(UIView *from, OEPicked done) {
+    static OEPhoto *d; if (!d) d = [OEPhoto new];
+    dlopen("/System/Library/Frameworks/PhotosUI.framework/PhotosUI", RTLD_NOW);
+    Class cc = NSClassFromString(@"PHPickerConfiguration"), pc = NSClassFromString(@"PHPickerViewController");
+    if (!cc || !pc || !from.window) return NO;
+    id cfg = [[cc alloc] init]; [cfg setValue:@1 forKey:@"selectionLimit"];
+    UIViewController *vc = ((id (*)(id, SEL, id))objc_msgSend)([pc alloc], NSSelectorFromString(@"initWithConfiguration:"), cfg);
+    [vc setValue:d forKey:@"delegate"];
+    UIWindow *w = [[UIWindow alloc] initWithFrame:from.window.bounds];
+    if (@available(iOS 13.0, *)) w.windowScene = from.window.windowScene;
+    w.windowLevel = UIWindowLevelAlert + 100; w.rootViewController = [UIViewController new]; w.hidden = NO;
+    d.win = w; d.done = done; [w.rootViewController presentViewController:vc animated:YES completion:nil];
+    return YES;
+}
+// lossless save; iOS asks for photo access the first time
+static void OESavePhoto(UIImage *im, void (^done)(NSString *)) {
+    NSData *png = im ? UIImagePNGRepresentation(im) : nil;
+    dlopen("/System/Library/Frameworks/Photos.framework/Photos", RTLD_NOW);
+    Class lib = NSClassFromString(@"PHPhotoLibrary"), req = NSClassFromString(@"PHAssetCreationRequest");
+    if (!png || !lib || !req || ![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"]) { done(@"Can't save - use the patched IPA"); return; }
+    id shared = ((id (*)(id, SEL))objc_msgSend)(lib, NSSelectorFromString(@"sharedPhotoLibrary"));
+    void (^change)(void) = ^{
+        id r = ((id (*)(id, SEL))objc_msgSend)(req, NSSelectorFromString(@"creationRequestForAsset"));
+        ((void (*)(id, SEL, NSInteger, id, id))objc_msgSend)(r, NSSelectorFromString(@"addResourceWithType:data:options:"), 1, png, nil);
+    };
+    void (^after)(BOOL, NSError *) = ^(BOOL ok, NSError *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{ done(ok ? @"Saved to Photos" : @"Not saved - allow Photos access in Settings"); }); };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(shared, NSSelectorFromString(@"performChanges:completionHandler:"), change, after);
+}
+static UIImage *OEScaled(UIImage *im, int w, int h) {   // exact pixel size, no smoothing (keeps pixel art sharp)
+    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat]; f.scale = 1; f.opaque = NO;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:f] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        CGContextSetInterpolationQuality(c.CGContext, kCGInterpolationNone); [im drawInRect:CGRectMake(0, 0, w, h)]; }];
+}
+static UIImage *OEHangerIcon(void) {
+    UIImage *im = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(17, 14)] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        [p addArcWithCenter:CGPointMake(8.5, 3) radius:2 startAngle:M_PI endAngle:M_PI_2 clockwise:YES];
+        [p addLineToPoint:CGPointMake(8.5, 6.5)]; [p addLineToPoint:CGPointMake(1.5, 11)];
+        [p addQuadCurveToPoint:CGPointMake(2.2, 12.5) controlPoint:CGPointMake(0.4, 12.5)]; [p addLineToPoint:CGPointMake(14.8, 12.5)];
+        [p addQuadCurveToPoint:CGPointMake(15.5, 11) controlPoint:CGPointMake(16.6, 12.5)]; [p addLineToPoint:CGPointMake(8.5, 6.5)];
+        p.lineWidth = 1.5; p.lineCapStyle = kCGLineCapRound; p.lineJoinStyle = kCGLineJoinRound; [UIColor.blackColor setStroke]; [p stroke];
+    }];
+    return [im imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+static UIColor *OgC(int hex, CGFloat a) { return [UIColor colorWithRed:((hex >> 16) & 255) / 255.0 green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:a]; }
+static UIView *OgCard(UIView *parent, CGRect f, int c1, int c2) {
+    UIView *v = [[UIView alloc] initWithFrame:f]; v.layer.cornerRadius = 18; v.layer.cornerCurve = kCACornerCurveContinuous; v.clipsToBounds = YES;
+    v.layer.borderWidth = 1; v.layer.borderColor = OgC(0xffc861, 0.35).CGColor;
+    CAGradientLayer *g = [CAGradientLayer layer]; g.frame = v.bounds; g.startPoint = CGPointMake(0, 0); g.endPoint = CGPointMake(1, 1);
+    g.colors = @[(id)OgC(c1, 1).CGColor, (id)OgC(c2, 1).CGColor]; [v.layer addSublayer:g]; [parent addSubview:v]; return v;
+}
+static UILabel *OgLabel(UIView *p, CGRect f, NSString *t, CGFloat size, UIFontWeight w, UIColor *c, NSTextAlignment al) {
+    UILabel *l = [[UILabel alloc] initWithFrame:f]; l.text = t; l.font = [UIFont systemFontOfSize:size weight:w]; l.textColor = c; l.textAlignment = al;
+    l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; [p addSubview:l]; return l;
+}
+static OEBtn *OgButton(UIView *p, CGRect f, NSString *t, int c1, int c2, void (^act)(void)) {
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = f; b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous; b.clipsToBounds = YES;
+    CAGradientLayer *g = [CAGradientLayer layer]; g.frame = b.bounds; g.startPoint = CGPointMake(0, 0.5); g.endPoint = CGPointMake(1, 0.5);
+    g.colors = @[(id)OgC(c1, 1).CGColor, (id)OgC(c2, 1).CGColor]; [b.layer insertSublayer:g atIndex:0];
+    [b setTitle:t forState:UIControlStateNormal]; [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy]; b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.act = act; [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [p addSubview:b]; return b;
+}
+// ---- texture studio: every WT_ / shablon_ texture is Resources "oetx/<key>"; the IPA holds OETex/<key>.png + list.txt
+static NSString *TxBundle(NSString *f) { return [NSString stringWithFormat:@"%@/OETex/%@", NSBundle.mainBundle.bundlePath, f]; }
+static NSString *TxDir(void) {
+    NSString *d = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_textures"];
+    [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]; return d;
+}
+static NSString *TxMine(NSString *key) { return [TxDir() stringByAppendingPathComponent:[key stringByAppendingString:@".png"]]; }
+static NSArray *TxList(void) {   // @[name, key, w, h]
+    static NSArray *all;
+    if (!all) {
+        NSMutableArray *a = [NSMutableArray array];
+        for (NSString *l in [[NSString stringWithContentsOfFile:TxBundle(@"list.txt") encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
+            NSArray *p = [l componentsSeparatedByString:@"|"]; if (p.count == 4) [a addObject:p];
+        }
+        all = a;
+    }
+    return all;
+}
+static NSMutableDictionary *gTxOn, *gTxDone;   // key -> png bytes to apply / native object it was applied to
+static BOOL TxLoadInto(void *tex, NSData *png) {
+    void *tk = SkTexK(); if (!tk || !IL2XReady() || !tex || !png.length) return NO;
+    void *li = IL2FindMethod(tk, "LoadImage", 1), *li2 = li ? NULL : IL2FindMethod(tk, "LoadImage", 2);
+    void *bk = gIL2.class_from_name(gX.get_corlib(), "System", "Byte"), *arr = bk ? gX.array_new(bk, (unsigned long)png.length) : NULL;
+    if (!(li || li2) || !arr) return NO;
+    memcpy((char *)arr + 0x20, png.bytes, png.length);
+    BOOL nr = NO; void *a2[2] = { arr, &nr }, *a1[1] = { arr }, *exc = NULL;
+    void *r = gIL2.runtime_invoke(li ? li : li2, tex, li ? a1 : a2, &exc); unsigned char ok = 0;
+    return !exc && r && SafeRead((char *)r + 0x10, &ok, 1) && ok;
+}
+static void TxTick(void) {   // re-applies saved textures after launch or if the game reloads one
+    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < 1.0) return; last = now;
+    if (!gTxOn) {
+        gTxOn = [NSMutableDictionary dictionary]; gTxDone = [NSMutableDictionary dictionary];
+        for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:TxDir() error:nil]) {
+            NSData *d = [NSData dataWithContentsOfFile:[TxDir() stringByAppendingPathComponent:f]];
+            if (d) gTxOn[f.stringByDeletingPathExtension] = d;
+        }
+    }
+    int did = 0;
+    for (NSString *key in gTxOn) {
+        void *o = DevResLoad([@"oetx/" stringByAppendingString:key].UTF8String); void *native = NULL;
+        if (!o || !SafeRead((char *)o + 0x10, &native, 8) || !native) continue;
+        if ([gTxDone[key] unsignedLongLongValue] == (unsigned long long)native) continue;
+        if (TxLoadInto(o, gTxOn[key])) {
+            gTxDone[key] = @((unsigned long long)native);
+            int keep = 32; void *ha[1] = { &keep }; SkInv(MethodOn("UnityEngine", "UnityEngine", "Object", "set_hideFlags", 1), o, ha);
+        }
+        if (++did >= 4) break;   // a few per second, so a big set never stutters
+    }
+}
+static NSString *TxReplace(NSArray *t, UIImage *im) {
+    int w = [t[2] intValue], h = [t[3] intValue]; NSString *key = t[1];
+    int iw = (int)CGImageGetWidth(im.CGImage), ih = (int)CGImageGetHeight(im.CGImage);
+    if (iw > 0 && ih > 0 && iw <= 1024 && ih <= 1024 && iw >= w && (long)iw * h == (long)ih * w) { w = iw; h = ih; }   // same shape: keep the extra detail
+    NSData *png = UIImagePNGRepresentation(OEScaled(im, w, h)); if (!png) return @"Couldn't read that picture";
+    TxTick(); gTxOn[key] = png; [gTxDone removeObjectForKey:key]; [png writeToFile:TxMine(key) atomically:YES];
+    void *o = DevResLoad([@"oetx/" stringByAppendingString:key].UTF8String);
+    return TxLoadInto(o, png) ? [NSString stringWithFormat:@"%@ replaced (%dx%d)", t[0], w, h] : @"Saved, but the game didn't accept it yet";
+}
+static NSString *TxRestore(NSArray *t) {
+    NSString *key = t[1]; TxTick(); [gTxOn removeObjectForKey:key]; [gTxDone removeObjectForKey:key];
+    [NSFileManager.defaultManager removeItemAtPath:TxMine(key) error:nil];
+    NSData *png = [NSData dataWithContentsOfFile:TxBundle([key stringByAppendingString:@".png"])];
+    TxLoadInto(DevResLoad([@"oetx/" stringByAppendingString:key].UTF8String), png);
+    return [NSString stringWithFormat:@"%@ restored", t[0]];
+}
+
+#define NPAGES 15
 #define HDR_H 42
 #define TAB_H 46
 #define PILL_Y 7
 #define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 13, 12, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
-static const int kSlot[NPAGES] = { 0, 1, 4, 5, 7, 12, 13, 6, 9, 11, 8, 10, 3, 2 };   // page -> tab slot
+static const int kOrd[NPAGES]  = { 0, 1, 13, 14, 12, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
+static const int kSlot[NPAGES] = { 0, 1, 5, 6, 8, 13, 14, 7, 10, 12, 9, 11, 4, 2, 3 };   // page -> tab slot
 // ===== v26 Weapon Lab UI state =====
 static CAGradientLayer *gWkScan; static CAShapeLayer *gWkBr; static UIView *gWkAmmoTrack, *gWkAmmoFill; static UILabel *gWkLegend;
 static int gWkPickIdx; static UIImageView *gWkPickIV; static double gWkMul[WK_N]; static BOOL gWkHas[WK_N]; static NSString *gWkSavedSig = @"";
@@ -6768,8 +6931,8 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill", @"crown.fill"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab", @"OG Armory"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill", @"crown.fill", @"tag.fill"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab", @"OG Armory", @"Textures"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -6777,7 +6940,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
         int i = kOrd[s];
         CGFloat tw = ceil([names[i] sizeWithAttributes:@{NSFontAttributeName: tfont}].width), bw = tw + 14 + 32;
         OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, PILL_Y, bw, PILL_H); t.layer.cornerRadius = PILL_H / 2;
-        UIImage *im = (i == 11) ? OEAccessIcon() : [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        UIImage *im = (i == 14) ? OEHangerIcon() : (i == 11) ? OEAccessIcon() : [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (im) [t setImage:im forState:UIControlStateNormal];
         [t setTitle:names[i] forState:UIControlStateNormal]; t.titleLabel.font = tfont;
         t.imageEdgeInsets = UIEdgeInsetsMake(0, -3, 0, 3); t.titleEdgeInsets = UIEdgeInsetsMake(0, 3, 0, -3);
@@ -6841,6 +7004,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     [self buildLogTab];
     [self buildAccessibilityTab];   // v24 (page 11)
     [self buildOgArmory];
+    [self buildTextures];
     [self buildWeaponLab];          // v25 (page 12, its own "Weapons" tab)
     [self buildPhotonPage];
     [self applyTheme];
@@ -7850,6 +8014,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
         l.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.7; l.userInteractionEnabled = NO; [b addSubview:l];
         if (idx < 0) gSkCustomIV = iv;
         b.act = ^{
+            gSkPhoto = nil; [NSFileManager.defaultManager removeItemAtPath:SkPhotoFile() error:nil];
             SkTplSelect(idx); gSkBox = YES; gSkScanReq = YES;
             [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"oe_sk_t_box"];
             if (gVer == 656 && IL2Ready()) SkBoxTick();
@@ -7858,7 +8023,18 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
         [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
         [sv addSubview:b]; [gSkTplTiles addObject:@[b, @(idx), l]];
     }
-    _cy[10] = y + 2 * h + gap + 10; sv.contentSize = CGSizeMake(_cw, _cy[10] + 8);
+    y += 2 * h + gap + 10;
+    void (^apply)(void) = ^{
+        gSkBox = YES; gSkBoxDirty = YES; gSkScanReq = YES; [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"oe_sk_t_box"];
+        if (gVer == 656 && IL2Ready()) SkBoxTick(); SkRefreshAll(); };
+    CGFloat bw = (_cw - gap * 2) / 3;
+    OgButton(sv, CGRectMake(0, y, bw, 44), @"UPLOAD 512x512", 0x6d28d9, 0xdb2777, ^{
+        if (!OEPickPhoto(me, ^(UIImage *im) {
+            gSkPhoto = OEScaled(im, 512, 512); [UIImagePNGRepresentation(gSkPhoto) writeToFile:SkPhotoFile() atomically:YES]; apply(); [me setInfo:@"Your sky picture is on"]; })) [me setInfo:@"Photo picker needs iOS 14 or newer"]; });
+    OgButton(sv, CGRectMake(bw + gap, y, bw, 44), @"SAVE SKY", 0x0f766e, 0x1f9d55, ^{ OESavePhoto(SkImage(512, 512), ^(NSString *m) { [me setInfo:m]; }); });
+    OgButton(sv, CGRectMake(2 * (bw + gap), y, bw, 44), @"REMOVE UPLOAD", 0x7f1d1d, 0xdc2626, ^{
+        gSkPhoto = nil; [NSFileManager.defaultManager removeItemAtPath:SkPhotoFile() error:nil]; apply(); [me setInfo:@"Upload removed"]; });
+    _cy[10] = y + 54; sv.contentSize = CGSizeMake(_cw, _cy[10] + 8);
 }
 - (void)skyRefreshTiles {
     if (!gSkTiles) return;
@@ -7878,6 +8054,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 }
 - (void)buildSkyPanel {
     __unsafe_unretained OEPanel *me = self;
+    gSkPhoto = [UIImage imageWithContentsOfFile:SkPhotoFile()];
     gSkTpl = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_sk_tpl"] - 1; if (gSkTpl >= SK_NT) gSkTpl = -1;
     NSString *(^st)(NSString *, BOOL, NSString *) = ^NSString *(NSString *n, BOOL on, NSString *extra) {
         if (gVer != 656) return [n stringByAppendingString:@": 6.5.6 only"];
@@ -8204,103 +8381,132 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 - (void)tpPOI:(int)i { [self setInfo:POITeleport(i)]; }
 
 // ---------- OG ARMORY (page 13): every 4.4.1 weapon option in one place ----------
-static UIColor *OgC(int hex, CGFloat a) { return [UIColor colorWithRed:((hex >> 16) & 255) / 255.0 green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:a]; }
-static UIView *OgCard(UIView *parent, CGRect f, int c1, int c2) {
-    UIView *v = [[UIView alloc] initWithFrame:f]; v.layer.cornerRadius = 18; v.layer.cornerCurve = kCACornerCurveContinuous; v.clipsToBounds = YES;
-    v.layer.borderWidth = 1; v.layer.borderColor = OgC(0xffc861, 0.35).CGColor;
-    CAGradientLayer *g = [CAGradientLayer layer]; g.frame = v.bounds; g.startPoint = CGPointMake(0, 0); g.endPoint = CGPointMake(1, 1);
-    g.colors = @[(id)OgC(c1, 1).CGColor, (id)OgC(c2, 1).CGColor]; [v.layer addSublayer:g]; [parent addSubview:v]; return v;
-}
-static UILabel *OgLabel(UIView *p, CGRect f, NSString *t, CGFloat size, UIFontWeight w, UIColor *c, NSTextAlignment al) {
-    UILabel *l = [[UILabel alloc] initWithFrame:f]; l.text = t; l.font = [UIFont systemFontOfSize:size weight:w]; l.textColor = c; l.textAlignment = al;
-    l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; [p addSubview:l]; return l;
-}
-static OEBtn *OgButton(UIView *p, CGRect f, NSString *t, int c1, int c2, void (^act)(void)) {
-    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = f; b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous; b.clipsToBounds = YES;
-    CAGradientLayer *g = [CAGradientLayer layer]; g.frame = b.bounds; g.startPoint = CGPointMake(0, 0.5); g.endPoint = CGPointMake(1, 0.5);
-    g.colors = @[(id)OgC(c1, 1).CGColor, (id)OgC(c2, 1).CGColor]; [b.layer insertSublayer:g atIndex:0];
-    [b setTitle:t forState:UIControlStateNormal]; [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy]; b.titleLabel.adjustsFontSizeToFitWidth = YES;
-    b.act = act; [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [p addSubview:b]; return b;
-}
-- (void)buildOgArmory {
+- (void)buildOgArmory {   // views are made once; updates only change text, pictures and colours
     __unsafe_unretained OEPanel *me = self; OgLoad();
-    UIScrollView *sv = _scrolls[13]; CGFloat W = _cw, y = _cy[13];
-    UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, y, W, 10)]; [sv addSubview:root];
-    static BOOL onlyOg; static NSString *sig; static NSString *heldId; sig = nil;
-    __unsafe_unretained UIView *r = root; __unsafe_unretained UIScrollView *scroll = sv;
-    void (^draw)(void) = ^{
-        for (UIView *v in [r.subviews copy]) [v removeFromSuperview];
-        CGFloat cy = 0;
-        // banner
-        UIView *hero = OgCard(r, CGRectMake(0, cy, W, 104), 0x2a0f4a, 0x8a3b12);
-        OgLabel(hero, CGRectMake(16, 12, W - 32, 34), @"OG ARMORY", 28, UIFontWeightBlack, OgC(0xffd27a, 1), NSTextAlignmentLeft);
-        OgLabel(hero, CGRectMake(16, 46, W - 32, 16), @"4.4.1 models \u2022 textures \u2022 AG \u2022 ASG", 11, UIFontWeightSemibold, OgC(0xffffff, 0.75), NSTextAlignmentLeft);
-        NSString *st = gOgAll ? (gOgOff.count ? [NSString stringWithFormat:@"ALL OG  (%lu kept normal)", (unsigned long)gOgOff.count] : @"ALL WEAPONS OG") : (gOgIds.count ? [NSString stringWithFormat:@"%lu OG WEAPON%@", (unsigned long)gOgIds.count, gOgIds.count == 1 ? @"" : @"S"] : @"STOCK ARSENAL");
-        UILabel *pill = OgLabel(hero, CGRectMake(16, 70, W - 32, 24), st, 12, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentCenter);
-        pill.backgroundColor = (gOgAll || gOgIds.count) ? OgC(0x1f9d55, 0.85) : OgC(0x000000, 0.4); pill.layer.cornerRadius = 12; pill.clipsToBounds = YES;
-        CAGradientLayer *sh = [CAGradientLayer layer]; sh.frame = CGRectMake(-90, 0, 90, 104); sh.startPoint = CGPointMake(0, 0.5); sh.endPoint = CGPointMake(1, 0.5);
-        sh.colors = @[(id)OgC(0xffffff, 0).CGColor, (id)OgC(0xffffff, 0.16).CGColor, (id)OgC(0xffffff, 0).CGColor]; [hero.layer addSublayer:sh];
-        CABasicAnimation *an = [CABasicAnimation animationWithKeyPath:@"position.x"]; an.fromValue = @(-45); an.toValue = @(W + 45); an.duration = 2.8; an.repeatCount = HUGE_VALF; [sh addAnimation:an forKey:@"sh"];
-        cy += 112;
-        // held weapon: current vs OG
+    UIScrollView *sv = _scrolls[13]; CGFloat W = _cw, y = _cy[13], half = (W - 8) / 2;
+    static int page; static BOOL onlyOg; static NSString *heldId, *sig; static void (^draw)(void); page = 0; sig = nil;
+    UIView *hero = OgCard(sv, CGRectMake(0, y, W, 78), 0x2a0f4a, 0x8a3b12);
+    OgLabel(hero, CGRectMake(16, 8, W - 32, 30), @"OG ARMORY", 26, UIFontWeightBlack, OgC(0xffd27a, 1), NSTextAlignmentLeft);
+    UILabel *stat = OgLabel(hero, CGRectMake(16, 44, W - 32, 24), @"", 12, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentLeft); y += 86;
+    UIView *cmp = OgCard(sv, CGRectMake(0, y, W, 150), 0x12131c, 0x1d2033);
+    UILabel *nm = OgLabel(cmp, CGRectMake(12, 6, W - 24, 22), @"", 15, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentCenter);
+    CGFloat side = MIN((W - 60) / 2, 96); NSMutableArray *frames = [NSMutableArray array];
+    for (int k = 0; k < 2; k++) {
+        CGFloat x = k ? W - 12 - side : 12;
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(x, 32, side, side)]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.layer.cornerRadius = 14; [cmp addSubview:iv]; [frames addObject:iv];
+        OgLabel(cmp, CGRectMake(x, 32 + side, side, 16), k ? @"OG 4.4.1" : @"CURRENT", 10, UIFontWeightHeavy, OgC(0xffc861, 1), NSTextAlignmentCenter);
+    }
+    OgLabel(cmp, CGRectMake(12 + side, 32, W - 24 - 2 * side, side), @"\u279C", 26, UIFontWeightBold, OgC(0xffc861, 0.8), NSTextAlignmentCenter); y += 158;
+    void (^changed)(void) = ^{ gOgForce = YES; sig = nil; OgTick(); };
+    OEBtn *one = OgButton(sv, CGRectMake(0, y, W, 46), @"", 0xd9822b, 0xb8336a, ^{ if (!heldId) return; OgSet(heldId, !OgWanted(heldId)); changed(); }); y += 54;
+    OgButton(sv, CGRectMake(0, y, half, 46), @"\u2605 ALL WEAPONS OG", 0x6d28d9, 0xdb2777, ^{ OgSetAll(); changed(); [me setInfo:@"All weapons are now OG"]; });
+    OgButton(sv, CGRectMake(half + 8, y, half, 46), @"\u21BA RESET ALL", 0x7f1d1d, 0xdc2626, ^{ OgResetAll(); changed(); [me setInfo:@"All weapons back to normal"]; }); y += 54;
+    OEBtn *hud = OgButton(sv, CGRectMake(0, y, W, 36), @"", 0x0f766e, 0x1f9d55, ^{ gOgNoHud = !gOgNoHud; OgSave(); changed(); }); y += 44;
+    OEBtn *flt = OgButton(sv, CGRectMake(0, y, W, 34), @"", 0xb45309, 0xd9822b, ^{ onlyOg = !onlyOg; page = 0; changed(); }); y += 42;
+    int cols = 4, per = 16; CGFloat cw = (W - (cols - 1) * 6) / cols, ch = cw + 16;
+    NSMutableArray *tiles = [NSMutableArray array], *shown = [NSMutableArray array];
+    for (int n = 0; n < per; n++) {
+        OEBtn *t = OgButton(sv, CGRectMake((n % cols) * (cw + 6), y + (n / cols) * (ch + 6), cw, ch), @"", 0x14151f, 0x1d2033, ^{
+            if (n < (int)shown.count) { NSString *wid = @(kWkIco[[shown[n] intValue]].wid); OgSet(wid, !OgWanted(wid)); changed(); } });
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(4, 2, cw - 8, cw - 8)]; iv.contentMode = UIViewContentModeScaleAspectFit; [t addSubview:iv];
+        UILabel *l = OgLabel(t, CGRectMake(3, ch - 18, cw - 6, 15), @"", 8.5, UIFontWeightBold, UIColor.whiteColor, NSTextAlignmentCenter);
+        [tiles addObject:@[t, iv, l]];
+    }
+    y += 4 * (ch + 6);
+    OgButton(sv, CGRectMake(0, y, 70, 36), @"\u25C0", 0x2b2e3f, 0x3a3f55, ^{ if (page > 0) { page--; sig = nil; OgTick(); } });
+    OgButton(sv, CGRectMake(W - 70, y, 70, 36), @"\u25B6", 0x2b2e3f, 0x3a3f55, ^{ page++; sig = nil; OgTick(); });
+    UILabel *pg = OgLabel(sv, CGRectMake(78, y, W - 156, 36), @"", 12, UIFontWeightHeavy, OgC(0x999999, 1), NSTextAlignmentCenter);
+    _cy[13] = y + 80; sv.contentSize = CGSizeMake(W, _cy[13]);
+    draw = [^{
+        stat.text = gOgAll ? @"ALL WEAPONS OG" : (gOgIds.count ? [NSString stringWithFormat:@"%lu OG WEAPONS", (unsigned long)gOgIds.count] : @"STOCK ARSENAL");
         int ix = -1; for (int i = 0; heldId && i < WK_NICO; i++) if ([heldId isEqualToString:@(kWkIco[i].wid)]) { ix = i; break; }
         BOOL isOg = heldId && OgWanted(heldId);
-        UIView *cmp = OgCard(r, CGRectMake(0, cy, W, 174), 0x12131c, 0x1d2033);
-        OgLabel(cmp, CGRectMake(12, 8, W - 24, 22), ix >= 0 ? @(kWkIco[ix].name) : (heldId ?: @"Hold a weapon in a match"), 15, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentCenter);
-        CGFloat side = MIN((W - 60) / 2, 112);
+        nm.text = ix >= 0 ? @(kWkIco[ix].name) : (heldId ?: @"Hold a weapon in a match");
         for (int k = 0; k < 2; k++) {
-            CGFloat x = k ? W - 12 - side : 12; BOOL lit = heldId && (isOg == (k == 1));
-            UIView *fr = [[UIView alloc] initWithFrame:CGRectMake(x, 36, side, side)]; fr.layer.cornerRadius = 14; fr.backgroundColor = OgC(0xffffff, lit ? 0.10 : 0.03);
-            fr.layer.borderWidth = lit ? 2 : 1; fr.layer.borderColor = (lit ? OgC(0xffc861, 1) : OgC(0xffffff, 0.12)).CGColor;
-            fr.layer.shadowColor = OgC(0xffc861, 1).CGColor; fr.layer.shadowOpacity = lit ? 0.8 : 0; fr.layer.shadowRadius = 8; fr.layer.shadowOffset = CGSizeZero; [cmp addSubview:fr];
-            UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(fr.bounds, 6, 6)]; iv.contentMode = UIViewContentModeScaleAspectFit; [fr addSubview:iv];
-            iv.image = ix >= 0 ? (k ? OgPicture(kWkIco[ix].wid) : WkIcoImage(ix)) : [UIImage systemImageNamed:@"scope"]; iv.tintColor = OgC(0xffffff, 0.3);
-            OgLabel(cmp, CGRectMake(x, 40 + side, side, 16), k ? @"OG 4.4.1" : @"CURRENT", 10, UIFontWeightHeavy, lit ? OgC(0xffc861, 1) : OgC(0xffffff, 0.45), NSTextAlignmentCenter);
+            UIImageView *iv = frames[k]; iv.image = ix >= 0 ? (k ? OgPicture(kWkIco[ix].wid) : WkIcoImage(ix)) : nil;
+            BOOL lit = heldId && isOg == (k == 1); iv.layer.borderWidth = lit ? 2 : 1; iv.layer.borderColor = (lit ? OgC(0xffc861, 1) : OgC(0xffffff, 0.12)).CGColor;
         }
-        OgLabel(cmp, CGRectMake(12 + side, 36, W - 24 - 2 * side, side), @"\u279C", 26, UIFontWeightBold, OgC(0xffc861, 0.8), NSTextAlignmentCenter);
-        cy += 182;
-        OgButton(r, CGRectMake(0, cy, W, 48), !heldId ? @"EQUIP A WEAPON FIRST" : (isOg ? @"REVERT THIS WEAPON" : @"MAKE THIS WEAPON OG"), isOg ? 0x3a3f55 : 0xd9822b, isOg ? 0x555b75 : 0xb8336a, ^{
-            if (!heldId) return; OgSet(heldId, !OgWanted(heldId)); sig = nil; OgTick(); });
-        cy += 56;
-        CGFloat half = (W - 8) / 2;
-        OgButton(r, CGRectMake(0, cy, half, 48), @"\u2605 ALL WEAPONS OG", 0x6d28d9, 0xdb2777, ^{ OgSetAll(); sig = nil; OgTick(); [me setInfo:@"All weapons are now OG"]; });
-        OgButton(r, CGRectMake(half + 8, cy, half, 48), @"\u21BA RESET ALL", 0x7f1d1d, 0xdc2626, ^{ OgResetAll(); sig = nil; OgTick(); [me setInfo:@"All weapons back to normal"]; });
-        cy += 56;
-        OgButton(r, CGRectMake(0, cy, W, 38), gOgNoHud ? @"IN-GAME AG / ASG ICONS:  OFF" : @"IN-GAME AG / ASG ICONS:  ON", gOgNoHud ? 0x2b2e3f : 0x0f766e, gOgNoHud ? 0x2b2e3f : 0x1f9d55, ^{
-            gOgNoHud = !gOgNoHud; OgSave(); sig = nil; OgTick(); });
-        cy += 48;
-        // collection
-        OgButton(r, CGRectMake(0, cy, half, 34), @"ALL GUNS", onlyOg ? 0x2b2e3f : 0xb45309, onlyOg ? 0x2b2e3f : 0xd9822b, ^{ onlyOg = NO; sig = nil; OgTick(); });
-        OgButton(r, CGRectMake(half + 8, cy, half, 34), @"MY OG GUNS", onlyOg ? 0xb45309 : 0x2b2e3f, onlyOg ? 0xd9822b : 0x2b2e3f, ^{ onlyOg = YES; sig = nil; OgTick(); });
-        cy += 42;
-        int cols = 4, n = 0; CGFloat cw = (W - (cols - 1) * 6) / cols, ch = cw + 16;
-        for (int i = 0; i < WK_NICO; i++) {
-            NSString *wid = @(kWkIco[i].wid); BOOL on = OgWanted(wid); if (onlyOg && !on) continue;
-            UIImage *im = OgPicture(kWkIco[i].wid); if (!im) continue;
-            CGRect f = CGRectMake((n % cols) * (cw + 6), cy + (n / cols) * (ch + 6), cw, ch); n++;
-            OEBtn *t = OgButton(r, f, @"", on ? 0x3b2a12 : 0x14151f, on ? 0x6b3f10 : 0x1d2033, ^{ OgSet(wid, !OgWanted(wid)); sig = nil; OgTick(); });
-            t.layer.borderWidth = on ? 2 : 1; t.layer.borderColor = (on ? OgC(0xffc861, 1) : OgC(0xffffff, 0.10)).CGColor;
-            UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(4, 2, cw - 8, cw - 8)]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.image = im; [t addSubview:iv];
-            OgLabel(t, CGRectMake(3, ch - 18, cw - 6, 15), @(kWkIco[i].name), 8.5, UIFontWeightBold, on ? OgC(0xffd27a, 1) : OgC(0xffffff, 0.65), NSTextAlignmentCenter);
-            if (on) OgLabel(t, CGRectMake(cw - 18, 2, 16, 16), @"\u2713", 12, UIFontWeightBlack, OgC(0x4ade80, 1), NSTextAlignmentCenter);
+        [one setTitle:!heldId ? @"EQUIP A WEAPON FIRST" : (isOg ? @"REVERT THIS WEAPON" : @"MAKE THIS WEAPON OG") forState:UIControlStateNormal];
+        [hud setTitle:gOgNoHud ? @"IN-GAME AG / ASG ICONS: OFF" : @"IN-GAME AG / ASG ICONS: ON" forState:UIControlStateNormal];
+        [flt setTitle:onlyOg ? @"SHOWING: MY OG GUNS" : @"SHOWING: ALL GUNS" forState:UIControlStateNormal];
+        NSMutableArray *list = [NSMutableArray array];
+        for (int i = 0; i < WK_NICO; i++) if (OgPicture(kWkIco[i].wid) && (!onlyOg || OgWanted(@(kWkIco[i].wid)))) [list addObject:@(i)];
+        int pages = MAX(1, ((int)list.count + per - 1) / per); page = MIN(MAX(page, 0), pages - 1);
+        pg.text = [NSString stringWithFormat:@"PAGE %d / %d", page + 1, pages]; [shown removeAllObjects];
+        for (int n = 0; n < per; n++) {
+            OEBtn *t = tiles[n][0]; int at = page * per + n; t.hidden = at >= (int)list.count; if (t.hidden) continue;
+            int i = [list[at] intValue]; [shown addObject:@(i)]; BOOL on = OgWanted(@(kWkIco[i].wid));
+            ((UIImageView *)tiles[n][1]).image = OgPicture(kWkIco[i].wid); ((UILabel *)tiles[n][2]).text = @(kWkIco[i].name);
+            t.layer.borderWidth = on ? 3 : 1; t.layer.borderColor = (on ? OgC(0xffc861, 1) : OgC(0xffffff, 0.10)).CGColor;
         }
-        if (n) cy += ((n + cols - 1) / cols) * (ch + 6);
-        else { OgLabel(r, CGRectMake(0, cy, W, 40), @"No OG guns yet - tap one in ALL GUNS", 12, UIFontWeightSemibold, OgC(0x888888, 1), NSTextAlignmentCenter); cy += 44; }
-        CGRect rf = r.frame; rf.size.height = cy; r.frame = rf;
-        scroll.contentSize = CGSizeMake(W, rf.origin.y + cy + 48);
-    };
-    void (^redraw)(void) = [draw copy];
+    } copy];
     gOgOnTick = ^{
-        if (me->_page != 13 || !me.superview) return;
-        void *w = MyPlayer() ? HeldWeaponCached() : NULL;
-        heldId = (w && UAlive(w)) ? OgIdFor(w) : nil;
-        NSString *now = [NSString stringWithFormat:@"%@|%d|%d|%lu|%lu|%d", heldId, gOgAll, gOgNoHud, (unsigned long)gOgIds.count, (unsigned long)gOgOff.count, onlyOg];
-        if (![now isEqualToString:sig]) { sig = now; redraw(); }
+        if (me->_page != 13 || !me.superview || me.hidden) return;
+        void *w = MyPlayer() ? HeldWeaponCached() : NULL; static void *lastW; static NSString *lastId;
+        if (w && UAlive(w)) { if (w != lastW || !lastId) { lastW = w; lastId = OgIdFor(w); } heldId = lastId; } else heldId = nil;
+        NSString *now = [NSString stringWithFormat:@"%@|%d|%d|%lu|%lu|%d|%d", heldId, gOgAll, gOgNoHud, (unsigned long)gOgIds.count, (unsigned long)gOgOff.count, onlyOg, page];
+        if (![now isEqualToString:sig]) { sig = now; draw(); }
     };
-    redraw();
+    draw();
 }
-// ---------- v21.1: section headers, saved settings, page reveal ----------
+// ---------- TEXTURES (page 14) ----------
+- (void)buildTextures {
+    __unsafe_unretained OEPanel *me = self; UIScrollView *sv = _scrolls[14]; CGFloat W = _cw, y = _cy[14], half = (W - 8) / 2;
+    static int kind, page, sel; static void (^draw)(void); kind = 0; page = 0; sel = -1;
+    UIView *hero = OgCard(sv, CGRectMake(0, y, W, 62), 0x0b3b3a, 0x1e2a5a);
+    OgLabel(hero, CGRectMake(16, 8, W - 32, 26), @"TEXTURE STUDIO", 22, UIFontWeightBlack, OgC(0x7ef0d0, 1), NSTextAlignmentLeft);
+    UILabel *cnt = OgLabel(hero, CGRectMake(16, 36, W - 32, 18), @"", 11, UIFontWeightSemibold, OgC(0xffffff, 0.75), NSTextAlignmentLeft); y += 70;
+    OEBtn *kw = OgButton(sv, CGRectMake(0, y, half, 34), @"WEAPONS (WT_)", 0xb45309, 0xd9822b, ^{ kind = 0; page = 0; sel = -1; draw(); });
+    OEBtn *ks = OgButton(sv, CGRectMake(half + 8, y, half, 34), @"SKINS (shablon_)", 0x6d28d9, 0xdb2777, ^{ kind = 1; page = 0; sel = -1; draw(); }); y += 42;
+    // detail card
+    UIView *det = OgCard(sv, CGRectMake(0, y, W, 270), 0x12131c, 0x1d2033);
+    UILabel *nm = OgLabel(det, CGRectMake(10, 6, W - 20, 20), @"", 14, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentCenter);
+    UIImageView *big = [[UIImageView alloc] initWithFrame:CGRectMake((W - 150) / 2, 30, 150, 150)]; big.contentMode = UIViewContentModeScaleAspectFit; big.layer.magnificationFilter = kCAFilterNearest; big.backgroundColor = OgC(0xffffff, 0.08); [det addSubview:big];
+    NSArray *(^cur)(void) = ^NSArray *{ return sel >= 0 && sel < (int)TxList().count ? TxList()[sel] : nil; };
+    UIImage *(^pic)(NSArray *) = ^UIImage *(NSArray *t) {
+        return [UIImage imageWithContentsOfFile:TxMine(t[1])] ?: [UIImage imageWithContentsOfFile:TxBundle([t[1] stringByAppendingString:@".png"])]; };
+    CGFloat bh = (W - 28) / 2;
+    OgButton(det, CGRectMake(10, 188, bh, 34), @"COPY", 0x2b2e3f, 0x3a3f55, ^{ NSArray *t = cur(); if (!t) return;
+        NSData *d = UIImagePNGRepresentation(pic(t)); if (d) [UIPasteboard.generalPasteboard setData:d forPasteboardType:@"public.png"]; [me setInfo:@"Atlas copied"]; });
+    OgButton(det, CGRectMake(18 + bh, 188, bh, 34), @"SAVE TO PHOTOS", 0x0f766e, 0x1f9d55, ^{ NSArray *t = cur(); if (t) OESavePhoto(pic(t), ^(NSString *m) { [me setInfo:m]; }); });
+    OgButton(det, CGRectMake(10, 228, bh, 34), @"REPLACE...", 0x6d28d9, 0xdb2777, ^{ NSArray *t = cur(); if (!t) return;
+        if (!OEPickPhoto(me, ^(UIImage *im) { [me setInfo:TxReplace(t, im)]; draw(); })) [me setInfo:@"Photo picker needs iOS 14 or newer"]; });
+    OgButton(det, CGRectMake(18 + bh, 228, bh, 34), @"RESTORE ORIGINAL", 0x7f1d1d, 0xdc2626, ^{ NSArray *t = cur(); if (t) { [me setInfo:TxRestore(t)]; draw(); } });
+    y += 278;
+    int cols = 4, per = 16; CGFloat cw = (W - (cols - 1) * 6) / cols, ch = cw + 14;
+    NSMutableArray *tiles = [NSMutableArray array], *shown = [NSMutableArray array];
+    for (int n = 0; n < per; n++) {
+        OEBtn *t = OgButton(sv, CGRectMake((n % cols) * (cw + 6), y + (n / cols) * (ch + 6), cw, ch), @"", 0x14151f, 0x1d2033, ^{
+            if (n < (int)shown.count) { sel = [shown[n] intValue]; draw(); } });
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(5, 4, cw - 10, cw - 10)]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.layer.magnificationFilter = kCAFilterNearest; [t addSubview:iv];
+        UILabel *l = OgLabel(t, CGRectMake(3, ch - 16, cw - 6, 13), @"", 8.5, UIFontWeightBold, UIColor.whiteColor, NSTextAlignmentCenter);
+        [tiles addObject:@[t, iv, l]];
+    }
+    y += 4 * (ch + 6);
+    OgButton(sv, CGRectMake(0, y, 70, 36), @"\u25C0", 0x2b2e3f, 0x3a3f55, ^{ if (page > 0) { page--; draw(); } });
+    OgButton(sv, CGRectMake(W - 70, y, 70, 36), @"\u25B6", 0x2b2e3f, 0x3a3f55, ^{ page++; draw(); });
+    UILabel *pg = OgLabel(sv, CGRectMake(78, y, W - 156, 36), @"", 12, UIFontWeightHeavy, OgC(0x999999, 1), NSTextAlignmentCenter);
+    _cy[14] = y + 80; sv.contentSize = CGSizeMake(W, _cy[14]);
+    draw = [^{
+        NSString *pre = kind ? @"shablon_" : @"WT_"; NSMutableArray *list = [NSMutableArray array]; NSArray *all = TxList();
+        for (int i = 0; i < (int)all.count; i++) if ([all[i][0] hasPrefix:pre]) [list addObject:@(i)];
+        kw.alpha = kind ? 0.45 : 1; ks.alpha = kind ? 1 : 0.45;
+        cnt.text = [NSString stringWithFormat:@"%lu atlases \u2022 tap one to view, copy, save or replace", (unsigned long)list.count];
+        if (sel < 0 && list.count) sel = [list[0] intValue];
+        NSArray *s = cur(); nm.text = s ? [NSString stringWithFormat:@"%@  (%@x%@)", s[0], s[2], s[3]] : @"Install the patched IPA to see textures"; big.image = s ? pic(s) : nil;
+        int pages = MAX(1, ((int)list.count + per - 1) / per); page = MIN(MAX(page, 0), pages - 1);
+        pg.text = [NSString stringWithFormat:@"PAGE %d / %d", page + 1, pages]; [shown removeAllObjects];
+        for (int n = 0; n < per; n++) {
+            OEBtn *t = tiles[n][0]; int at = page * per + n; t.hidden = at >= (int)list.count; if (t.hidden) continue;
+            int i = [list[at] intValue]; [shown addObject:@(i)]; NSArray *e = TxList()[i];
+            ((UIImageView *)tiles[n][1]).image = pic(e);
+            ((UILabel *)tiles[n][2]).text = [e[0] substringFromIndex:pre.length];
+            BOOL mine = [NSFileManager.defaultManager fileExistsAtPath:TxMine(e[1])];
+            t.layer.borderWidth = i == sel ? 3 : (mine ? 2 : 1); t.layer.borderColor = (i == sel ? OgC(0x7ef0d0, 1) : (mine ? OgC(0xdb2777, 1) : OgC(0xffffff, 0.10))).CGColor;
+        }
+    } copy];
+    draw();
+}
 - (void)header:(NSString *)t pg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg] + (_cy[pg] > 12 ? 8 : 0);
     NSAttributedString *as = [[NSAttributedString alloc] initWithString:t attributes:@{ NSKernAttributeName: @1.5, NSFontAttributeName: [UIFont systemFontOfSize:10.5 weight:UIFontWeightHeavy] }];

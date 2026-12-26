@@ -1,4 +1,4 @@
-// v27.5: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v27.6: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.5): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v27.6): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -3253,19 +3253,20 @@ static NSString *DevRewardDiag(void) {
 }
 
 // kind idx 0..NDK-1 = a bonus type, -1 = everything a dying player leaves (the game's own GenerateBonusesForKillingPlayer)
-static NSString *DevDropIdx(int idx, int count) {
+static int gDropItems;
+static NSString *DevDropBatch(int idx, int from, int n, int total) {
+    gDropItems = 0;
     if (gVer != 656 || !IL2Ready()) return @"Dev Panel needs the 6.5.6 build";
     void *p = MyPlayer(); void *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
     void *bm = DevBonusMgr(); if (!bm) return @"bonuseManager not found - is a match/map loaded? (Dev diagnostics)";
-    count = MIN(MAX(count, 1), 50);
     int ev = 0; NSString *mem = nil;
     if (idx >= 0 && !DevKindValue(idx, &ev, &mem)) {
         if (idx == DK_STAR || idx == DK_XP) return DevReward(idx == DK_STAR ? 1 : 0);   // not a pickup type in this game: use the reward methods
         return [NSString stringWithFormat:@"The game's bonus list has no '%s' entry - Dev diagnostics shows the real member names", kDK[idx].label];
     }
     V3 base = GetPos(pt); int items = 0, ran = 0; NSString *why = nil;
-    for (int i = 0; i < count; i++) {
-        V3 pos = DevSpiral(base, i, count);
+    for (int i = from; i < from + n; i++) {
+        V3 pos = DevSpiral(base, i, total);
         if (idx < 0) {
             NSSet *b = DevBonusItems(); NSData *pd = [NSData dataWithBytes:&pos length:sizeof pos];
             if (!DevCall(bm, "GenerateBonusesForKillingPlayer", 2, @[pd, @NO], &why)) break;
@@ -3273,10 +3274,29 @@ static NSString *DevDropIdx(int idx, int count) {
         } else items += DevTryMethods(bm, ev, pos, &why, &ran);
     }
     const char *lab = idx < 0 ? "everything" : kDK[idx].label;
+    gDropItems = items;
     if (items) return [NSString stringWithFormat:@"Dropped %d x %s at your feet (%@%@)", items, lab, idx < 0 ? @"death drop" : [NSString stringWithFormat:@"%s%s", gDevGoodName ?: "?", gDevGoodLocal ? " - LOCAL, other players cannot see it" : " - network method"], mem ? [@", enum " stringByAppendingString:mem] : @""];
     if ((idx == DK_STAR || idx == DK_XP)) return DevReward(idx == DK_STAR ? 1 : 0);   // no pickup appeared: give it directly instead
     if (ran) return [NSString stringWithFormat:@"Game accepted the %s call %d time(s) but no pickup object appeared (applied instantly, or the map's cap for it is full) - Dev diagnostics", lab, ran];
     return [NSString stringWithFormat:@"Drop failed: %@", why ?: @"unknown"];
+}
+// Big amounts are spread over many frames (at most 3 per step, ~3 ms budget, 20 steps a second) so the game never stalls.
+static NSTimer *gDropTimer;
+static NSString *DevDropIdx(int idx, int count) {
+    count = MIN(MAX(count, 1), 250);
+    [gDropTimer invalidate]; gDropTimer = nil;
+    NSString *first = DevDropBatch(idx, 0, 1, count);
+    if (count == 1 || !gDropItems) return first;
+    __block int next = 1, empty = 0;
+    gDropTimer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        for (int k = 0; k < 3 && next < count; k++) {
+            DevDropBatch(idx, next++, 1, count); empty = gDropItems ? 0 : empty + 1;
+            if (CFAbsoluteTimeGetCurrent() - t0 > 0.003) break;
+        }
+        if (next >= count || empty >= 6) { [t invalidate]; if (gDropTimer == t) gDropTimer = nil; }
+    }];
+    return [NSString stringWithFormat:@"Dropping %d smoothly...", count];
 }
 
 // ---- NPC pool list ----
@@ -3522,7 +3542,7 @@ static NSString *DevNetSpawn(const char *path, int count) {
 static NSString *DevNetNext(void) {
     if (!gNetFound.count) { NSString *r = DevNetScan(); if (!gNetFound.count) return [@"Nothing to spawn. " stringByAppendingString:r]; }
     NSString *path = gNetFound[gNetNext % gNetFound.count]; gNetNext++;
-    return DevNetSpawn(path.UTF8String, gDevCount);
+    return DevNetSpawn(path.UTF8String, MIN(gDevCount, 50));
 }
 // ===== v22.13 FOLDER SCAN: real Resources.LoadAll instead of guessed names =====
 // Resources.LoadAll(folder, typeof(GameObject)) returns every GameObject Unity actually has in that Resources
@@ -3551,7 +3571,7 @@ static NSString *DevFolderScan(const char *folder) {
 static NSString *DevFolderNext(void) {
     if (!gFolderFound.count) return @"Run a folder scan above first (nothing found yet, or that folder has no networked objects)";
     NSArray *e = gFolderFound[gFolderNext % gFolderFound.count]; gFolderNext++;
-    return DevNetSpawn([e[1] UTF8String], gDevCount);
+    return DevNetSpawn([e[1] UTF8String], MIN(gDevCount, 50));
 }
 
 // ===== v22.10 VEHICLES =====
@@ -4667,7 +4687,7 @@ static void DevTick(void) {   // 0.1 s tick from Enforce: "keep dropping" toggle
     if (!gDevRepeat || gDevLastIdx == -99 || gVer != 656) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gDevAt < 1.0) return; gDevAt = now;
     if (!MyPlayer()) return;
-    DevDropIdx(gDevLastIdx, gDevCount);
+    if (!gDropTimer) DevDropIdx(gDevLastIdx, gDevCount);
 }
 
 // ===== v22.16 NPC SKINS (from your mobtypes/ and enemies/ folder scans - real names, not guessed) =====
@@ -6780,9 +6800,23 @@ static void TxTick(void) {   // re-applies saved textures after launch or if the
         if (++did >= 4) break;   // a few per second, so a big set never stutters
     }
 }
+// a modern square (64x64 layout) skin -> the game's 64x32 layout: outer layers flattened onto the body, extra bottom half dropped
+static UIImage *TxSkin(UIImage *im) {
+    CGImageRef full = OEScaled(im, 64, 64).CGImage;
+    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat]; f.scale = 1; f.opaque = NO;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(64, 32) format:f] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        CGContextSetInterpolationQuality(c.CGContext, kCGInterpolationNone);
+        static const int m[5][6] = { { 0, 0, 64, 32, 0, 0 }, { 32, 0, 32, 16, 0, 0 }, { 16, 32, 24, 16, 16, 16 }, { 40, 32, 16, 16, 40, 16 }, { 0, 32, 16, 16, 0, 16 } };
+        for (int i = 0; i < 5; i++) {
+            CGImageRef part = CGImageCreateWithImageInRect(full, CGRectMake(m[i][0], m[i][1], m[i][2], m[i][3])); if (!part) continue;
+            [[UIImage imageWithCGImage:part] drawInRect:CGRectMake(m[i][4], m[i][5], m[i][2], m[i][3])]; CGImageRelease(part);
+        }
+    }];
+}
 static NSString *TxReplace(NSArray *t, UIImage *im) {
     int w = [t[2] intValue], h = [t[3] intValue]; NSString *key = t[1];
     int iw = (int)CGImageGetWidth(im.CGImage), ih = (int)CGImageGetHeight(im.CGImage);
+    if ([t[0] hasPrefix:@"shablon_"] && iw == ih && iw >= 64) { im = TxSkin(im); iw = 64; ih = 32; }
     if (iw > 0 && ih > 0 && iw <= 1024 && ih <= 1024 && iw >= w && (long)iw * h == (long)ih * w) { w = iw; h = ih; }   // same shape: keep the extra detail
     NSData *png = UIImagePNGRepresentation(OEScaled(im, w, h)); if (!png) return @"Couldn't read that picture";
     TxTick(); gTxOn[key] = png; [gTxDone removeObjectForKey:key]; [png writeToFile:TxMine(key) atomically:YES];
@@ -6799,11 +6833,11 @@ static NSString *TxRestore(NSArray *t) {
 
 #define NPAGES 15
 #define HDR_H 42
-#define TAB_H 46
+#define TAB_H 84
 #define PILL_Y 7
-#define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 13, 14, 12, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
-static const int kSlot[NPAGES] = { 0, 1, 5, 6, 8, 13, 14, 7, 10, 12, 9, 11, 4, 2, 3 };   // page -> tab slot
+#define PILL_H 38
+static const int kOrd[NPAGES]  = { 0, 1, 2, 12, 13, 14, 9, 10, 3, 4, 8, 11, 7, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
+static const int kSlot[NPAGES] = { 0, 1, 2, 8, 9, 13, 14, 12, 10, 6, 7, 11, 3, 4, 5 };   // page -> tab slot
 // ===== v26 Weapon Lab UI state =====
 static CAGradientLayer *gWkScan; static CAShapeLayer *gWkBr; static UIView *gWkAmmoTrack, *gWkAmmoFill; static UILabel *gWkLegend;
 static int gWkPickIdx; static UIImageView *gWkPickIV; static double gWkMul[WK_N]; static BOOL gWkHas[WK_N]; static NSString *gWkSavedSig = @"";
@@ -6854,7 +6888,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     NSMutableArray *_scrolls, *_tracks, *_thumbs, *_tabs, *_boxes, *_texts, *_checks, *_sliders, *_stepBtns, *_colRows, *_hRows, *_hTf, *_typed, *_mRows, *_logLabels, *_themeChecks;
     UIView *_side, *_title; UILabel *_ttl, *_hud, *_editInfo; UIButton *_closeBtn; UITextField *_nameTf, *_hexTf, *_crossHexTf, *_startTf, *_endTf; UILabel *_preview; BOOL _soft; OEBtn *_noSpreadB, *_superB; CADisplayLink *_dl; int _frames; CFTimeInterval _last;
     // v21
-    OEScroll *_pager, *_tabStrip; UIView *_ind; UILabel *_brand; CGFloat _pw, _tx[NPAGES], _tw[NPAGES];
+    OEScroll *_pager, *_tabStrip; UIView *_ind; UILabel *_brand; CGFloat _pw, _tx[NPAGES], _tw[NPAGES], _ty[NPAGES];
     // v21.1
     NSMutableArray *_heads, *_lines, *_pending, *_pendingS; NSMutableDictionary *_pt, *_ps; BOOL _saveQueued;
     UIView *_dot; CAGradientLayer *_sheen, *_glow;
@@ -6933,22 +6967,20 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     _ind = pill; [_tabStrip addSubview:_ind];
     NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill", @"crown.fill", @"tag.fill"];
     NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab", @"OG Armory", @"Textures"];
-    UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-    CGFloat tx = 10; OEBtn *byPage[NPAGES];
+    OEBtn *byPage[NPAGES]; CGFloat bw = (W - 8) / 8;
     for (int s = 0; s < NPAGES; s++) {
-        int i = kOrd[s];
-        CGFloat tw = ceil([names[i] sizeWithAttributes:@{NSFontAttributeName: tfont}].width), bw = tw + 14 + 32;
-        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, PILL_Y, bw, PILL_H); t.layer.cornerRadius = PILL_H / 2;
+        int i = kOrd[s]; CGFloat tx = 4 + (s % 8) * bw + (s >= 8 ? bw / 2 : 0), ty = 3 + (s / 8) * (PILL_H + 2);
+        OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, ty, bw, PILL_H); t.layer.cornerRadius = 11;
         UIImage *im = (i == 14) ? OEHangerIcon() : (i == 11) ? OEAccessIcon() : [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        if (im) [t setImage:im forState:UIControlStateNormal];
-        [t setTitle:names[i] forState:UIControlStateNormal]; t.titleLabel.font = tfont;
-        t.imageEdgeInsets = UIEdgeInsetsMake(0, -3, 0, 3); t.titleEdgeInsets = UIEdgeInsetsMake(0, 3, 0, -3);
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(2, 4, bw - 4, 18)]; iv.contentMode = UIViewContentModeCenter; iv.image = im; iv.tag = 1; [t addSubview:iv];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(1, 23, bw - 2, 12)]; l.text = names[i]; l.tag = 2; l.textAlignment = NSTextAlignmentCenter;
+        l.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightBold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; [t addSubview:l];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
-        [_tabStrip addSubview:t]; byPage[i] = t; _tx[s] = tx; _tw[s] = bw; tx += bw + 4;
+        [_tabStrip addSubview:t]; byPage[i] = t; _tx[s] = tx; _tw[s] = bw; _ty[s] = ty;
     }
     for (int i = 0; i < NPAGES; i++) [_tabs addObject:byPage[i]];
-    _tabStrip.contentSize = CGSizeMake(tx + 6, th);
+    _tabStrip.contentSize = CGSizeMake(W, th); _tabStrip.alwaysBounceHorizontal = NO;
     // ---- pages: horizontally paged, each page scrolls vertically; soft fade at top/bottom edges ----
     UIView *clip = [[UIView alloc] initWithFrame:CGRectMake(0, hh + th, W, ch)]; [self addSubview:clip];
     CAGradientLayer *mk = [CAGradientLayer layer]; mk.frame = clip.bounds;
@@ -6966,34 +6998,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     // v24: General + Vehicles are built by their own tab builders (tile grids)
     [self buildGeneralTab];
     [self buildVehiclesTab];
-    // ==== Edit tab (pg:2) ====
-    {
-        UIScrollView *sv = _scrolls[2];
-        _editInfo = [[UILabel alloc] initWithFrame:CGRectMake(4, _cy[2], _cw - 4, 32)]; _editInfo.numberOfLines = 2;
-        _editInfo.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium]; _editInfo.text = @"No object selected";
-        [sv addSubview:_editInfo]; [_texts addObject:_editInfo]; _cy[2] += 38; sv.contentSize = CGSizeMake(_cw, _cy[2] + 8);
-    }
-    [self gbtn:@"Select" pg:2 col:0 span:2 act:^{ [me startPick]; }];
-    [self gbtn:@"Undo" pg:2 col:2 span:1 act:^{ [me undo]; }];
-    [self gbtn:@"Duplicate" pg:2 col:3 span:1 act:^{ [me dup]; }]; [self endRow:2];
-    [self gbtn:@"X-" pg:2 col:0 span:1 act:^{ [me move:0 d:-1]; }]; [self gbtn:@"X+" pg:2 col:1 span:1 act:^{ [me move:0 d:1]; }];
-    [self gbtn:@"Y-" pg:2 col:2 span:1 act:^{ [me move:1 d:-1]; }]; [self gbtn:@"Y+" pg:2 col:3 span:1 act:^{ [me move:1 d:1]; }]; [self endRow:2];
-    [self gbtn:@"Z-" pg:2 col:0 span:1 act:^{ [me move:2 d:-1]; }]; [self gbtn:@"Z+" pg:2 col:1 span:1 act:^{ [me move:2 d:1]; }];
-    [self gbtn:@"Size -" pg:2 col:2 span:1 act:^{ [me scale:0.9f]; }]; [self gbtn:@"Size +" pg:2 col:3 span:1 act:^{ [me scale:1.1f]; }]; [self endRow:2];
-    [self gbtn:@"Rot X-" pg:2 col:0 span:1 act:^{ [me rot:0 d:-1]; }]; [self gbtn:@"Rot X+" pg:2 col:1 span:1 act:^{ [me rot:0 d:1]; }];
-    [self gbtn:@"Rot Y-" pg:2 col:2 span:1 act:^{ [me rot:1 d:-1]; }]; [self gbtn:@"Rot Y+" pg:2 col:3 span:1 act:^{ [me rot:1 d:1]; }]; [self endRow:2];
-    [self gbtn:@"Rot Z-" pg:2 col:0 span:1 act:^{ [me rot:2 d:-1]; }]; [self gbtn:@"Rot Z+" pg:2 col:1 span:1 act:^{ [me rot:2 d:1]; }];
-    [self gbtn:@"Step x2" pg:2 col:2 span:1 act:^{ [me setStep:me->_step * 2]; }]; [self gbtn:@"Step /2" pg:2 col:3 span:1 act:^{ [me setStep:me->_step / 2]; }]; [self endRow:2];
-    [self gbtn:@"Hide" pg:2 col:0 span:1 act:^{ [me hide]; }]; [self gbtn:@"Unhide" pg:2 col:1 span:1 act:^{ [me unhide]; }];
-    [self gbtn:@"Delete" pg:2 col:2 span:1 act:^{ [me del]; }];
-    [self gbtn:@"Col on/off" pg:2 col:3 span:1 act:^{
-        ICALL(f, "UnityEngine.Collider::set_enabled");
-        if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn);
-            [me setInfo:(gColOn ? @"Collider ON (collides again)" : @"Collider OFF (you can walk through it)")]; }
-        else [me setInfo:@"Select an object first"];
-    }]; [self endRow:2];
-    [self gbtn:@"Tp to enemy" pg:2 col:0 span:2 act:^{ [me tpEnemy]; }];
-    [self gbtn:@"Tp to selected" pg:2 col:2 span:2 act:^{ [me tpSel]; }]; [self endRow:2];
+    [self buildEditStudio];
     [self teleportSectionPg:2];   // v20.2: players in this match + POI teleports
     [self buildVoxelTab];
     [self buildEmotesTab];
@@ -7512,8 +7517,8 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 - (void)buildDevPanel {
     __unsafe_unretained OEPanel *me = self;
     [self header:@"DROPS AT YOUR FEET" pg:9];
-    [self gauge:@"Amount per tap (x items)" pg:9 min:1.f max:25.f def:1.f tmax:50.f log:NO act:^(float v) {
-        gDevCount = MIN(MAX((int)lroundf(v), 1), 50); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d, spread around you", gDevCount]]; }];
+    [self gauge:@"Amount per tap (x items)" pg:9 min:1.f max:250.f def:1.f tmax:250.f log:NO act:^(float v) {
+        gDevCount = MIN(MAX((int)lroundf(v), 1), 250); [me setInfo:[NSString stringWithFormat:@"Each tap drops %d, spread around you", gDevCount]]; }];
     static const char *dkIcon[NDK] = { "dollarsign.circle.fill", "heart.fill", "capsule.fill", "airplane", "star.fill", "sparkles", "bolt.fill", "shield.fill", "hand.thumbsup.fill", "gift.fill" };
     [self gridBegin:9 cols:3 h:64];
     for (int i = 0; i < NDK; i++) {
@@ -8380,6 +8385,64 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 }
 - (void)tpPOI:(int)i { [self setInfo:POITeleport(i)]; }
 
+// ---------- EDIT STUDIO (page 2): a jump bar that stays on top + one card per job; hold a step button to repeat ----------
+- (void)oeHold:(UILongPressGestureRecognizer *)g {
+    static NSTimer *timer;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        OEBtn *b = (OEBtn *)g.view; void (^a)(void) = b.act; [timer invalidate];
+        timer = [NSTimer scheduledTimerWithTimeInterval:0.11 repeats:YES block:^(NSTimer *t) { a(); }];
+    } else if (g.state != UIGestureRecognizerStateChanged) { [timer invalidate]; timer = nil; }
+}
+- (void)buildEditStudio {
+    __unsafe_unretained OEPanel *me = self; UIScrollView *sv = _scrolls[2]; CGFloat W = _cw, y = 46;
+    UIView *info = OgCard(sv, CGRectMake(0, y, W, 46), 0x0f172a, 0x1e3a5f);
+    _editInfo = [[UILabel alloc] initWithFrame:CGRectMake(12, 4, W - 24, 38)]; _editInfo.numberOfLines = 2; _editInfo.textColor = UIColor.whiteColor;
+    _editInfo.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; _editInfo.text = @"No object selected"; [info addSubview:_editInfo]; y += 54;
+    void (^hold)(OEBtn *) = ^(OEBtn *b) {
+        UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:me action:@selector(oeHold:)]; g.minimumPressDuration = 0.3; [b addGestureRecognizer:g]; };
+    OgButton(sv, CGRectMake(0, y, W / 2 - 4, 50), @"\u25CE SELECT OBJECT", 0x2563eb, 0x7c3aed, ^{ [me startPick]; });
+    OgButton(sv, CGRectMake(W / 2 + 4, y, W / 4 - 6, 50), @"\u21A9 UNDO", 0x334155, 0x475569, ^{ [me undo]; });
+    OgButton(sv, CGRectMake(W * 0.75 + 2, y, W / 4 - 2, 50), @"\u29C9 COPY", 0x334155, 0x475569, ^{ [me dup]; }); y += 58;
+    CGFloat marks[5]; static const int axis[3] = { 0xdc2626, 0x16a34a, 0x2563eb }; static const char *nm = "XYZ";
+    for (int card = 0; card < 2; card++) {   // 0 = move, 1 = rotate
+        marks[card] = y;
+        UIView *c = OgCard(sv, CGRectMake(0, y, W, 172), 0x12131c, 0x1d2033);
+        OgLabel(c, CGRectMake(12, 6, W - 130, 26), card ? @"ROTATE" : @"MOVE", 14, UIFontWeightBlack, OgC(0xffd27a, 1), NSTextAlignmentLeft);
+        if (!card) {
+            OgButton(c, CGRectMake(W - 112, 6, 50, 26), @"Step \u00F72", 0x334155, 0x475569, ^{ [me setStep:me->_step / 2]; });
+            OgButton(c, CGRectMake(W - 58, 6, 50, 26), @"Step \u00D72", 0x334155, 0x475569, ^{ [me setStep:me->_step * 2]; });
+        }
+        for (int a = 0; a < 3; a++) for (int d = 0; d < 2; d++) {
+            NSString *t = [NSString stringWithFormat:@"%c %@", nm[a], d ? @"+" : @"\u2212"];
+            hold(OgButton(c, CGRectMake(8 + d * ((W - 24) / 2 + 8), 38 + a * 44, (W - 24) / 2, 38), t, axis[a], 0x1f2937, ^{
+                if (card) [me rot:a d:d ? 1 : -1]; else [me move:a d:d ? 1 : -1]; }));
+        }
+        y += 180;
+    }
+    marks[2] = y;
+    UIView *sz = OgCard(sv, CGRectMake(0, y, W, 84), 0x12131c, 0x1d2033);
+    OgLabel(sz, CGRectMake(12, 6, W - 24, 22), @"SIZE", 14, UIFontWeightBlack, OgC(0xffd27a, 1), NSTextAlignmentLeft);
+    hold(OgButton(sz, CGRectMake(8, 34, (W - 24) / 2, 42), @"SHRINK \u2212", 0x9333ea, 0x1f2937, ^{ [me scale:0.9f]; }));
+    hold(OgButton(sz, CGRectMake(16 + (W - 24) / 2, 34, (W - 24) / 2, 42), @"GROW +", 0xd97706, 0x1f2937, ^{ [me scale:1.1f]; })); y += 92;
+    marks[3] = y; CGFloat h2 = (W - 8) / 2;
+    OgButton(sv, CGRectMake(0, y, h2, 44), @"HIDE", 0x334155, 0x475569, ^{ [me hide]; });
+    OgButton(sv, CGRectMake(h2 + 8, y, h2, 44), @"UNHIDE", 0x0f766e, 0x1f9d55, ^{ [me unhide]; }); y += 50;
+    OgButton(sv, CGRectMake(0, y, h2, 44), @"DELETE", 0x7f1d1d, 0xdc2626, ^{ [me del]; });
+    OgButton(sv, CGRectMake(h2 + 8, y, h2, 44), @"COLLISION ON / OFF", 0x334155, 0x475569, ^{
+        ICALL(f, "UnityEngine.Collider::set_enabled");
+        if (f && gCollider) { gColOn = !gColOn; ((void (*)(void *, BOOL))f)(gCollider, gColOn); [me setInfo:(gColOn ? @"Collider ON (collides again)" : @"Collider OFF (you can walk through it)")]; }
+        else [me setInfo:@"Select an object first"]; }); y += 50;
+    OgButton(sv, CGRectMake(0, y, h2, 44), @"TP TO ENEMY", 0xb45309, 0xd9822b, ^{ [me tpEnemy]; });
+    OgButton(sv, CGRectMake(h2 + 8, y, h2, 44), @"TP TO SELECTED", 0x2563eb, 0x0ea5e9, ^{ [me tpSel]; }); y += 56;
+    marks[4] = y; _cy[2] = y; sv.contentSize = CGSizeMake(W, y);
+    UIView *bar = OgCard(sv, CGRectMake(0, 0, W, 40), 0x2a0f4a, 0x12131c); bar.tag = 7702;
+    NSArray *tabs = @[@"MOVE", @"ROTATE", @"SIZE", @"OBJECT", @"PLAYERS"]; CGFloat bw = (W - 8) / 5;
+    for (int i = 0; i < 5; i++) {
+        CGFloat to = marks[i] - 44;
+        OgButton(bar, CGRectMake(4 + i * bw + 2, 5, bw - 4, 30), tabs[i], 0x3b2a55, 0x4c2f6b, ^{
+            [sv setContentOffset:CGPointMake(0, MIN(to, MAX(0, sv.contentSize.height - sv.bounds.size.height))) animated:YES]; });
+    }
+}
 // ---------- OG ARMORY (page 13): every 4.4.1 weapon option in one place ----------
 - (void)buildOgArmory {   // views are made once; updates only change text, pictures and colours
     __unsafe_unretained OEPanel *me = self; OgLoad();
@@ -8490,6 +8553,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     draw = [^{
         NSString *pre = kind ? @"shablon_" : @"WT_"; NSMutableArray *list = [NSMutableArray array]; NSArray *all = TxList();
         for (int i = 0; i < (int)all.count; i++) if ([all[i][0] hasPrefix:pre]) [list addObject:@(i)];
+        [list sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { return [(NSString *)all[a.intValue][0] compare:all[b.intValue][0] options:NSNumericSearch]; }];
         kw.alpha = kind ? 0.45 : 1; ks.alpha = kind ? 1 : 0.45;
         cnt.text = [NSString stringWithFormat:@"%lu atlases \u2022 tap one to view, copy, save or replace", (unsigned long)list.count];
         if (sel < 0 && list.count) sel = [list[0] intValue];
@@ -8666,7 +8730,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     for (int i = 0; i < NPAGES; i++) {
         OEBtn *t = _tabs[i]; BOOL on = (i == _page);
         UIColor *c = on ? ContrastOn(ac) : cTxt();
-        t.tintColor = c; [t setTitleColor:c forState:UIControlStateNormal];
+        t.tintColor = c; [t viewWithTag:1].tintColor = c; ((UILabel *)[t viewWithTag:2]).textColor = c;
     }
 }
 - (void)revealTabX:(CGFloat)x w:(CGFloat)w animated:(BOOL)an {
@@ -8677,12 +8741,12 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 - (void)placeIndicatorForOffset:(CGFloat)x {
     CGFloat f = MIN(MAX(x / _pw, 0), NPAGES - 1), a = floor(f), t = f - a; int s0 = (int)a, s1 = MIN(s0 + 1, NPAGES - 1);
     CGFloat ix = _tx[s0] + (_tx[s1] - _tx[s0]) * t, iw = _tw[s0] + (_tw[s1] - _tw[s0]) * t;
-    _ind.frame = CGRectMake(ix, PILL_Y, iw, PILL_H);
-    [self revealTabX:ix w:iw animated:NO];
+    _ind.frame = CGRectMake(ix, _ty[s0] + (_ty[s1] - _ty[s0]) * t, iw, PILL_H);
 }
 - (void)updBar:(int)i {}   // v21: native scroll indicators are used instead of custom scrollbars
 - (void)scrollViewDidScroll:(UIScrollView *)sv {
     if (sv == _pager && (_pager.isTracking || _pager.isDecelerating)) [self placeIndicatorForOffset:sv.contentOffset.x];
+    if (sv == _scrolls[2]) { UIView *bar = [sv viewWithTag:7702]; CGRect f = bar.frame; f.origin.y = MAX(0, sv.contentOffset.y); bar.frame = f; [sv bringSubviewToFront:bar]; }
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
     if (sv != _pager) return;
@@ -8695,7 +8759,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 }
 - (void)showPage:(int)pg {
     [self endEditing:YES]; _page = pg; [self styleTabs];
-    int slot = kSlot[pg]; CGPoint off = CGPointMake(slot * _pw, 0); CGRect ir = CGRectMake(_tx[slot], PILL_Y, _tw[slot], PILL_H);
+    int slot = kSlot[pg]; CGPoint off = CGPointMake(slot * _pw, 0); CGRect ir = CGRectMake(_tx[slot], _ty[slot], _tw[slot], PILL_H);
     if (!self.superview) { _pager.contentOffset = off; _ind.frame = ir; [self revealTabX:_tx[slot] w:_tw[slot] animated:NO]; }
     else {
         [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.2

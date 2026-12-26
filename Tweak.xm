@@ -1,4 +1,4 @@
-// v27.6: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v27.7: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.6): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v27.7): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -4185,11 +4185,11 @@ static void OgSprites(void *w, NSString *wid) {
         if (![have containsObject:k]) { gOgLearned[wid] = [have arrayByAddingObject:k]; OgSave(); }
     }
 }
-static void OgIcons(void); static void TxTick(void);   // defined after the texture helpers
+static void OgIcons(void); static void TxTick(void); static void HwTick(void);   // defined after the texture helpers
 static BOOL gOgForce;   // set after a button press: apply on the next tick without waiting
 static void OgTick(void) {   // 0.1 s, from Enforce. Heavy work only when the gun changes or every 0.4 s
     if (gVer != 656 || !IL2Ready()) return;
-    OgLoad(); TxTick();
+    OgLoad(); TxTick(); HwTick();
     if (gOgOnTick) gOgOnTick();
     if (gOgAll || gOgIds.count) gOgTouched = YES;
     if (!gOgTouched) return;
@@ -6823,6 +6823,72 @@ static NSString *TxReplace(NSArray *t, UIImage *im) {
     void *o = DevResLoad([@"oetx/" stringByAppendingString:key].UTF8String);
     return TxLoadInto(o, png) ? [NSString stringWithFormat:@"%@ replaced (%dx%d)", t[0], w, h] : @"Saved, but the game didn't accept it yet";
 }
+// ---- Halloween texture pack by DevilHackZ: swaps the loaded textures in place, and swaps the originals back when off.
+// <app>/OEHalloween: list.txt (name|w|h|n), h<n>.png = pack, v<n>.png = original.
+static int gHwOn = -1, gHwCount; static BOOL gHwBusy;
+static NSMutableDictionary *gHwDone;   // texture instance id -> list number
+static __weak UILabel *gHwLabel;
+static NSString *HwFlag(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_halloween_on"]; }
+static void HwLoad(void) {
+    if (gHwOn >= 0) return;
+    gHwOn = [NSFileManager.defaultManager fileExistsAtPath:HwFlag()]; gHwDone = [NSMutableDictionary dictionary];
+}
+static NSDictionary *HwList(void) {   // "name|w|h" -> n
+    static NSMutableDictionary *m;
+    if (!m) {
+        m = [NSMutableDictionary dictionary];
+        NSString *p = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"OEHalloween/list.txt"];
+        for (NSString *l in [[NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
+            NSArray *c = [l componentsSeparatedByString:@"|"];
+            if (c.count == 4) m[[NSString stringWithFormat:@"%@|%@|%@", c[0], c[1], c[2]]] = c[3];
+        }
+    }
+    return m;
+}
+static void HwSet(BOOL on) {
+    HwLoad(); gHwOn = on; gHwBusy = YES;
+    if (on) [NSFileManager.defaultManager createFileAtPath:HwFlag() contents:nil attributes:nil];
+    else [NSFileManager.defaultManager removeItemAtPath:HwFlag() error:nil];
+}
+static int HwInt(void *m, void *o) { void *b = m ? Inv(m, o, NULL) : NULL; int v = 0; if (b) SafeRead((char *)b + 0x10, &v, 4); return v; }
+// called every 0.1 s: a pass every 2 s when idle; while switching, about 12 ms of work per pass so the game keeps moving
+static void HwTick(void) {
+    HwLoad();
+    if (!gHwOn && !gHwDone.count) { gHwBusy = NO; return; }
+    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < (gHwBusy ? 0.08 : 2.0)) return; last = now;
+    void *tk = SkTexK(), *ty = TypeObj("UnityEngine", "UnityEngine", "Texture2D");
+    void *find = MethodOn("UnityEngine", "UnityEngine", "Resources", "FindObjectsOfTypeAll", 1); if (!tk || !ty || !find || !HwList().count) return;
+    void *args[1] = { ty }; void *arr = Inv(find, NULL, args); long long n = 0;
+    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0 || n > 60000) return;
+    void *gid = MethodOn("UnityEngine", "UnityEngine", "Object", "GetInstanceID", 0), *gn = MethodOn("UnityEngine", "UnityEngine", "Object", "get_name", 0);
+    void *gw = MethodOn("UnityEngine", "UnityEngine", "Texture", "get_width", 0), *gh = MethodOn("UnityEngine", "UnityEngine", "Texture", "get_height", 0);
+    if (!gid || !gn || !gw || !gh) return;
+    static NSMutableSet *other; if (!other) other = [NSMutableSet set];   // textures the pack doesn't touch
+    BOOL more = NO;
+    for (long long i = 0; i < n; i++) {
+        void *t = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &t, 8) || !t) continue;
+        NSNumber *iid = @(HwInt(gid, t)), *have = gHwDone[iid];
+        if ((gHwOn && have) || (!gHwOn && !have) || [other containsObject:iid]) continue;
+        NSString *num = have.stringValue;
+        if (!num) {
+            void *ns = Inv(gn, t, NULL); NSString *name = ns ? ReadMStr(ns) : nil;
+            num = HwList()[[NSString stringWithFormat:@"%@|%d|%d", name, HwInt(gw, t), HwInt(gh, t)]];
+            if (!num) { [other addObject:iid]; continue; }
+        }
+        if (CFAbsoluteTimeGetCurrent() - now > 0.012) { more = YES; break; }
+        @autoreleasepool {
+            NSData *png = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/OEHalloween/%@%@.png", NSBundle.mainBundle.bundlePath, gHwOn ? @"h" : @"v", num]];
+            if (TxLoadInto(t, png)) { if (gHwOn) gHwDone[iid] = @(num.intValue); else [gHwDone removeObjectForKey:iid]; gHwCount++; }
+            else { [other addObject:iid]; [gHwDone removeObjectForKey:iid]; }
+        }
+    }
+    if (!more && gHwBusy) {
+        gHwBusy = NO;
+        if (!gHwOn) { [gHwDone removeAllObjects]; [other removeAllObjects]; [gTxDone removeAllObjects]; }   // your own replacements come back
+    }
+    gHwBusy = gHwBusy || more;
+    gHwLabel.text = gHwBusy ? [NSString stringWithFormat:@"Switching textures... %d done", gHwCount] : (gHwOn ? [NSString stringWithFormat:@"ON - %lu textures swapped", (unsigned long)gHwDone.count] : @"OFF - original textures");
+}
 static NSString *TxRestore(NSArray *t) {
     NSString *key = t[1]; TxTick(); [gTxOn removeObjectForKey:key]; [gTxDone removeObjectForKey:key];
     [NSFileManager.defaultManager removeItemAtPath:TxMine(key) error:nil];
@@ -8549,6 +8615,16 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     OgButton(sv, CGRectMake(0, y, 70, 36), @"\u25C0", 0x2b2e3f, 0x3a3f55, ^{ if (page > 0) { page--; draw(); } });
     OgButton(sv, CGRectMake(W - 70, y, 70, 36), @"\u25B6", 0x2b2e3f, 0x3a3f55, ^{ page++; draw(); });
     UILabel *pg = OgLabel(sv, CGRectMake(78, y, W - 156, 36), @"", 12, UIFontWeightHeavy, OgC(0x999999, 1), NSTextAlignmentCenter);
+    y += 46;
+    UIView *hw = OgCard(sv, CGRectMake(0, y, W, 118), 0x431407, 0x2a0f4a);
+    OgLabel(hw, CGRectMake(14, 6, W - 28, 24), @"\U0001F383 HALLOWEEN TEXTURE PACK", 15, UIFontWeightBlack, OgC(0xffa94d, 1), NSTextAlignmentLeft);
+    OgLabel(hw, CGRectMake(14, 30, W - 28, 16), @"Made by DevilHackZ", 11, UIFontWeightBold, OgC(0xffffff, 0.85), NSTextAlignmentLeft);
+    UILabel *st = OgLabel(hw, CGRectMake(14, 48, W - 28, 16), @"", 10, UIFontWeightSemibold, OgC(0xffffff, 0.65), NSTextAlignmentLeft); gHwLabel = st; HwLoad();
+    st.text = gHwOn ? @"ON" : @"OFF - original textures";
+    OgButton(hw, CGRectMake(12, 72, (W - 32) / 2, 36), @"TURN ON", 0xd97706, 0xea580c, ^{
+        if (!HwList().count) { [me setInfo:@"Install the v6 IPA first"]; return; } HwSet(YES); st.text = @"Switching textures..."; });
+    OgButton(hw, CGRectMake(20 + (W - 32) / 2, 72, (W - 32) / 2, 36), @"TURN OFF", 0x334155, 0x475569, ^{ HwSet(NO); st.text = @"Switching textures..."; });
+    y += 90;
     _cy[14] = y + 80; sv.contentSize = CGSizeMake(W, _cy[14]);
     draw = [^{
         NSString *pre = kind ? @"shablon_" : @"WT_"; NSMutableArray *list = [NSMutableArray array]; NSArray *all = TxList();

@@ -1,4 +1,4 @@
-// v27.7: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v27.8: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.7): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v27.8): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -4189,7 +4189,7 @@ static void OgIcons(void); static void TxTick(void); static void HwTick(void);  
 static BOOL gOgForce;   // set after a button press: apply on the next tick without waiting
 static void OgTick(void) {   // 0.1 s, from Enforce. Heavy work only when the gun changes or every 0.4 s
     if (gVer != 656 || !IL2Ready()) return;
-    OgLoad(); TxTick(); HwTick();
+    OgLoad(); TxTick();
     if (gOgOnTick) gOgOnTick();
     if (gOgAll || gOgIds.count) gOgTouched = YES;
     if (!gOgTouched) return;
@@ -5380,6 +5380,7 @@ static void SkyTick(void) {   // called every 0.1 s from Enforce
 // Every display frame (from the CADisplayLink in OEOpener): colour / density / ambient through the direct icalls + the game's own script fields. Waits for SkyTick to
 // have noticed a scene change first, so the new scene's own values are captured before we overwrite them.
 static void SkFrameTick(void) {
+    HwTick();   // texture packs
     if (!gSkApplied || gVer != 656) return;
     void *cam = MainCam(); if (!cam || cam != gSkCam) return;
     if (gSkApplied & 1) {
@@ -6823,71 +6824,105 @@ static NSString *TxReplace(NSArray *t, UIImage *im) {
     void *o = DevResLoad([@"oetx/" stringByAppendingString:key].UTF8String);
     return TxLoadInto(o, png) ? [NSString stringWithFormat:@"%@ replaced (%dx%d)", t[0], w, h] : @"Saved, but the game didn't accept it yet";
 }
-// ---- Halloween texture pack by DevilHackZ: swaps the loaded textures in place, and swaps the originals back when off.
-// <app>/OEHalloween: list.txt (name|w|h|n), h<n>.png = pack, v<n>.png = original.
-static int gHwOn = -1, gHwCount; static BOOL gHwBusy;
-static NSMutableDictionary *gHwDone;   // texture instance id -> list number
+// ---- community texture packs: Halloween (DevilHackZ), World War II Tribute and Futuristic (Deadpool)
+// <app>/OEPacks/<pack>/list.txt (name|w|h|n) + <n>.png; OEPacks/v/<n>.png = originals. One pack at a time.
+// Loaded textures are swapped in place: everything at once on a switch or a new map, a light check once a second otherwise.
+static int gHwPack = -1, gHwUrgent; static BOOL gHwSkyDue;
+static NSMutableDictionary *gHwNum, *gHwCur;   // texture instance id -> picture number / pack now shown
 static __weak UILabel *gHwLabel;
-static NSString *HwFlag(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_halloween_on"]; }
+static NSString *const kHwDir[4] = { @"v", @"halloween", @"ww2", @"future" };
+static NSString *HwPath(NSString *f) { return [NSString stringWithFormat:@"%@/OEPacks/%@", NSBundle.mainBundle.bundlePath, f]; }
+static NSString *HwFlag(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_texture_pack"]; }
 static void HwLoad(void) {
-    if (gHwOn >= 0) return;
-    gHwOn = [NSFileManager.defaultManager fileExistsAtPath:HwFlag()]; gHwDone = [NSMutableDictionary dictionary];
+    if (gHwPack >= 0) return;
+    gHwPack = [[NSString stringWithContentsOfFile:HwFlag() encoding:NSUTF8StringEncoding error:nil] intValue];
+    if (gHwPack < 0 || gHwPack > 3) gHwPack = 0;
+    gHwNum = [NSMutableDictionary dictionary]; gHwCur = [NSMutableDictionary dictionary];
+    if (gHwPack) { gHwUrgent = 8; gHwSkyDue = YES; }
 }
-static NSDictionary *HwList(void) {   // "name|w|h" -> n
-    static NSMutableDictionary *m;
-    if (!m) {
-        m = [NSMutableDictionary dictionary];
-        NSString *p = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"OEHalloween/list.txt"];
-        for (NSString *l in [[NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
-            NSArray *c = [l componentsSeparatedByString:@"|"];
-            if (c.count == 4) m[[NSString stringWithFormat:@"%@|%@|%@", c[0], c[1], c[2]]] = c[3];
+static NSDictionary *HwList(int pack) {   // "name|w|h" -> n
+    static NSDictionary *c[4];
+    if (pack < 1 || pack > 3) return nil;
+    if (!c[pack]) {
+        NSMutableDictionary *m = [NSMutableDictionary dictionary];
+        for (NSString *l in [[NSString stringWithContentsOfFile:HwPath([kHwDir[pack] stringByAppendingString:@"/list.txt"]) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
+            NSArray *p = [l componentsSeparatedByString:@"|"];
+            if (p.count == 4) m[[NSString stringWithFormat:@"%@|%@|%@", p[0], p[1], p[2]]] = @([p[3] intValue]);
         }
+        c[pack] = m;
     }
-    return m;
+    return c[pack];
 }
-static void HwSet(BOOL on) {
-    HwLoad(); gHwOn = on; gHwBusy = YES;
-    if (on) [NSFileManager.defaultManager createFileAtPath:HwFlag() contents:nil attributes:nil];
-    else [NSFileManager.defaultManager removeItemAtPath:HwFlag() error:nil];
+static BOOL HwHas(int pack, int num) {
+    static NSMutableSet *s[4];
+    if (pack < 1 || pack > 3) return NO;
+    if (!s[pack]) s[pack] = [NSMutableSet setWithArray:HwList(pack).allValues];
+    return [s[pack] containsObject:@(num)];
+}
+static void HwSet(int pack) {
+    HwLoad(); gHwPack = pack; gHwUrgent = 8; gHwSkyDue = YES;
+    [[NSString stringWithFormat:@"%d", pack] writeToFile:HwFlag() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+// the sky goes through the Sky tab's engine so it shows on every map; off = your own Sky tab settings again
+static void HwSky(void) {
+    int num = [HwList(gHwPack)[@"skybox|512|512"] intValue];
+    if (num) { gSkPhoto = [UIImage imageWithContentsOfFile:HwPath([NSString stringWithFormat:@"%@/%d.png", kHwDir[gHwPack], num])]; gSkBox = YES; }
+    else {
+        gSkPhoto = [UIImage imageWithContentsOfFile:SkPhotoFile()];
+        gSkBox = gHwPack ? NO : [NSUserDefaults.standardUserDefaults boolForKey:@"oe_sk_t_box"];   // a pack without a day sky: show the map's own (swapped) skies
+    }
+    gSkBoxDirty = YES; gSkScanReq = YES; SkBoxTick();
 }
 static int HwInt(void *m, void *o) { void *b = m ? Inv(m, o, NULL) : NULL; int v = 0; if (b) SafeRead((char *)b + 0x10, &v, 4); return v; }
-// called every 0.1 s: a pass every 2 s when idle; while switching, about 12 ms of work per pass so the game keeps moving
-static void HwTick(void) {
-    HwLoad();
-    if (!gHwOn && !gHwDone.count) { gHwBusy = NO; return; }
-    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < (gHwBusy ? 0.08 : 2.0)) return; last = now;
+static void HwPass(double budget) {
     void *tk = SkTexK(), *ty = TypeObj("UnityEngine", "UnityEngine", "Texture2D");
-    void *find = MethodOn("UnityEngine", "UnityEngine", "Resources", "FindObjectsOfTypeAll", 1); if (!tk || !ty || !find || !HwList().count) return;
+    void *find = MethodOn("UnityEngine", "UnityEngine", "Resources", "FindObjectsOfTypeAll", 1); if (!tk || !ty || !find) return;
     void *args[1] = { ty }; void *arr = Inv(find, NULL, args); long long n = 0;
     if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0 || n > 60000) return;
     void *gid = MethodOn("UnityEngine", "UnityEngine", "Object", "GetInstanceID", 0), *gn = MethodOn("UnityEngine", "UnityEngine", "Object", "get_name", 0);
     void *gw = MethodOn("UnityEngine", "UnityEngine", "Texture", "get_width", 0), *gh = MethodOn("UnityEngine", "UnityEngine", "Texture", "get_height", 0);
     if (!gid || !gn || !gw || !gh) return;
-    static NSMutableSet *other; if (!other) other = [NSMutableSet set];   // textures the pack doesn't touch
-    BOOL more = NO;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     for (long long i = 0; i < n; i++) {
         void *t = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &t, 8) || !t) continue;
-        NSNumber *iid = @(HwInt(gid, t)), *have = gHwDone[iid];
-        if ((gHwOn && have) || (!gHwOn && !have) || [other containsObject:iid]) continue;
-        NSString *num = have.stringValue;
+        NSNumber *iid = @(HwInt(gid, t)), *num = gHwNum[iid];
         if (!num) {
-            void *ns = Inv(gn, t, NULL); NSString *name = ns ? ReadMStr(ns) : nil;
-            num = HwList()[[NSString stringWithFormat:@"%@|%d|%d", name, HwInt(gw, t), HwInt(gh, t)]];
-            if (!num) { [other addObject:iid]; continue; }
+            void *ns = Inv(gn, t, NULL); NSString *key = [NSString stringWithFormat:@"%@|%d|%d", ns ? ReadMStr(ns) : @"", HwInt(gw, t), HwInt(gh, t)];
+            num = HwList(1)[key] ?: HwList(2)[key] ?: HwList(3)[key] ?: @0; gHwNum[iid] = num;
         }
-        if (CFAbsoluteTimeGetCurrent() - now > 0.012) { more = YES; break; }
+        if (!num.intValue) continue;
+        int want = HwHas(gHwPack, num.intValue) ? gHwPack : 0, cur = [gHwCur[iid] intValue];
+        if (want == cur) continue;
         @autoreleasepool {
-            NSData *png = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/OEHalloween/%@%@.png", NSBundle.mainBundle.bundlePath, gHwOn ? @"h" : @"v", num]];
-            if (TxLoadInto(t, png)) { if (gHwOn) gHwDone[iid] = @(num.intValue); else [gHwDone removeObjectForKey:iid]; gHwCount++; }
-            else { [other addObject:iid]; [gHwDone removeObjectForKey:iid]; }
+            NSData *png = [NSData dataWithContentsOfFile:HwPath([NSString stringWithFormat:@"%@/%d.png", kHwDir[want], num.intValue]) options:NSDataReadingMappedIfSafe error:nil];
+            if (TxLoadInto(t, png)) {
+                if (want) gHwCur[iid] = @(want); else { [gHwCur removeObjectForKey:iid]; [gTxDone removeAllObjects]; }   // your own replacements come back
+                if (HwInt(gw, t) <= 256 && HwInt(gh, t) <= 256) {   // keep small ones loaded, so they never need swapping again
+                    int keep = want ? 32 : 0; void *ha[1] = { &keep }; SkInv(MethodOn("UnityEngine", "UnityEngine", "Object", "set_hideFlags", 1), t, ha);
+                }
+            } else gHwNum[iid] = @0;
         }
+        if (budget > 0 && CFAbsoluteTimeGetCurrent() - t0 > budget) { gHwUrgent = MAX(gHwUrgent, 1); break; }
     }
-    if (!more && gHwBusy) {
-        gHwBusy = NO;
-        if (!gHwOn) { [gHwDone removeAllObjects]; [other removeAllObjects]; [gTxDone removeAllObjects]; }   // your own replacements come back
+}
+// called every display frame
+static void HwTick(void) {
+    if (gVer != 656 || !IL2Ready()) return;
+    HwLoad();
+    if (!gHwPack && !gHwCur.count && !gHwUrgent) return;
+    static CFAbsoluteTime last, lastLevel; static int level = -999;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastLevel > 0.03) {
+        lastLevel = now;
+        void *gl = MethodOn("UnityEngine", "UnityEngine", "Application", "get_loadedLevel", 0);
+        if (gl) { int l = HwInt(gl, NULL); if (l != level) { level = l; gHwUrgent = 8; gHwSkyDue = YES; last = 0; } }
     }
-    gHwBusy = gHwBusy || more;
-    gHwLabel.text = gHwBusy ? [NSString stringWithFormat:@"Switching textures... %d done", gHwCount] : (gHwOn ? [NSString stringWithFormat:@"ON - %lu textures swapped", (unsigned long)gHwDone.count] : @"OFF - original textures");
+    static const double wait[9] = { 1.0, 1.0, 0.8, 0.5, 0.3, 0.2, 0.1, 0.05, 0 };   // urgent: now, then quick re-checks for late objects
+    if (now - last < wait[MIN(gHwUrgent, 8)]) return;
+    last = now; BOOL urgent = gHwUrgent > 0; if (urgent) gHwUrgent--;
+    HwPass(urgent ? 0 : 0.008);
+    if (gHwSkyDue && SkTexK()) { gHwSkyDue = NO; HwSky(); }
+    gHwLabel.text = gHwPack ? [NSString stringWithFormat:@"%@ is ON - %lu textures swapped", @[@"", @"Halloween", @"World War II", @"Futuristic"][gHwPack], (unsigned long)gHwCur.count] : @"All packs OFF - original textures";
 }
 static NSString *TxRestore(NSArray *t) {
     NSString *key = t[1]; TxTick(); [gTxOn removeObjectForKey:key]; [gTxDone removeObjectForKey:key];
@@ -8616,15 +8651,21 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     OgButton(sv, CGRectMake(W - 70, y, 70, 36), @"\u25B6", 0x2b2e3f, 0x3a3f55, ^{ page++; draw(); });
     UILabel *pg = OgLabel(sv, CGRectMake(78, y, W - 156, 36), @"", 12, UIFontWeightHeavy, OgC(0x999999, 1), NSTextAlignmentCenter);
     y += 46;
-    UIView *hw = OgCard(sv, CGRectMake(0, y, W, 118), 0x431407, 0x2a0f4a);
-    OgLabel(hw, CGRectMake(14, 6, W - 28, 24), @"\U0001F383 HALLOWEEN TEXTURE PACK", 15, UIFontWeightBlack, OgC(0xffa94d, 1), NSTextAlignmentLeft);
-    OgLabel(hw, CGRectMake(14, 30, W - 28, 16), @"Made by DevilHackZ", 11, UIFontWeightBold, OgC(0xffffff, 0.85), NSTextAlignmentLeft);
-    UILabel *st = OgLabel(hw, CGRectMake(14, 48, W - 28, 16), @"", 10, UIFontWeightSemibold, OgC(0xffffff, 0.65), NSTextAlignmentLeft); gHwLabel = st; HwLoad();
-    st.text = gHwOn ? @"ON" : @"OFF - original textures";
-    OgButton(hw, CGRectMake(12, 72, (W - 32) / 2, 36), @"TURN ON", 0xd97706, 0xea580c, ^{
-        if (!HwList().count) { [me setInfo:@"Install the v6 IPA first"]; return; } HwSet(YES); st.text = @"Switching textures..."; });
-    OgButton(hw, CGRectMake(20 + (W - 32) / 2, 72, (W - 32) / 2, 36), @"TURN OFF", 0x334155, 0x475569, ^{ HwSet(NO); st.text = @"Switching textures..."; });
-    y += 90;
+    OgLabel(sv, CGRectMake(4, y, W - 8, 22), @"COMMUNITY TEXTURE PACKS", 14, UIFontWeightBlack, OgC(0xffa94d, 1), NSTextAlignmentLeft); y += 24;
+    UILabel *st = OgLabel(sv, CGRectMake(4, y, W - 8, 18), @"All packs OFF - original textures", 11, UIFontWeightSemibold, OgC(0x999999, 1), NSTextAlignmentLeft); gHwLabel = st; y += 24;
+    NSArray *packs = @[@[@"\U0001F383 HALLOWEEN", @"Made by DevilHackZ"], @[@"\u2694\uFE0F WORLD WAR II TRIBUTE", @"Made by Deadpool"], @[@"\U0001F680 FUTURISTIC", @"Made by Deadpool"]];
+    static const int c1[3] = { 0x431407, 0x1f2a12, 0x06283d }, c2[3] = { 0x2a0f4a, 0x3f3a22, 0x312e81 };
+    for (int k = 0; k < 3; k++) {
+        UIView *card = OgCard(sv, CGRectMake(0, y, W, 96), c1[k], c2[k]);
+        OgLabel(card, CGRectMake(14, 6, W - 28, 22), packs[k][0], 14, UIFontWeightBlack, UIColor.whiteColor, NSTextAlignmentLeft);
+        OgLabel(card, CGRectMake(14, 29, W - 28, 16), packs[k][1], 11, UIFontWeightBold, OgC(0xffd27a, 1), NSTextAlignmentLeft);
+        int pack = k + 1;
+        OgButton(card, CGRectMake(12, 52, (W - 32) / 2, 34), @"TURN OFF", 0x334155, 0x475569, ^{ if (gHwPack == pack) HwSet(0); });
+        OgButton(card, CGRectMake(20 + (W - 32) / 2, 52, (W - 32) / 2, 34), @"TURN ON", 0x15803d, 0x22c55e, ^{
+            if (!HwList(pack).count) { [me setInfo:@"Install the v7 IPA first"]; return; } HwSet(pack); HwTick(); });
+        y += 104;
+    }
+    HwLoad();
     _cy[14] = y + 80; sv.contentSize = CGSizeMake(W, _cy[14]);
     draw = [^{
         NSString *pre = kind ? @"shablon_" : @"WT_"; NSMutableArray *list = [NSMutableArray array]; NSArray *all = TxList();

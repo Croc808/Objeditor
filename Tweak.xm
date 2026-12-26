@@ -1,4 +1,4 @@
-// v27.3: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v27.4: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.3): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v27.4): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -4040,23 +4040,57 @@ static __attribute__((unused)) void WkSetSprite(NSString *name) {
 // ===================== OG (4.4.1) WEAPONS =====================
 // The patched IPA holds Resources "oeog/{m,t}/<name>" (OG mesh / texture, object renamed <name>__og), "oeorig/{m,t}/<name>" (current ones)
 // "AtlasGame|AtlasShopGuns/<sprite>_og" (OG AG / ASG) and PNGs in <app>/OGWeapons/{og,cur}/. Everything is decided by name, so nothing has to be remembered per object.
+static NSString *OgStrip(NSString *s, NSString *suf) { return [s hasSuffix:suf] ? [s substringToIndex:s.length - suf.length] : s; }
 static BOOL gOgAll, gOgNoHud, gOgTouched, gOgReady;
-static NSMutableSet *gOgKeys, *gOgAsg, *gOgMiss;
+static NSMutableSet *gOgIds, *gOgOff, *gOgIconOn, *gOgIconOff, *gOgMiss;   // ids = picture-table weapon ids (stable between launches)
+static NSMutableDictionary *gOgLearned;                                      // weapon id -> icon name suffixes the game really uses
+static void (^gOgOnTick)(void);
+static int WkIcoFind(NSString *sp, NSString *key, NSString *dn);
+// saved to its own file in Documents, written immediately (NSUserDefaults is shared with the game's PlayerPrefs)
+static NSString *OgFile(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_og_weapons.plist"]; }
+static NSSet *OgSuffixes(NSString *wid) {
+    NSMutableSet *r = [NSMutableSet setWithObject:wid.lowercaseString];
+    for (int i = 0; i < WK_NICO; i++) if ([wid isEqualToString:@(kWkIco[i].wid)]) {
+        NSString *sp = @(kWkIco[i].sprite).lowercaseString; if (sp.length > 3) [r addObject:[sp substringFromIndex:3]];
+    }
+    [r addObjectsFromArray:gOgLearned[wid] ?: @[]];
+    return r;
+}
+static void OgRebuild(void) {
+    [gOgIconOn removeAllObjects]; [gOgIconOff removeAllObjects];
+    for (NSString *i in gOgIds) [gOgIconOn unionSet:OgSuffixes(i)];
+    for (NSString *i in gOgOff) [gOgIconOff unionSet:OgSuffixes(i)];
+}
 static void OgLoad(void) {
     if (gOgReady) return; gOgReady = YES;
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    gOgAll = [d boolForKey:@"oe_og_all"]; gOgNoHud = [d boolForKey:@"oe_og_nohud"];
-    gOgKeys = [NSMutableSet setWithArray:[d arrayForKey:@"oe_og_keys"] ?: @[]];
-    gOgAsg = [NSMutableSet setWithArray:[d arrayForKey:@"oe_og_asg"] ?: @[]];
-    gOgMiss = [NSMutableSet set];
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:OgFile()];
+    gOgAll = [d[@"all"] boolValue]; gOgNoHud = [d[@"nohud"] boolValue];
+    gOgIds = [NSMutableSet setWithArray:d[@"ids"] ?: @[]]; gOgOff = [NSMutableSet setWithArray:d[@"off"] ?: @[]];
+    gOgLearned = [NSMutableDictionary dictionaryWithDictionary:d[@"learned"] ?: @{}];
+    gOgIconOn = [NSMutableSet set]; gOgIconOff = [NSMutableSet set]; gOgMiss = [NSMutableSet set];
+    OgRebuild();
 }
 static void OgSave(void) {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    [d setBool:gOgAll forKey:@"oe_og_all"]; [d setBool:gOgNoHud forKey:@"oe_og_nohud"];
-    [d setObject:gOgKeys.allObjects forKey:@"oe_og_keys"]; [d setObject:gOgAsg.allObjects forKey:@"oe_og_asg"];
+    OgRebuild(); gOgTouched = YES;
+    NSDictionary *d = @{ @"all": @(gOgAll), @"nohud": @(gOgNoHud), @"ids": gOgIds.allObjects, @"off": gOgOff.allObjects, @"learned": gOgLearned };
+    [d writeToFile:OgFile() atomically:YES];
 }
-static BOOL OgWanted(NSString *key) { OgLoad(); return gOgAll || (key.length && [gOgKeys containsObject:key]); }
-static NSString *OgStrip(NSString *s, NSString *suf) { return [s hasSuffix:suf] ? [s substringToIndex:s.length - suf.length] : s; }
+static BOOL OgWanted(NSString *wid) {
+    OgLoad(); if (!wid.length) return gOgAll;
+    return gOgAll ? ![gOgOff containsObject:wid] : [gOgIds containsObject:wid];
+}
+static NSString *OgIdFor(void *w) {
+    NSString *key = WkKeyOf(w); NSDictionary *m = WkMap(w);
+    NSString *sp = m ? WkReadStr(w, m, @"nameSpritePreview") : nil;
+    int ix = WkIcoFind(OgStrip(sp ?: @"", @"_og"), key, m ? WkReadStr(w, m, @"defaultName") : nil);
+    return ix >= 0 ? @(kWkIco[ix].wid) : key;
+}
+static void OgSet(NSString *wid, BOOL og) {
+    OgLoad(); if (!wid.length) return;
+    if (og) { [gOgOff removeObject:wid]; [gOgIds addObject:wid]; }
+    else { [gOgIds removeObject:wid]; if (gOgAll) [gOgOff addObject:wid]; }
+    OgSave();
+}
 static void *OgRes(NSString *path) {
     if ([gOgMiss containsObject:path]) return NULL;
     void *o = DevResLoad(path.UTF8String); if (!o) [gOgMiss addObject:path];
@@ -4082,7 +4116,7 @@ static void OgSkinned(void *w, BOOL og) {
     if (!act || !setAct || !getEn || !setEn) return;
     for (long long i = 0; i < n && i < 64; i++) {
         void *c = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &c, 8) || !c) continue;
-        void *go = GOOf(c); if (!go || ![NameOf(go) isEqualToString:@"__ogm"]) continue;
+        void *go = GOOf(c); if (!go || ![NameOf(go) hasPrefix:@"__ogm"]) continue;
         void *parent = TParent(GetTransform(c)), *orig = NULL;
         for (long long j = 0; j < n && j < 64 && !orig; j++) {
             void *o = NULL; if (j != i && SafeRead((char *)arr + 0x20 + j * 8, &o, 8) && o && GetTransform(o) == parent) orig = o;
@@ -4093,6 +4127,11 @@ static void OgSkinned(void *w, BOOL og) {
         BOOL yes = YES, no = NO; void *ay[1] = { &yes }, *an[1] = { &no };
         if (og) {
             if (!on || en) { Inv(setAct, go, ay); Inv(setEn, orig, an); }
+            NSString *mid = [NameOf(go) substringFromIndex:5];
+            void *exp = mid.length ? OgRes([@"oeog/mat/" stringByAppendingString:mid]) : NULL;
+            void *gsm = MethodOn("UnityEngine", "UnityEngine", "Renderer", "get_sharedMaterial", 0), *ssm = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_sharedMaterial", 1);
+            void *gt = MethodOn("UnityEngine", "UnityEngine", "Material", "get_mainTexture", 0), *cm = gsm ? Inv(gsm, c, NULL) : NULL;
+            if (exp && cm && ssm && gt && Inv(gt, cm, NULL) != Inv(gt, exp, NULL)) { void *am[1] = { exp }; Inv(ssm, c, am); }
             void *lb = getL ? Inv(getL, GOOf(orig), NULL) : NULL; int layer = 0;
             if (setL && lb && SafeRead((char *)lb + 0x10, &layer, 4)) { void *al[1] = { &layer }; Inv(setL, go, al); }
         } else if (on) { Inv(setAct, go, an); Inv(setEn, orig, ay); }
@@ -4117,23 +4156,24 @@ static void OgRenderers(void *w, BOOL og) {
         OgSwap(m ?: sm, gt, MethodOn("UnityEngine", "UnityEngine", "Material", "set_mainTexture", 1), @"t", og);
     }
 }
-// remember which icons belong to swapped guns (the pictures themselves are changed by OgIcons)
-static void OgSprites(void *w, BOOL og) {
-    NSDictionary *m = WkMap(w); if (!m) return;
+// remember the icon names the game really uses for a swapped weapon
+static void OgSprites(void *w, NSString *wid) {
+    NSDictionary *m = WkMap(w); if (!m || ![gOgIds containsObject:wid]) return;
     for (NSString *f in @[@"nameSpritePreview", @"nameSpriteShootBtn"]) {
         NSString *cur = WkReadStr(w, m, f).lowercaseString; if (![cur hasPrefix:@"ag_"]) continue;
-        NSString *k = [cur substringFromIndex:3];
-        if (og != [gOgAsg containsObject:k]) { if (og) [gOgAsg addObject:k]; else [gOgAsg removeObject:k]; OgSave(); }
+        NSString *k = [cur substringFromIndex:3]; NSArray *have = gOgLearned[wid] ?: @[];
+        if (![have containsObject:k]) { gOgLearned[wid] = [have arrayByAddingObject:k]; OgSave(); }
     }
 }
 static void OgIcons(void);   // defined after the texture helpers
 static void OgTick(void) {   // 0.1 s, from Enforce
     if (gVer != 656 || !IL2Ready()) return;
     OgLoad();
-    if (gOgAll || gOgKeys.count) gOgTouched = YES;
+    if (gOgAll || gOgIds.count) gOgTouched = YES;
+    if (gOgOnTick) gOgOnTick();
     if (!gOgTouched) return;
     void *w = MyPlayer() ? HeldWeaponCached() : NULL;
-    if (w && UAlive(w)) { BOOL og = OgWanted(WkKeyOf(w)); OgRenderers(w, og); OgSprites(w, og); }
+    if (w && UAlive(w)) { NSString *wid = OgIdFor(w); BOOL og = OgWanted(wid); OgRenderers(w, og); if (og) OgSprites(w, wid); }
     OgIcons();
 }
 // the OG AG picture shipped in the patched IPA (<app>/OGWeapons/<weapon id>.png)
@@ -4141,13 +4181,8 @@ static UIImage *OgPicture(const char *wid) {
     NSString *p = [NSString stringWithFormat:@"%@/OGWeapons/%s.png", NSBundle.mainBundle.bundlePath, wid];
     return [UIImage imageWithContentsOfFile:p];
 }
-static NSString *OgSetThis(NSString *key) {
-    OgLoad(); if (!key.length) return @"Hold a weapon in a match first";
-    [gOgKeys addObject:key]; OgSave(); gOgTouched = YES;
-    return [NSString stringWithFormat:@"%@ is now the OG 4.4.1 version", key];
-}
-static NSString *OgSetAll(void) { OgLoad(); gOgAll = YES; gOgTouched = YES; OgSave(); return @"ALL weapons are now OG"; }
-static NSString *OgResetAll(void) { OgLoad(); gOgAll = NO; [gOgKeys removeAllObjects]; [gOgAsg removeAllObjects]; OgSave(); return @"All weapons back to normal"; }
+static void OgSetAll(void) { OgLoad(); gOgAll = YES; [gOgOff removeAllObjects]; OgSave(); }
+static void OgResetAll(void) { OgLoad(); gOgAll = NO; [gOgIds removeAllObjects]; [gOgOff removeAllObjects]; [gOgLearned removeAllObjects]; OgSave(); }
 
 static __attribute__((unused)) NSString *WkResetCurrent(void) {
     if (!gWkCurKey.length) return @"Equip a weapon first";
@@ -5505,7 +5540,8 @@ static BOOL OgPaint(void *tex, NSString *name, BOOL og, int x, int y, int w, int
 }
 static BOOL OgIconWanted(NSString *lower) {   // lower = "ag_x" / "asg_x"
     NSRange r = [lower rangeOfString:@"_"]; if (r.location == NSNotFound || gOgNoHud) return NO;
-    return gOgAll || [gOgAsg containsObject:[lower substringFromIndex:r.location + 1]];
+    NSString *k = [lower substringFromIndex:r.location + 1];
+    return gOgAll ? ![gOgIconOff containsObject:k] : [gOgIconOn containsObject:k];
 }
 static long long OgFindNGUI(const char *cn, const char **img, void **arr) {
     *img = "Assembly-CSharp"; void *ty = TypeObj(*img, "", cn);
@@ -6598,13 +6634,13 @@ static UIImage *VoxPreview(CGSize sz) {
     }];
 }
 
-#define NPAGES 13
+#define NPAGES 14
 #define HDR_H 42
 #define TAB_H 46
 #define PILL_Y 7
 #define PILL_H 32
-static const int kOrd[NPAGES]  = { 0, 1, 12, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
-static const int kSlot[NPAGES] = { 0, 1, 3, 4, 6, 11, 12, 5, 8, 10, 7, 9, 2 };   // page -> tab slot
+static const int kOrd[NPAGES]  = { 0, 1, 13, 12, 2, 3, 7, 4, 10, 8, 11, 9, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
+static const int kSlot[NPAGES] = { 0, 1, 4, 5, 7, 12, 13, 6, 9, 11, 8, 10, 3, 2 };   // page -> tab slot
 // ===== v26 Weapon Lab UI state =====
 static CAGradientLayer *gWkScan; static CAShapeLayer *gWkBr; static UIView *gWkAmmoTrack, *gWkAmmoFill; static UILabel *gWkLegend;
 static int gWkPickIdx; static UIImageView *gWkPickIV; static double gWkMul[WK_N]; static BOOL gWkHas[WK_N]; static NSString *gWkSavedSig = @"";
@@ -6732,8 +6768,8 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     ((CAGradientLayer *)pill.layer).startPoint = CGPointMake(0, 0); ((CAGradientLayer *)pill.layer).endPoint = CGPointMake(1, 1);
     pill.layer.shadowOpacity = 0.5; pill.layer.shadowRadius = 6; pill.layer.shadowOffset = CGSizeMake(0, 2);
     _ind = pill; [_tabStrip addSubview:_ind];
-    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill"];
-    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab"];
+    NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill", @"crown.fill"];
+    NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab", @"OG Armory"];
     UIFont *tfont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     CGFloat tx = 10; OEBtn *byPage[NPAGES];
@@ -6804,6 +6840,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     [self buildSettingsTab];
     [self buildLogTab];
     [self buildAccessibilityTab];   // v24 (page 11)
+    [self buildOgArmory];
     [self buildWeaponLab];          // v25 (page 12, its own "Weapons" tab)
     [self buildPhotonPage];
     [self applyTheme];
@@ -7432,14 +7469,6 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
       gWkAmmo = [[UILabel alloc] initWithFrame:CGRectMake(12, 158, _cw - 24, 16)]; gWkAmmo.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightSemibold];
       gWkAmmo.adjustsFontSizeToFitWidth = YES; gWkAmmo.minimumScaleFactor = 0.6; gWkAmmo.text = @""; [hero addSubview:gWkAmmo]; [_texts addObject:gWkAmmo];
       [sv addSubview:hero]; _cy[12] = y + 188; sv.contentSize = CGSizeMake(_cw, _cy[12] + 8); }
-    [self header:@"OG WEAPONS (4.4.1)" pg:12];
-    [self gridBegin:12 cols:2 h:48];
-    [self tact:@"OG this weapon" icon:nil pg:12 span:1 act:^{ [me setInfo:OgSetThis(gWkCurKey)]; OgTick(); [me wkSync]; }];
-    [self tact:@"ALL weapons OG" icon:nil pg:12 span:1 act:^{ [me setInfo:OgSetAll()]; OgTick(); [me wkSync]; }];
-    [self tact:@"Reset all to normal" icon:nil pg:12 span:1 act:^{ [me setInfo:OgResetAll()]; OgTick(); [me wkSync]; }];
-    [self tact:@"HUD icons on/off" icon:nil pg:12 span:1 act:^{
-        OgLoad(); gOgNoHud = !gOgNoHud; OgSave(); gOgTouched = YES; OgTick(); [me setInfo:gOgNoHud ? @"In-game icons: current" : @"In-game icons: OG when the gun is OG"]; }];
-    [self gridEnd:12];
     [self header:@"STAT RADAR" pg:12];
     { CGFloat y = _cy[12];
       UIView *rc = [[UIView alloc] initWithFrame:CGRectMake(0, y, _cw, 176)]; rc.layer.cornerRadius = 18; rc.layer.cornerCurve = kCACornerCurveContinuous; rc.layer.borderWidth = 1;
@@ -7611,7 +7640,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     gWkPill.text = ag.length ? ag : (ix >= 0 ? @(kWkIco[ix].wid) : @"AG_?");
     { CGSize ts = [gWkPill.text sizeWithAttributes:@{ NSFontAttributeName: gWkPill.font }]; gWkPill.frame = CGRectMake(146, 48, MIN(ts.width + 20, _cw - 158), 20); }
     UIImage *li = ix >= 0 ? WkIcoImage(ix) : nil;
-    if (ix >= 0 && OgWanted(gWkCurKey)) { UIImage *og = OgPicture(kWkIco[ix].wid); if (og) { li = og; gWkName.text = [gWkName.text stringByAppendingString:@" (OG)"]; } }
+    if (ix >= 0 && OgWanted(@(kWkIco[ix].wid))) { UIImage *og = OgPicture(kWkIco[ix].wid); if (og) { li = og; gWkName.text = [gWkName.text stringByAppendingString:@" (OG)"]; } }
     if (li) { gWkIcon.accessibilityIdentifier = @"local"; gWkIcon.image = li; } else [self wkIconFor:ag into:gWkIcon tries:0];
     NSArray *o = s[@"o"], *c = s[@"c"], *h = s[@"h"];
     for (int p = 0; p < WK_N; p++) {
@@ -8174,6 +8203,103 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
 }
 - (void)tpPOI:(int)i { [self setInfo:POITeleport(i)]; }
 
+// ---------- OG ARMORY (page 13): every 4.4.1 weapon option in one place ----------
+static UIColor *OgC(int hex, CGFloat a) { return [UIColor colorWithRed:((hex >> 16) & 255) / 255.0 green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:a]; }
+static UIView *OgCard(UIView *parent, CGRect f, int c1, int c2) {
+    UIView *v = [[UIView alloc] initWithFrame:f]; v.layer.cornerRadius = 18; v.layer.cornerCurve = kCACornerCurveContinuous; v.clipsToBounds = YES;
+    v.layer.borderWidth = 1; v.layer.borderColor = OgC(0xffc861, 0.35).CGColor;
+    CAGradientLayer *g = [CAGradientLayer layer]; g.frame = v.bounds; g.startPoint = CGPointMake(0, 0); g.endPoint = CGPointMake(1, 1);
+    g.colors = @[(id)OgC(c1, 1).CGColor, (id)OgC(c2, 1).CGColor]; [v.layer addSublayer:g]; [parent addSubview:v]; return v;
+}
+static UILabel *OgLabel(UIView *p, CGRect f, NSString *t, CGFloat size, UIFontWeight w, UIColor *c, NSTextAlignment al) {
+    UILabel *l = [[UILabel alloc] initWithFrame:f]; l.text = t; l.font = [UIFont systemFontOfSize:size weight:w]; l.textColor = c; l.textAlignment = al;
+    l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; [p addSubview:l]; return l;
+}
+static OEBtn *OgButton(UIView *p, CGRect f, NSString *t, int c1, int c2, void (^act)(void)) {
+    OEBtn *b = [OEBtn buttonWithType:UIButtonTypeCustom]; b.frame = f; b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous; b.clipsToBounds = YES;
+    CAGradientLayer *g = [CAGradientLayer layer]; g.frame = b.bounds; g.startPoint = CGPointMake(0, 0.5); g.endPoint = CGPointMake(1, 0.5);
+    g.colors = @[(id)OgC(c1, 1).CGColor, (id)OgC(c2, 1).CGColor]; [b.layer insertSublayer:g atIndex:0];
+    [b setTitle:t forState:UIControlStateNormal]; [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy]; b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.act = act; [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside]; [p addSubview:b]; return b;
+}
+- (void)buildOgArmory {
+    __unsafe_unretained OEPanel *me = self; OgLoad();
+    UIScrollView *sv = _scrolls[13]; CGFloat W = _cw, y = _cy[13];
+    UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, y, W, 10)]; [sv addSubview:root];
+    static BOOL onlyOg; static NSString *sig; static NSString *heldId; sig = nil;
+    __unsafe_unretained UIView *r = root; __unsafe_unretained UIScrollView *scroll = sv;
+    void (^draw)(void) = ^{
+        for (UIView *v in [r.subviews copy]) [v removeFromSuperview];
+        CGFloat cy = 0;
+        // banner
+        UIView *hero = OgCard(r, CGRectMake(0, cy, W, 104), 0x2a0f4a, 0x8a3b12);
+        OgLabel(hero, CGRectMake(16, 12, W - 32, 34), @"OG ARMORY", 28, UIFontWeightBlack, OgC(0xffd27a, 1), NSTextAlignmentLeft);
+        OgLabel(hero, CGRectMake(16, 46, W - 32, 16), @"4.4.1 models \u2022 textures \u2022 AG \u2022 ASG", 11, UIFontWeightSemibold, OgC(0xffffff, 0.75), NSTextAlignmentLeft);
+        NSString *st = gOgAll ? (gOgOff.count ? [NSString stringWithFormat:@"ALL OG  (%lu kept normal)", (unsigned long)gOgOff.count] : @"ALL WEAPONS OG") : (gOgIds.count ? [NSString stringWithFormat:@"%lu OG WEAPON%@", (unsigned long)gOgIds.count, gOgIds.count == 1 ? @"" : @"S"] : @"STOCK ARSENAL");
+        UILabel *pill = OgLabel(hero, CGRectMake(16, 70, W - 32, 24), st, 12, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentCenter);
+        pill.backgroundColor = (gOgAll || gOgIds.count) ? OgC(0x1f9d55, 0.85) : OgC(0x000000, 0.4); pill.layer.cornerRadius = 12; pill.clipsToBounds = YES;
+        CAGradientLayer *sh = [CAGradientLayer layer]; sh.frame = CGRectMake(-90, 0, 90, 104); sh.startPoint = CGPointMake(0, 0.5); sh.endPoint = CGPointMake(1, 0.5);
+        sh.colors = @[(id)OgC(0xffffff, 0).CGColor, (id)OgC(0xffffff, 0.16).CGColor, (id)OgC(0xffffff, 0).CGColor]; [hero.layer addSublayer:sh];
+        CABasicAnimation *an = [CABasicAnimation animationWithKeyPath:@"position.x"]; an.fromValue = @(-45); an.toValue = @(W + 45); an.duration = 2.8; an.repeatCount = HUGE_VALF; [sh addAnimation:an forKey:@"sh"];
+        cy += 112;
+        // held weapon: current vs OG
+        int ix = -1; for (int i = 0; heldId && i < WK_NICO; i++) if ([heldId isEqualToString:@(kWkIco[i].wid)]) { ix = i; break; }
+        BOOL isOg = heldId && OgWanted(heldId);
+        UIView *cmp = OgCard(r, CGRectMake(0, cy, W, 174), 0x12131c, 0x1d2033);
+        OgLabel(cmp, CGRectMake(12, 8, W - 24, 22), ix >= 0 ? @(kWkIco[ix].name) : (heldId ?: @"Hold a weapon in a match"), 15, UIFontWeightHeavy, UIColor.whiteColor, NSTextAlignmentCenter);
+        CGFloat side = MIN((W - 60) / 2, 112);
+        for (int k = 0; k < 2; k++) {
+            CGFloat x = k ? W - 12 - side : 12; BOOL lit = heldId && (isOg == (k == 1));
+            UIView *fr = [[UIView alloc] initWithFrame:CGRectMake(x, 36, side, side)]; fr.layer.cornerRadius = 14; fr.backgroundColor = OgC(0xffffff, lit ? 0.10 : 0.03);
+            fr.layer.borderWidth = lit ? 2 : 1; fr.layer.borderColor = (lit ? OgC(0xffc861, 1) : OgC(0xffffff, 0.12)).CGColor;
+            fr.layer.shadowColor = OgC(0xffc861, 1).CGColor; fr.layer.shadowOpacity = lit ? 0.8 : 0; fr.layer.shadowRadius = 8; fr.layer.shadowOffset = CGSizeZero; [cmp addSubview:fr];
+            UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(fr.bounds, 6, 6)]; iv.contentMode = UIViewContentModeScaleAspectFit; [fr addSubview:iv];
+            iv.image = ix >= 0 ? (k ? OgPicture(kWkIco[ix].wid) : WkIcoImage(ix)) : [UIImage systemImageNamed:@"scope"]; iv.tintColor = OgC(0xffffff, 0.3);
+            OgLabel(cmp, CGRectMake(x, 40 + side, side, 16), k ? @"OG 4.4.1" : @"CURRENT", 10, UIFontWeightHeavy, lit ? OgC(0xffc861, 1) : OgC(0xffffff, 0.45), NSTextAlignmentCenter);
+        }
+        OgLabel(cmp, CGRectMake(12 + side, 36, W - 24 - 2 * side, side), @"\u279C", 26, UIFontWeightBold, OgC(0xffc861, 0.8), NSTextAlignmentCenter);
+        cy += 182;
+        OgButton(r, CGRectMake(0, cy, W, 48), !heldId ? @"EQUIP A WEAPON FIRST" : (isOg ? @"REVERT THIS WEAPON" : @"MAKE THIS WEAPON OG"), isOg ? 0x3a3f55 : 0xd9822b, isOg ? 0x555b75 : 0xb8336a, ^{
+            if (!heldId) return; OgSet(heldId, !OgWanted(heldId)); sig = nil; OgTick(); });
+        cy += 56;
+        CGFloat half = (W - 8) / 2;
+        OgButton(r, CGRectMake(0, cy, half, 48), @"\u2605 ALL WEAPONS OG", 0x6d28d9, 0xdb2777, ^{ OgSetAll(); sig = nil; OgTick(); [me setInfo:@"All weapons are now OG"]; });
+        OgButton(r, CGRectMake(half + 8, cy, half, 48), @"\u21BA RESET ALL", 0x7f1d1d, 0xdc2626, ^{ OgResetAll(); sig = nil; OgTick(); [me setInfo:@"All weapons back to normal"]; });
+        cy += 56;
+        OgButton(r, CGRectMake(0, cy, W, 38), gOgNoHud ? @"IN-GAME AG / ASG ICONS:  OFF" : @"IN-GAME AG / ASG ICONS:  ON", gOgNoHud ? 0x2b2e3f : 0x0f766e, gOgNoHud ? 0x2b2e3f : 0x1f9d55, ^{
+            gOgNoHud = !gOgNoHud; OgSave(); sig = nil; OgTick(); });
+        cy += 48;
+        // collection
+        OgButton(r, CGRectMake(0, cy, half, 34), @"ALL GUNS", onlyOg ? 0x2b2e3f : 0xb45309, onlyOg ? 0x2b2e3f : 0xd9822b, ^{ onlyOg = NO; sig = nil; OgTick(); });
+        OgButton(r, CGRectMake(half + 8, cy, half, 34), @"MY OG GUNS", onlyOg ? 0xb45309 : 0x2b2e3f, onlyOg ? 0xd9822b : 0x2b2e3f, ^{ onlyOg = YES; sig = nil; OgTick(); });
+        cy += 42;
+        int cols = 4, n = 0; CGFloat cw = (W - (cols - 1) * 6) / cols, ch = cw + 16;
+        for (int i = 0; i < WK_NICO; i++) {
+            NSString *wid = @(kWkIco[i].wid); BOOL on = OgWanted(wid); if (onlyOg && !on) continue;
+            UIImage *im = OgPicture(kWkIco[i].wid); if (!im) continue;
+            CGRect f = CGRectMake((n % cols) * (cw + 6), cy + (n / cols) * (ch + 6), cw, ch); n++;
+            OEBtn *t = OgButton(r, f, @"", on ? 0x3b2a12 : 0x14151f, on ? 0x6b3f10 : 0x1d2033, ^{ OgSet(wid, !OgWanted(wid)); sig = nil; OgTick(); });
+            t.layer.borderWidth = on ? 2 : 1; t.layer.borderColor = (on ? OgC(0xffc861, 1) : OgC(0xffffff, 0.10)).CGColor;
+            UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(4, 2, cw - 8, cw - 8)]; iv.contentMode = UIViewContentModeScaleAspectFit; iv.image = im; [t addSubview:iv];
+            OgLabel(t, CGRectMake(3, ch - 18, cw - 6, 15), @(kWkIco[i].name), 8.5, UIFontWeightBold, on ? OgC(0xffd27a, 1) : OgC(0xffffff, 0.65), NSTextAlignmentCenter);
+            if (on) OgLabel(t, CGRectMake(cw - 18, 2, 16, 16), @"\u2713", 12, UIFontWeightBlack, OgC(0x4ade80, 1), NSTextAlignmentCenter);
+        }
+        if (n) cy += ((n + cols - 1) / cols) * (ch + 6);
+        else { OgLabel(r, CGRectMake(0, cy, W, 40), @"No OG guns yet - tap one in ALL GUNS", 12, UIFontWeightSemibold, OgC(0x888888, 1), NSTextAlignmentCenter); cy += 44; }
+        CGRect rf = r.frame; rf.size.height = cy; r.frame = rf;
+        scroll.contentSize = CGSizeMake(W, rf.origin.y + cy + 48);
+    };
+    void (^redraw)(void) = [draw copy];
+    gOgOnTick = ^{
+        if (me->_page != 13 || !me.superview) return;
+        void *w = MyPlayer() ? HeldWeaponCached() : NULL;
+        heldId = (w && UAlive(w)) ? OgIdFor(w) : nil;
+        NSString *now = [NSString stringWithFormat:@"%@|%d|%d|%lu|%lu|%d", heldId, gOgAll, gOgNoHud, (unsigned long)gOgIds.count, (unsigned long)gOgOff.count, onlyOg];
+        if (![now isEqualToString:sig]) { sig = now; redraw(); }
+    };
+    redraw();
+}
 // ---------- v21.1: section headers, saved settings, page reveal ----------
 - (void)header:(NSString *)t pg:(int)pg {
     UIScrollView *sv = _scrolls[pg]; CGFloat y = _cy[pg] + (_cy[pg] > 12 ? 8 : 0);

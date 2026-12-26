@@ -1,4 +1,4 @@
-// v27.2: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found"); keeps the OG (4.4.1) weapons feature and the Weapon Lab hero card.
+// v27.3: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.2): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v27.3): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -4039,7 +4039,7 @@ static __attribute__((unused)) void WkSetSprite(NSString *name) {
 }
 // ===================== OG (4.4.1) WEAPONS =====================
 // The patched IPA holds Resources "oeog/{m,t}/<name>" (OG mesh / texture, object renamed <name>__og), "oeorig/{m,t}/<name>" (current ones)
-// and "AtlasGame|AtlasShopGuns/<sprite>_og" (OG AG / ASG). Everything is decided by name, so nothing has to be remembered per object.
+// "AtlasGame|AtlasShopGuns/<sprite>_og" (OG AG / ASG) and PNGs in <app>/OGWeapons/{og,cur}/. Everything is decided by name, so nothing has to be remembered per object.
 static BOOL gOgAll, gOgNoHud, gOgTouched, gOgReady;
 static NSMutableSet *gOgKeys, *gOgAsg, *gOgMiss;
 static void OgLoad(void) {
@@ -4071,18 +4071,44 @@ static void OgSwap(void *obj, void *getM, void *setM, NSString *dir, BOOL og) {
     if (!o) return;
     void *a[1] = { o }; Inv(setM, obj, a);
 }
-static void OgRenderers(void *w, BOOL og) {
-    for (int skin = 0; skin < 2; skin++) {
-        const char *cn = skin ? "SkinnedMeshRenderer" : "MeshFilter"; void *arr = NULL;
-        long long n = CompsInChildren(w, "UnityEngine", "UnityEngine", cn, &arr);
-        for (long long i = 0; i < n && i < 64; i++) {
-            void *c = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &c, 8) || !c) continue;
-            OgSwap(c, MethodOn("UnityEngine", "UnityEngine", cn, "get_sharedMesh", 0), MethodOn("UnityEngine", "UnityEngine", cn, "set_sharedMesh", 1), @"m", og);
+// skinned guns: this build has no SkinnedMeshRenderer.set_sharedMesh, so the patched IPA gives every one an inactive child "__ogm"
+// holding the OG mesh + OG material. Swapping = show that child and hide the original renderer.
+static void OgSkinned(void *w, BOOL og) {
+    void *arr = NULL; long long n = CompsInChildren(w, "UnityEngine", "UnityEngine", "SkinnedMeshRenderer", &arr);
+    if (n <= 0) return;
+    void *act = MethodOn("UnityEngine", "UnityEngine", "GameObject", "get_activeSelf", 0), *setAct = MethodOn("UnityEngine", "UnityEngine", "GameObject", "SetActive", 1);
+    void *getEn = MethodOn("UnityEngine", "UnityEngine", "Renderer", "get_enabled", 0), *setEn = MethodOn("UnityEngine", "UnityEngine", "Renderer", "set_enabled", 1);
+    void *getL = MethodOn("UnityEngine", "UnityEngine", "GameObject", "get_layer", 0), *setL = MethodOn("UnityEngine", "UnityEngine", "GameObject", "set_layer", 1);
+    if (!act || !setAct || !getEn || !setEn) return;
+    for (long long i = 0; i < n && i < 64; i++) {
+        void *c = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &c, 8) || !c) continue;
+        void *go = GOOf(c); if (!go || ![NameOf(go) isEqualToString:@"__ogm"]) continue;
+        void *parent = TParent(GetTransform(c)), *orig = NULL;
+        for (long long j = 0; j < n && j < 64 && !orig; j++) {
+            void *o = NULL; if (j != i && SafeRead((char *)arr + 0x20 + j * 8, &o, 8) && o && GetTransform(o) == parent) orig = o;
         }
+        if (!orig) continue;
+        void *bx = Inv(act, go, NULL), *bx2 = Inv(getEn, orig, NULL); BOOL on = NO, en = NO;
+        if (!bx || !bx2 || !SafeRead((char *)bx + 0x10, &on, 1) || !SafeRead((char *)bx2 + 0x10, &en, 1)) continue;
+        BOOL yes = YES, no = NO; void *ay[1] = { &yes }, *an[1] = { &no };
+        if (og) {
+            if (!on || en) { Inv(setAct, go, ay); Inv(setEn, orig, an); }
+            void *lb = getL ? Inv(getL, GOOf(orig), NULL) : NULL; int layer = 0;
+            if (setL && lb && SafeRead((char *)lb + 0x10, &layer, 4)) { void *al[1] = { &layer }; Inv(setL, go, al); }
+        } else if (on) { Inv(setAct, go, an); Inv(setEn, orig, ay); }
     }
-    void *arr = NULL; long long n = CompsInChildren(w, "UnityEngine", "UnityEngine", "Renderer", &arr);
+}
+static void OgRenderers(void *w, BOOL og) {
+    OgSkinned(w, og);
+    void *arr = NULL; long long n = CompsInChildren(w, "UnityEngine", "UnityEngine", "MeshFilter", &arr);
+    for (long long i = 0; i < n && i < 64; i++) {
+        void *c = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &c, 8) || !c) continue;
+        OgSwap(c, MethodOn("UnityEngine", "UnityEngine", "MeshFilter", "get_sharedMesh", 0), MethodOn("UnityEngine", "UnityEngine", "MeshFilter", "set_sharedMesh", 1), @"m", og);
+    }
+    arr = NULL; n = CompsInChildren(w, "UnityEngine", "UnityEngine", "Renderer", &arr);
     for (long long i = 0; i < n && i < 64; i++) {
         void *r = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &r, 8) || !r) continue;
+        if ([ObjClassName(r) isEqualToString:@"SkinnedMeshRenderer"]) continue;
         void *sm = Inv(MethodOn("UnityEngine", "UnityEngine", "Renderer", "get_sharedMaterial", 0), r, NULL); if (!sm) continue;
         void *gt = MethodOn("UnityEngine", "UnityEngine", "Material", "get_mainTexture", 0);
         void *tx = Inv(gt, sm, NULL); if (!tx) continue;
@@ -4091,50 +4117,24 @@ static void OgRenderers(void *w, BOOL og) {
         OgSwap(m ?: sm, gt, MethodOn("UnityEngine", "UnityEngine", "Material", "set_mainTexture", 1), @"t", og);
     }
 }
+// remember which icons belong to swapped guns (the pictures themselves are changed by OgIcons)
 static void OgSprites(void *w, BOOL og) {
     NSDictionary *m = WkMap(w); if (!m) return;
     for (NSString *f in @[@"nameSpritePreview", @"nameSpriteShootBtn"]) {
-        NSString *cur = WkReadStr(w, m, f); if (!cur.length) continue;
-        NSString *base = OgStrip(cur, @"_og"), *want = base;
-        if (og && !gOgNoHud && OgRes([@"AtlasGame/" stringByAppendingString:[base stringByAppendingString:@"_og"]])) want = [base stringByAppendingString:@"_og"];
-        if ([base.uppercaseString hasPrefix:@"AG_"]) {
-            NSString *asg = [@"ASG_" stringByAppendingString:[base substringFromIndex:3]].lowercaseString;
-            if (og != [gOgAsg containsObject:asg]) { if (og) [gOgAsg addObject:asg]; else [gOgAsg removeObject:asg]; OgSave(); }
-        }
-        if (![cur isEqualToString:want]) WkWriteStr(w, m, f, want);
+        NSString *cur = WkReadStr(w, m, f).lowercaseString; if (![cur hasPrefix:@"ag_"]) continue;
+        NSString *k = [cur substringFromIndex:3];
+        if (og != [gOgAsg containsObject:k]) { if (og) [gOgAsg addObject:k]; else [gOgAsg removeObject:k]; OgSave(); }
     }
 }
-// shop / list pictures (ASG) that are already on screen as NGUI UITexture
-static void OgShopIcons(void) {
-    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < 0.5) return; last = now;
-    const char *img = "Assembly-CSharp";
-    void *ty = TypeObj(img, "", "UITexture");
-    if (!ty) { img = "Assembly-CSharp-firstpass"; ty = TypeObj(img, "", "UITexture"); }
-    void *find = MethodOn("UnityEngine", "UnityEngine", "Object", "FindObjectsOfType", 1); if (!ty || !find) return;
-    void *args[1] = { ty }; void *arr = Inv(find, NULL, args); long long n = 0;
-    if (!arr || !SafeRead((char *)arr + 0x18, &n, 8) || n <= 0 || n > 2000) return;
-    void *gt = MethodOn(img, "", "UITexture", "get_mainTexture", 0), *st = MethodOn(img, "", "UITexture", "set_mainTexture", 1);
-    for (long long i = 0; i < n; i++) {
-        void *u = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &u, 8) || !u) continue;
-        void *tx = Inv(gt, u, NULL); if (!tx) continue;
-        NSString *tn = NameOf(tx); if (![tn.uppercaseString hasPrefix:@"ASG_"]) continue;
-        NSString *base = OgStrip(tn, @"_og"); BOOL isOg = base.length != tn.length;
-        BOOL want = !gOgNoHud && (gOgAll || [gOgAsg containsObject:base.lowercaseString]);
-        if (want == isOg) continue;
-        void *o = OgRes([NSString stringWithFormat:@"AtlasShopGuns/%@%@", base, want ? @"_og" : @""]);
-        if (o && st) { void *a[1] = { o }; Inv(st, u, a); }
-    }
-}
+static void OgIcons(void);   // defined after the texture helpers
 static void OgTick(void) {   // 0.1 s, from Enforce
     if (gVer != 656 || !IL2Ready()) return;
     OgLoad();
     if (gOgAll || gOgKeys.count) gOgTouched = YES;
     if (!gOgTouched) return;
-    OgShopIcons();
-    if (!MyPlayer()) return;
-    void *w = HeldWeaponCached(); if (!w || !UAlive(w)) return;
-    BOOL og = OgWanted(WkKeyOf(w));
-    OgRenderers(w, og); OgSprites(w, og);
+    void *w = MyPlayer() ? HeldWeaponCached() : NULL;
+    if (w && UAlive(w)) { BOOL og = OgWanted(WkKeyOf(w)); OgRenderers(w, og); OgSprites(w, og); }
+    OgIcons();
 }
 // the OG AG picture shipped in the patched IPA (<app>/OGWeapons/<weapon id>.png)
 static UIImage *OgPicture(const char *wid) {
@@ -5471,6 +5471,90 @@ static BOOL POIMatch(NSString *lo, int poi) {
 }
 static BOOL PosOK(V3 p) { return p.x == p.x && p.y == p.y && p.z == p.z && fabsf(p.x) < 1e5f && fabsf(p.y) < 1e5f && fabsf(p.z) < 1e5f; }
 // spawn list entries: @[name, x, y, z]
+// ===================== OG ICONS (weapon slot + shop) =====================
+static NSMutableDictionary *gOgPainted; static NSString *gOgIconLog = @"no weapon icon seen yet";
+// writes the OG (or current) PNG over the sprite's rectangle inside the game's own icon atlas
+static BOOL OgPaint(void *tex, NSString *name, BOOL og, int x, int y, int w, int h) {
+    NSString *p = [NSString stringWithFormat:@"%@/OGWeapons/%@/%@.png", NSBundle.mainBundle.bundlePath, og ? @"og" : @"cur", name];
+    UIImage *im = [UIImage imageWithContentsOfFile:p]; void *tk = SkTexK();
+    if (!im || !tk || !IL2XReady() || w < 1 || h < 1 || w > 1024 || h > 1024) return NO;
+    void *hm = MethodOn("UnityEngine", "UnityEngine", "Texture", "get_height", 0), *hb = hm ? Inv(hm, tex, NULL) : NULL; int th = 0;
+    if (!hb || !SafeRead((char *)hb + 0x10, &th, 4) || y + h > th) return NO;
+    void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
+    void *ck = img ? gIL2.class_from_name(img, "UnityEngine", "Color") : NULL;
+    void *sp = IL2FindMethod(tk, "SetPixels", 6), *sp5 = sp ? NULL : IL2FindMethod(tk, "SetPixels", 5);
+    if (!ck || !(sp || sp5)) return NO;
+    unsigned char *px = (unsigned char *)calloc((size_t)w * h, 4); if (!px) return NO;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef g = CGBitmapContextCreate(px, w, h, 8, (size_t)w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!g) { free(px); return NO; }
+    CGContextDrawImage(g, CGRectMake(0, 0, w, h), im.CGImage); CGContextRelease(g);
+    void *arr = gX.array_new(ck, (unsigned long)w * h); BOOL ok = NO;
+    if (arr) {
+        float *f = (float *)((char *)arr + 0x20);
+        for (int row = 0; row < h; row++) for (int col = 0; col < w; col++) {
+            const unsigned char *s = px + ((size_t)(h - 1 - row) * w + col) * 4; float *d = f + ((size_t)row * w + col) * 4; float a = s[3] / 255.f;
+            for (int i = 0; i < 3; i++) d[i] = a > 0 ? MIN(1.f, (s[i] / 255.f) / a) : 0;
+            d[3] = a;
+        }
+        int gy = th - y - h, mip = 0; void *args[6] = { &x, &gy, &w, &h, arr, &mip };
+        ok = SkInv(sp ? sp : sp5, tex, args) && SkApplyTex(tk, tex);
+    }
+    free(px); return ok;
+}
+static BOOL OgIconWanted(NSString *lower) {   // lower = "ag_x" / "asg_x"
+    NSRange r = [lower rangeOfString:@"_"]; if (r.location == NSNotFound || gOgNoHud) return NO;
+    return gOgAll || [gOgAsg containsObject:[lower substringFromIndex:r.location + 1]];
+}
+static long long OgFindNGUI(const char *cn, const char **img, void **arr) {
+    *img = "Assembly-CSharp"; void *ty = TypeObj(*img, "", cn);
+    if (!ty) { *img = "Assembly-CSharp-firstpass"; ty = TypeObj(*img, "", cn); }
+    void *find = MethodOn("UnityEngine", "UnityEngine", "Object", "FindObjectsOfType", 1); if (!ty || !find) return 0;
+    void *args[1] = { ty }; *arr = Inv(find, NULL, args); long long n = 0;
+    if (!*arr || !SafeRead((char *)*arr + 0x18, &n, 8) || n <= 0 || n > 20000) return 0;
+    return n;
+}
+static void OgIcons(void) {
+    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < 0.09) return; last = now;
+    if (!gOgPainted) gOgPainted = [NSMutableDictionary dictionary];
+    const char *img = NULL; void *arr = NULL;
+    // 1) NGUI UISprite on the runtime-built atlas (weapon slot)
+    long long n = OgFindNGUI("UISprite", &img, &arr);
+    if (n > 0) {
+        void *gn = MethodOn(img, "", "UISprite", "get_spriteName", 0), *ga = MethodOn(img, "", "UISprite", "get_atlas", 0);
+        void *gs = MethodOn(img, "", "UIAtlas", "GetSprite", 1), *gt = MethodOn(img, "", "UIAtlas", "get_texture", 0);
+        for (long long i = 0; i < n && gn && ga && gs && gt; i++) {
+            void *u = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &u, 8) || !u) continue;
+            void *ns = Inv(gn, u, NULL); NSString *name = ns ? ReadMStr(ns).lowercaseString : nil;
+            if (!([name hasPrefix:@"ag_"] || [name hasPrefix:@"asg_"])) continue;
+            void *atlas = Inv(ga, u, NULL); if (!atlas) continue;
+            void *tex = Inv(gt, atlas, NULL); if (!tex) continue;
+            NSString *key = [NSString stringWithFormat:@"%p|%@", tex, name];
+            BOOL want = OgIconWanted(name), have = [gOgPainted[key] boolValue];
+            if (want == have) continue;
+            void *args[1] = { ns }; void *sd = Inv(gs, atlas, args); if (!sd) continue;
+            int v[4] = { 0, 0, 0, 0 }; NSArray *names = @[@"x", @"y", @"width", @"height"];
+            for (NSArray *f in FieldList(sd)) { NSUInteger k = [names indexOfObject:f[0]]; if (k != NSNotFound) SafeRead((char *)sd + [f[2] intValue], &v[k], 4); }
+            BOOL ok = OgPaint(tex, name, want, v[0], v[1], v[2], v[3]);
+            gOgIconLog = [NSString stringWithFormat:@"%@ at %d,%d %dx%d: %@", name, v[0], v[1], v[2], v[3], ok ? @"painted" : @"FAILED (no picture or atlas not writable)"];
+            gOgPainted[key] = @(want);   // one try per change, also when it failed
+        }
+    }
+    // 2) NGUI UITexture showing a single picture (shop)
+    n = OgFindNGUI("UITexture", &img, &arr); if (n <= 0) return;
+    void *gm = MethodOn(img, "", "UITexture", "get_mainTexture", 0), *sm = MethodOn(img, "", "UITexture", "set_mainTexture", 1);
+    for (long long i = 0; i < n && gm && sm; i++) {
+        void *u = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &u, 8) || !u) continue;
+        void *tx = Inv(gm, u, NULL); if (!tx) continue;
+        NSString *tn = NameOf(tx), *low = tn.lowercaseString; if (!([low hasPrefix:@"ag_"] || [low hasPrefix:@"asg_"])) continue;
+        NSString *base = OgStrip(tn, @"_og"); BOOL isOg = base.length != tn.length, want = OgIconWanted(base.lowercaseString);
+        if (want == isOg) continue;
+        void *o = OgRes([NSString stringWithFormat:@"%@/%@%@", [low hasPrefix:@"asg_"] ? @"AtlasShopGuns" : @"AtlasGame", base, want ? @"_og" : @""]);
+        if (o) { void *a[1] = { o }; Inv(sm, u, a); }
+    }
+}
+
 static NSArray *SpawnEntry(NSString *n, V3 p) { return @[n, @(p.x), @(p.y), @(p.z)]; }
 static void GatherSpawns(NSMutableArray *out, void *tarr, long long tn) {
     void *arr = NULL; long long n = LiveActive(&arr);
@@ -7377,7 +7461,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     [self tact:@"Diag" icon:nil pg:12 span:1 act:^{
         NSDictionary *sn = WkSnapshot(); int ix = sn ? WkIcoFind(OgStrip(sn[@"sp"] ?: @"", @"_og"), gWkCurKey, sn[@"dn"]) : -1;
         [me logStr:[NSString stringWithFormat:@"Icon match: object '%@', preview sprite '%@', default name '%@' -> %@", gWkCurKey ?: @"-", sn[@"sp"] ?: @"-", sn[@"dn"] ?: @"-", ix >= 0 ? [NSString stringWithFormat:@"%s (%s, %s)", kWkIco[ix].name, kWkIco[ix].wid, kWkIco[ix].sprite] : @"no built-in picture"]];
-        [me logStr:WkDiag()]; [me setInfo:@"Weapon diagnostics - see Log tab"]; }];
+        [me logStr:WkDiag()]; [me logStr:[@"OG icon: " stringByAppendingString:gOgIconLog]]; [me setInfo:@"Weapon diagnostics - see Log tab"]; }];
     [self gridEnd:12];
     [self header:@"TUNING (x THE WEAPON'S OWN VALUE)" pg:12];
     static const float lo[WK_N] = { 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.f }, hi[WK_N] = { 20.f, 20.f, 100.f, 20.f, 5.f, 20.f, 5.f }, tm[WK_N] = { 100.f, 100.f, 1000.f, 50.f, 10.f, 100.f, 10.f };

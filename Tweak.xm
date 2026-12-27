@@ -1,4 +1,4 @@
-// v27.9: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v28.0: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v27.9): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v28.0): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -6843,19 +6843,19 @@ static NSString *TxReplace(NSArray *t, UIImage *im) {
 static int gHwPack = -1, gHwUrgent; static BOOL gHwSkyDue;
 static NSMutableDictionary *gHwNum, *gHwCur;   // texture instance id -> picture number / pack now shown
 static __weak UILabel *gHwLabel;
-static NSString *const kHwDir[5] = { @"v", @"halloween", @"ww2", @"future", @"random" };
+static NSString *const kHwDir[8] = { @"v", @"halloween", @"ww2", @"future", @"random", @"summer", @"winter", @"spring" };
 static NSString *HwPath(NSString *f) { return [NSString stringWithFormat:@"%@/OEPacks/%@", NSBundle.mainBundle.bundlePath, f]; }
 static NSString *HwFlag(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_texture_pack"]; }
 static void HwLoad(void) {
     if (gHwPack >= 0) return;
     gHwPack = [[NSString stringWithContentsOfFile:HwFlag() encoding:NSUTF8StringEncoding error:nil] intValue];
-    if (gHwPack < 0 || gHwPack > 4) gHwPack = 0;
+    if (gHwPack < 0 || gHwPack > 7) gHwPack = 0;
     gHwNum = [NSMutableDictionary dictionary]; gHwCur = [NSMutableDictionary dictionary];
     if (gHwPack) { gHwUrgent = 8; gHwSkyDue = YES; }
 }
 static NSDictionary *HwList(int pack) {   // "name|w|h" -> n
-    static NSDictionary *c[5];
-    if (pack < 1 || pack > 4) return nil;
+    static NSDictionary *c[8];
+    if (pack < 1 || pack > 7) return nil;
     if (!c[pack]) {
         NSMutableDictionary *m = [NSMutableDictionary dictionary];
         for (NSString *l in [[NSString stringWithContentsOfFile:HwPath([kHwDir[pack] stringByAppendingString:@"/list.txt"]) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
@@ -6867,8 +6867,8 @@ static NSDictionary *HwList(int pack) {   // "name|w|h" -> n
     return c[pack];
 }
 static BOOL HwHas(int pack, int num) {
-    static NSMutableSet *s[5];
-    if (pack < 1 || pack > 4) return NO;
+    static NSMutableSet *s[8];
+    if (pack < 1 || pack > 7) return NO;
     if (!s[pack]) s[pack] = [NSMutableSet setWithArray:HwList(pack).allValues];
     return [s[pack] containsObject:@(num)];
 }
@@ -6901,7 +6901,7 @@ static void HwPass(double budget) {
         NSNumber *iid = @(HwInt(gid, t)), *num = gHwNum[iid];
         if (!num) {
             void *ns = Inv(gn, t, NULL); NSString *key = [NSString stringWithFormat:@"%@|%d|%d", ns ? ReadMStr(ns) : @"", HwInt(gw, t), HwInt(gh, t)];
-            num = HwList(1)[key] ?: HwList(2)[key] ?: HwList(3)[key] ?: HwList(4)[key] ?: @0; gHwNum[iid] = num;
+            num = HwList(1)[key] ?: HwList(2)[key] ?: HwList(3)[key] ?: HwList(4)[key] ?: HwList(5)[key] ?: HwList(6)[key] ?: HwList(7)[key] ?: @0; gHwNum[iid] = num;
         }
         if (!num.intValue) continue;
         int want = HwHas(gHwPack, num.intValue) ? gHwPack : 0, cur = [gHwCur[iid] intValue];
@@ -6937,7 +6937,7 @@ static void HwTick(void) {
     last = now; BOOL urgent = gHwUrgent > 0; if (urgent) gHwUrgent--;
     HwPass(urgent ? 0 : 0.008);
     if (gHwSkyDue && SkTexK()) { gHwSkyDue = NO; HwSky(); }
-    gHwLabel.text = gHwPack ? [NSString stringWithFormat:@"%@ is ON - %lu textures swapped", @[@"", @"Halloween", @"World War II", @"Futuristic", @"Random"][gHwPack], (unsigned long)gHwCur.count] : @"All packs OFF - original textures";
+    gHwLabel.text = gHwPack ? [NSString stringWithFormat:@"%@ is ON - %lu textures swapped", @[@"", @"Halloween", @"World War II", @"Futuristic", @"Random", @"Summer", @"Winter", @"Spring"][gHwPack], (unsigned long)gHwCur.count] : @"All packs OFF - original textures";
 }
 static NSString *TxRestore(NSArray *t) {
     NSString *key = t[1]; TxTick(); [gTxOn removeObjectForKey:key]; [gTxDone removeObjectForKey:key];
@@ -8668,16 +8668,16 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     y += 46;
     OgLabel(sv, CGRectMake(4, y, W - 8, 22), @"COMMUNITY TEXTURE PACKS", 14, UIFontWeightBlack, OgC(0xffa94d, 1), NSTextAlignmentLeft); y += 24;
     UILabel *st = OgLabel(sv, CGRectMake(4, y, W - 8, 18), @"All packs OFF - original textures", 11, UIFontWeightSemibold, OgC(0x999999, 1), NSTextAlignmentLeft); gHwLabel = st; y += 24;
-    NSArray *packs = @[@[@"\U0001F383 HALLOWEEN", @"Made by DevilHackZ"], @[@"\u2694\uFE0F WORLD WAR II TRIBUTE", @"Made by Deadpool"], @[@"\U0001F680 FUTURISTIC", @"Made by Deadpool"], @[@"\U0001F3B2 BLOCK CITY WARS RANDOM", @"Made by Deadpool"]];
-    static const int c1[4] = { 0x431407, 0x1f2a12, 0x06283d, 0x4a0d33 }, c2[4] = { 0x2a0f4a, 0x3f3a22, 0x312e81, 0x1e1b4b };
-    for (int k = 0; k < 4; k++) {
+    NSArray *packs = @[@[@"\U0001F383 HALLOWEEN", @"Made by DevilHackZ"], @[@"\u2694\uFE0F WORLD WAR II TRIBUTE", @"Made by Deadpool"], @[@"\U0001F680 FUTURISTIC", @"Made by Deadpool"], @[@"\U0001F3B2 BLOCK CITY WARS RANDOM", @"Made by Deadpool"], @[@"\u2600\uFE0F SUMMER", @"Made by Croc"], @[@"\u2744\uFE0F WINTER", @"Made by Croc"], @[@"\U0001F338 SPRING", @"Made by Croc"]];
+    static const int c1[7] = { 0x431407, 0x1f2a12, 0x06283d, 0x4a0d33, 0x9a3412, 0x0c4a6e, 0x14532d }, c2[7] = { 0x2a0f4a, 0x3f3a22, 0x312e81, 0x1e1b4b, 0x0e7490, 0x334155, 0x9d174d };
+    for (int k = 0; k < 7; k++) {
         UIView *card = OgCard(sv, CGRectMake(0, y, W, 96), c1[k], c2[k]);
         OgLabel(card, CGRectMake(14, 6, W - 28, 22), packs[k][0], 14, UIFontWeightBlack, UIColor.whiteColor, NSTextAlignmentLeft);
         OgLabel(card, CGRectMake(14, 29, W - 28, 16), packs[k][1], 11, UIFontWeightBold, OgC(0xffd27a, 1), NSTextAlignmentLeft);
         int pack = k + 1;
         OgButton(card, CGRectMake(12, 52, (W - 32) / 2, 34), @"TURN OFF", 0x334155, 0x475569, ^{ if (gHwPack == pack) HwSet(0); });
         OgButton(card, CGRectMake(20 + (W - 32) / 2, 52, (W - 32) / 2, 34), @"TURN ON", 0x15803d, 0x22c55e, ^{
-            if (!HwList(pack).count) { [me setInfo:@"Install the v8 IPA first"]; return; } HwSet(pack); HwTick(); });
+            if (!HwList(pack).count) { [me setInfo:@"Install the v9 IPA first"]; return; } HwSet(pack); HwTick(); });
         y += 104;
     }
     HwLoad();

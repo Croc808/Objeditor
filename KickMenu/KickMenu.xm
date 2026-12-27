@@ -14,20 +14,26 @@ typedef void *(*fn_class_get_methods)(void *, void **);
 typedef const char *(*fn_method_get_name)(void *);
 typedef unsigned (*fn_method_param_count)(void *);
 typedef void *(*fn_runtime_invoke)(void *, void *, void **, void **);
+typedef void *(*fn_object_get_class)(void *);
+typedef void *(*fn_class_get_parent)(void *);
+typedef const char *(*fn_class_get_name)(void *);
+typedef void *(*fn_string_new)(const char *);
 
 // Only the il2cpp exports that the main ObjEditor tweak already proves exist in this game build.
 static fn_domain_get pDomain; static fn_domain_assembly_open pAsmOpen; static fn_assembly_get_image pImg;
 static fn_class_from_name pClsName; static fn_class_get_methods pMethods; static fn_method_get_name pMName;
 static fn_method_param_count pMParams; static fn_runtime_invoke pInvoke;
+static fn_object_get_class pObjClass; static fn_class_get_parent pParent; static fn_class_get_name pClsNm; static fn_string_new pStrNew;
 
 static void *kPN, *kPP;                                   // PhotonNetwork, PhotonPlayer classes
-static void *mInRoom, *mOthers, *mClose, *mName, *mID;    // methods
+static void *mInRoom, *mOthers, *mClose, *mName, *mID, *mProps;    // methods (mProps = PhotonPlayer.customProperties, optional)
 static NSString *gWhy = @"starting...";
 
 static BOOL KMLoadAPI(void) {
     #define KM(v, n) *(void **)&v = dlsym(RTLD_DEFAULT, "il2cpp_" n); if (!v) { gWhy = @"il2cpp_" n " missing"; return NO; }
     KM(pDomain, "domain_get") KM(pAsmOpen, "domain_assembly_open") KM(pImg, "assembly_get_image") KM(pClsName, "class_from_name")
     KM(pMethods, "class_get_methods") KM(pMName, "method_get_name") KM(pMParams, "method_get_param_count") KM(pInvoke, "runtime_invoke")
+    KM(pObjClass, "object_get_class") KM(pParent, "class_get_parent") KM(pClsNm, "class_get_name") KM(pStrNew, "string_new")
     #undef KM
     return YES;
 }
@@ -48,13 +54,19 @@ static void *KMMethod(void *cls, const char *name, unsigned nparams) {
     return NULL;
 }
 
+// Like KMMethod but also searches parent classes (Dictionary methods live on the base of Photon's Hashtable).
+static void *KMMethodChain(void *cls, const char *name, unsigned nparams) {
+    for (int depth = 0; cls && depth < 8; depth++, cls = pParent(cls)) { void *m = KMMethod(cls, name, nparams); if (m) return m; }
+    return NULL;
+}
+
 static BOOL KMResolve(void) {
     if (mClose) return YES;
     if (!KMLoadAPI()) return NO;
     kPN = KMFindClass("PhotonNetwork"); kPP = KMFindClass("PhotonPlayer");
     if (!kPN || !kPP) { gWhy = @"PhotonNetwork/PhotonPlayer not found (names scrambled in this build?)"; return NO; }
     mInRoom = KMMethod(kPN, "get_inRoom", 0); mOthers = KMMethod(kPN, "get_otherPlayers", 0); mClose = KMMethod(kPN, "CloseConnection", 1);
-    mName = KMMethod(kPP, "get_name", 0); mID = KMMethod(kPP, "get_ID", 0);
+    mName = KMMethod(kPP, "get_name", 0); mID = KMMethod(kPP, "get_ID", 0); mProps = KMMethod(kPP, "get_customProperties", 0);
     if (!mInRoom || !mOthers || !mClose || !mName || !mID) {
         gWhy = [NSString stringWithFormat:@"Photon method missing: inRoom=%d others=%d close=%d name=%d id=%d", mInRoom != 0, mOthers != 0, mClose != 0, mName != 0, mID != 0];
         mClose = NULL; return NO;
@@ -63,8 +75,49 @@ static BOOL KMResolve(void) {
 }
 
 static NSString *KMString(void *s) {                       // Il2CppString: length at +0x10, UTF-16 chars at +0x14
-    if (!s) return nil; int len = *(int *)((char *)s + 0x10); if (len <= 0 || len > 64) return nil;
+    if (!s) return nil; int len = *(int *)((char *)s + 0x10); if (len <= 0 || len > 100) return nil;
     return [NSString stringWithCharacters:(const unichar *)((char *)s + 0x14) length:len];
+}
+
+static BOOL KMTrue(void *boxedBool) { return boxedBool && *(char *)((char *)boxedBool + 0x10) != 0; }   // boxed bool: value follows the 16-byte header
+
+// object.ToString() for any managed object (strings are read directly).
+static NSString *KMObjStr(void *o) {
+    if (!o) return nil;
+    void *cls = pObjClass(o); const char *cn = cls ? pClsNm(cls) : NULL; if (!cn) return nil;
+    if (strcmp(cn, "String") == 0) return KMString(o);
+    void *m = KMMethodChain(cls, "ToString", 0); if (!m) return nil;
+    void *exc = NULL; void *r = pInvoke(m, o, NULL, &exc); return exc ? nil : KMString(r);
+}
+
+// Fallback name from PhotonPlayer.customProperties: "name", then "nick", then the first short string value.
+static NSString *KMCustomName(void *player) {
+    if (!mProps) return nil;
+    void *exc = NULL; void *props = pInvoke(mProps, player, NULL, &exc); if (exc || !props) return nil;
+    void *pc = pObjClass(props); if (!pc) return nil;
+    void *mCK = KMMethodChain(pc, "ContainsKey", 1), *mGI = KMMethodChain(pc, "get_Item", 1);
+    if (mCK && mGI) {
+        const char *keys[2] = { "name", "nick" };
+        for (int k = 0; k < 2; k++) {
+            void *key = pStrNew(keys[k]); void *args[1] = { key }; exc = NULL;
+            if (!key || !KMTrue(pInvoke(mCK, props, args, &exc)) || exc) continue;
+            exc = NULL; NSString *v = KMObjStr(pInvoke(mGI, props, args, &exc));
+            if (!exc && v.length) return v;
+        }
+    }
+    // any other value: 3..20 characters, not a "System.xxx" type name
+    void *mV = KMMethodChain(pc, "get_Values", 0); if (!mV) return nil;
+    exc = NULL; void *vals = pInvoke(mV, props, NULL, &exc); if (exc || !vals) return nil;
+    void *mGE = KMMethodChain(pObjClass(vals), "GetEnumerator", 0); if (!mGE) return nil;
+    exc = NULL; void *en = pInvoke(mGE, vals, NULL, &exc); if (exc || !en) return nil;
+    void *ec = pObjClass(en); void *mMN = KMMethodChain(ec, "MoveNext", 0), *mCur = KMMethodChain(ec, "get_Current", 0);
+    if (!mMN || !mCur) return nil;
+    for (int n = 0; n < 64; n++) {
+        exc = NULL; void *more = pInvoke(mMN, en, NULL, &exc); if (exc || !KMTrue(more)) break;
+        exc = NULL; NSString *t = KMObjStr(pInvoke(mCur, en, NULL, &exc));
+        if (!exc && t.length >= 3 && t.length <= 20 && [t rangeOfString:@"System."].location == NSNotFound) return t;
+    }
+    return nil;
 }
 
 static BOOL KMInRoom(void) {
@@ -80,6 +133,8 @@ static NSArray *KMPlayers(void) {
     for (uint64_t i = 0; i < cnt; i++) {
         void *p = el[i]; if (!p) continue; exc = NULL;
         NSString *nm = KMString(pInvoke(mName, p, NULL, &exc));
+        if (!nm.length) nm = KMCustomName(p);
+        exc = NULL;
         void *idb = pInvoke(mID, p, NULL, &exc);
         int pid = (!exc && idb) ? *(int *)((char *)idb + 0x10) : 0;
         [out addObject:@{ @"p": [NSValue valueWithPointer:p], @"label": [@"Kick: " stringByAppendingString:nm.length ? nm : [NSString stringWithFormat:@"Player %d", pid]] }];
@@ -110,11 +165,11 @@ static NSArray *KMPlayers(void) {
     UIWindow *w = [self keyWindow];
     if (!w) { __weak typeof(self) ws = self; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [ws start]; }); return; }
     self.toggle = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.toggle.frame = CGRectMake(20, 60, 160, 50);
+    self.toggle.frame = CGRectMake(180, 60, 160, 50);
     self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
     self.toggle.layer.cornerRadius = 10; self.toggle.tintColor = UIColor.whiteColor;
     [self.toggle addTarget:self action:@selector(flip) forControlEvents:UIControlEventTouchUpInside];
-    self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 120, 260, 0)];
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(180, 120, 260, 0)];
     [w addSubview:self.panel]; [w addSubview:self.toggle];
     [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     [self tick];

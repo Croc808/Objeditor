@@ -22,6 +22,7 @@
 
 static BOOL gPhOn = YES;                       // live monitor (1 s poll)
 static void (^gPhUI)(void);                    // set by the panel: redraws the Photon Host tab
+static BOOL (^gPhOpen)(void);                  // v28.3: set by the Photon tab - YES only while that tab is really on screen (no polling otherwise = no lag)
 static NSString *gPhRoom, *gPhLobNote, *gPhWhy;
 static NSArray *gPhPlayers, *gPhRows;          // players of YOUR match / rooms of the lobby
 static NSDictionary *gPhModes;                 // game mode -> @[rooms, players]
@@ -121,9 +122,19 @@ static void *PhClass(const char *name) {
     if (c) { pos[k] = [NSValue valueWithPointer:c]; return c; }
     neg[k] = @(now); return NULL;
 }
+// v28.3: cached 0-argument method lookup (also remembers "not found"). IL2MethodUp walks every method of the class (PhotonNetwork has hundreds)
+// and used to run several times per poll; the answer never changes, so it is looked up once per (class, name).
+static void *PhMeth(void *klass, const char *name) {
+    static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
+    NSString *k = [NSString stringWithFormat:@"%p|%s", klass, name]; id hit = cache[k];
+    if (hit) return hit == (id)NSNull.null ? NULL : ((NSValue *)hit).pointerValue;
+    void *m = IL2MethodUp(klass, name, 0);
+    cache[k] = m ? (id)[NSValue valueWithPointer:m] : (id)NSNull.null;
+    return m;
+}
 static void *PhCall(void *obj, void *klass, const char *name) {   // 0-argument method (instance when obj != NULL, else static)
     if (!klass || !name) return NULL;
-    void *m = IL2MethodUp(klass, name, 0); if (!m) return NULL;
+    void *m = PhMeth(klass, name); if (!m) return NULL;
     void *exc = NULL; void *r = gIL2.runtime_invoke(m, obj, NULL, &exc);
     return exc ? NULL : r;
 }
@@ -133,7 +144,7 @@ static void *PhCallAny(void *obj, void *klass, const char *const *names) {
 }
 static BOOL PhHasAny(void *klass, const char *const *names) {   // does the class (or a parent) have ANY of these 0-argument methods?
     if (!klass) return NO;
-    for (; *names; names++) if (IL2MethodUp(klass, *names, 0)) return YES;
+    for (; *names; names++) if (PhMeth(klass, *names)) return YES;
     return NO;
 }
 static void *PhCallO(void *obj, const char *const *names) {
@@ -423,13 +434,23 @@ static void PhLobbyRead(void) {
 }
 
 // ---------- the tick (called from Enforce every 0.1 s, does real work once a second) ----------
-static void PhotonHostTick(void) {
-    static CFAbsoluteTime last, lastLobby;
-    if (!gPhOn || gVer != 656 || !IL2Ready()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - last < 1.0) return; last = now;
-    PhPollRoom();
-    if (now - lastLobby > 3.0) { lastLobby = now; PhLobbyRead(); }
+// v28.3: the poll scans every live object in the scene (LivePlayers) and reads names, so doing it every second even with the menu closed
+// made the game hitch once a second. Now it runs ONLY while the Photon tab is actually on screen, every 2 s (lobby every 10 s), and
+// does one refresh the moment the tab opens. Closed menu = zero Photon work.
+static void PhSaveDB(CFAbsoluteTime now) {
     if (gPhDirty && now - gPhSaveT > 10.0) { gPhSaveT = now; gPhDirty = NO; [NSUserDefaults.standardUserDefaults setObject:PhDB() forKey:@"oe_ph_db"]; }
+}
+static void PhotonHostTick(void) {
+    static CFAbsoluteTime last, lastLobby; static BOOL wasOpen;
+    if (!gPhOn || gVer != 656 || !IL2Ready()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL open = gPhOpen ? gPhOpen() : NO;
+    if (!open) { wasOpen = NO; PhSaveDB(now); return; }
+    if (!wasOpen) { wasOpen = YES; last = 0; lastLobby = now - 8.0; }   // refresh players straight away, lobby ~2 s later (never both in one frame)
+    if (now - last < 2.0) return; last = now;
+    PhPollRoom();
+    if (now - lastLobby > 10.0) { lastLobby = now; PhLobbyRead(); }
+    PhSaveDB(now);
     if (gPhUI) gPhUI();
 }
 

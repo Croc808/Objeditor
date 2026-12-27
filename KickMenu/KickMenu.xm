@@ -7,45 +7,58 @@
 #import <string.h>
 
 typedef void *(*fn_domain_get)(void);
-typedef void *(*fn_thread_attach)(void *);
-typedef void **(*fn_domain_get_assemblies)(void *, size_t *);
+typedef void *(*fn_domain_assembly_open)(void *, const char *);
 typedef void *(*fn_assembly_get_image)(void *);
 typedef void *(*fn_class_from_name)(void *, const char *, const char *);
-typedef void *(*fn_class_get_method)(void *, const char *, int);
+typedef void *(*fn_class_get_methods)(void *, void **);
+typedef const char *(*fn_method_get_name)(void *);
+typedef unsigned (*fn_method_param_count)(void *);
 typedef void *(*fn_runtime_invoke)(void *, void *, void **, void **);
-typedef void *(*fn_object_unbox)(void *);
 
-static fn_domain_get pDomain; static fn_thread_attach pAttach; static fn_domain_get_assemblies pAsms;
-static fn_assembly_get_image pImg; static fn_class_from_name pClsName; static fn_class_get_method pMeth;
-static fn_runtime_invoke pInvoke; static fn_object_unbox pUnbox;
+// Only the il2cpp exports that the main ObjEditor tweak already proves exist in this game build.
+static fn_domain_get pDomain; static fn_domain_assembly_open pAsmOpen; static fn_assembly_get_image pImg;
+static fn_class_from_name pClsName; static fn_class_get_methods pMethods; static fn_method_get_name pMName;
+static fn_method_param_count pMParams; static fn_runtime_invoke pInvoke;
 
 static void *kPN, *kPP;                                   // PhotonNetwork, PhotonPlayer classes
 static void *mInRoom, *mOthers, *mClose, *mName, *mID;    // methods
 static NSString *gWhy = @"starting...";
 
 static BOOL KMLoadAPI(void) {
-    #define KM(v, n) *(void **)&v = dlsym(RTLD_DEFAULT, "il2cpp_" n); if (!v) return NO;
-    KM(pDomain, "domain_get") KM(pAttach, "thread_attach") KM(pAsms, "domain_get_assemblies") KM(pImg, "assembly_get_image")
-    KM(pClsName, "class_from_name") KM(pMeth, "class_get_method_from_name") KM(pInvoke, "runtime_invoke") KM(pUnbox, "object_unbox")
+    #define KM(v, n) *(void **)&v = dlsym(RTLD_DEFAULT, "il2cpp_" n); if (!v) { gWhy = @"il2cpp_" n " missing"; return NO; }
+    KM(pDomain, "domain_get") KM(pAsmOpen, "domain_assembly_open") KM(pImg, "assembly_get_image") KM(pClsName, "class_from_name")
+    KM(pMethods, "class_get_methods") KM(pMName, "method_get_name") KM(pMParams, "method_get_param_count") KM(pInvoke, "runtime_invoke")
     #undef KM
     return YES;
 }
 
 static void *KMFindClass(const char *name) {
-    size_t n = 0; void **asm_ = pAsms(pDomain(), &n);
-    for (size_t i = 0; i < n; i++) { void *img = pImg(asm_[i]); void *c = img ? pClsName(img, "", name) : NULL; if (c) return c; }
+    void *dom = pDomain(); if (!dom) return NULL;
+    static const char *asms[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
+    for (int i = 0; i < 2; i++) {
+        void *a = pAsmOpen(dom, asms[i]); void *img = a ? pImg(a) : NULL;
+        void *c = img ? pClsName(img, "", name) : NULL; if (c) return c;
+    }
+    return NULL;
+}
+
+static void *KMMethod(void *cls, const char *name, unsigned nparams) {
+    void *it = NULL, *m;
+    while ((m = pMethods(cls, &it))) { const char *n = pMName(m); if (n && strcmp(n, name) == 0 && pMParams(m) == nparams) return m; }
     return NULL;
 }
 
 static BOOL KMResolve(void) {
     if (mClose) return YES;
-    if (!KMLoadAPI()) { gWhy = @"il2cpp API not found"; return NO; }
-    pAttach(pDomain());
+    if (!KMLoadAPI()) return NO;
     kPN = KMFindClass("PhotonNetwork"); kPP = KMFindClass("PhotonPlayer");
     if (!kPN || !kPP) { gWhy = @"PhotonNetwork/PhotonPlayer not found (names scrambled in this build?)"; return NO; }
-    mInRoom = pMeth(kPN, "get_inRoom", 0); mOthers = pMeth(kPN, "get_otherPlayers", 0); mClose = pMeth(kPN, "CloseConnection", 1);
-    mName = pMeth(kPP, "get_name", 0); mID = pMeth(kPP, "get_ID", 0);
-    if (!mInRoom || !mOthers || !mClose || !mName || !mID) { mClose = NULL; gWhy = @"a Photon method was not found"; return NO; }
+    mInRoom = KMMethod(kPN, "get_inRoom", 0); mOthers = KMMethod(kPN, "get_otherPlayers", 0); mClose = KMMethod(kPN, "CloseConnection", 1);
+    mName = KMMethod(kPP, "get_name", 0); mID = KMMethod(kPP, "get_ID", 0);
+    if (!mInRoom || !mOthers || !mClose || !mName || !mID) {
+        gWhy = [NSString stringWithFormat:@"Photon method missing: inRoom=%d others=%d close=%d name=%d id=%d", mInRoom != 0, mOthers != 0, mClose != 0, mName != 0, mID != 0];
+        mClose = NULL; return NO;
+    }
     gWhy = nil; return YES;
 }
 
@@ -55,7 +68,7 @@ static NSString *KMString(void *s) {                       // Il2CppString: leng
 }
 
 static BOOL KMInRoom(void) {
-    void *exc = NULL; void *r = pInvoke(mInRoom, NULL, NULL, &exc); return (!exc && r && *(char *)pUnbox(r) != 0);
+    void *exc = NULL; void *r = pInvoke(mInRoom, NULL, NULL, &exc); return (!exc && r && *(char *)((char *)r + 0x10) != 0);
 }
 
 // Returns an array of @{@"p": NSValue(pointer), @"label": NSString}
@@ -68,7 +81,7 @@ static NSArray *KMPlayers(void) {
         void *p = el[i]; if (!p) continue; exc = NULL;
         NSString *nm = KMString(pInvoke(mName, p, NULL, &exc));
         void *idb = pInvoke(mID, p, NULL, &exc);
-        int pid = (!exc && idb) ? *(int *)pUnbox(idb) : 0;
+        int pid = (!exc && idb) ? *(int *)((char *)idb + 0x10) : 0;
         [out addObject:@{ @"p": [NSValue valueWithPointer:p], @"label": [@"Kick: " stringByAppendingString:nm.length ? nm : [NSString stringWithFormat:@"Player %d", pid]] }];
     }
     return out;

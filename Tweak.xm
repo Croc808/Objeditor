@@ -1,4 +1,4 @@
-// v28.0: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
+// v28.1: oe_wicons.h merged INTO this file (build failed with "oe_wicons.h file not found").
 // v27: Weapon Lab shows the weapon you hold with its built-in AG picture (oe_wicons.h, 165 icons) in a big hero card; matched by sprite name, object name or display name.
 // v25: Anti-fire tile (General > Immunity) + Weapon Lab engine (oe_weapon.h, merged in): per-weapon stat multipliers saved and re-applied whenever you hold the weapon; Weapon Lab section at the bottom of the Accessibility tab.
 // v24: new menu look (tile grids, gauges, compact axis rows, previews), new Accessibility tab (black bars / stretched look / stretched resolution), Voxel + Crosshair + Dev Panel + Emotes + Settings + Log rebuilt.
@@ -124,7 +124,7 @@
 #import <stdlib.h>
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
-// ===== oe_wicons.h merged in (v28.0): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
+// ===== oe_wicons.h merged in (v28.1): the 165 weapon pictures (kWkIco) for the Weapon Lab hero card - no separate header file needed =====
 // oe_wicons.h (v27) - the 165 weapon icons (AG_ pictures from the game menu) embedded as palette PNGs, so the Weapon Lab never needs a screenshot.
 // {internal weapon id, display name, AG_ sprite name ("" = none known), base64 PNG}
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -5598,7 +5598,63 @@ static long long OgFindNGUI(const char *cn, const char **img, void **arr) {
     if (!*arr || !SafeRead((char *)*arr + 0x18, &n, 8) || n <= 0 || n > 20000) return 0;
     return n;
 }
+static BOOL gTxKeep;
+static BOOL TxLoadInto(void *tex, NSData *png);
+static void *OgFindAll(const char *img, const char *cn, long long *n) {
+    void *ty = TypeObj(img, strcmp(img, "UnityEngine") ? "" : "UnityEngine", cn);
+    void *find = MethodOn("UnityEngine", "UnityEngine", "Resources", "FindObjectsOfTypeAll", 1); *n = 0; if (!ty || !find) return NULL;
+    void *args[1] = { ty }; void *arr = Inv(find, NULL, args);
+    if (!arr || !SafeRead((char *)arr + 0x18, n, 8) || *n < 0 || *n > 60000) *n = 0;
+    return arr;
+}
+static void OgAtlases(void) {   // once a second
+    static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (!gOgForce && now - last < 1.0) return; last = now;
+    if (!gOgAll && !gOgIds.count && !gOgPainted.count) return;
+    long long n = 0; int textures = 0, painted = 0;
+    // 1) the AG / ASG textures themselves (covers widgets that show the texture directly)
+    static NSMutableDictionary *shown; if (!shown) shown = [NSMutableDictionary dictionary];
+    void *arr = OgFindAll("UnityEngine", "Texture2D", &n);
+    void *gn = MethodOn("UnityEngine", "UnityEngine", "Object", "get_name", 0);
+    for (long long i = 0; i < n && gn; i++) {
+        void *t = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &t, 8) || !t) continue;
+        void *ns = Inv(gn, t, NULL); NSString *low = ns ? ReadMStr(ns).lowercaseString : nil;
+        if (!([low hasPrefix:@"ag_"] || [low hasPrefix:@"asg_"])) continue;
+        NSString *key = [NSString stringWithFormat:@"%p", t]; BOOL want = OgIconWanted(low);
+        if (want == [shown[key] boolValue]) continue;
+        NSData *png = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/OGWeapons/%@/%@.png", NSBundle.mainBundle.bundlePath, want ? @"og" : @"cur", low]];
+        gTxKeep = YES; if (TxLoadInto(t, png)) textures++; gTxKeep = NO; shown[key] = @(want);
+    }
+    // 2) every runtime icon atlas, whether or not anything is using it right now
+    const char *img = "Assembly-CSharp"; if (!TypeObj(img, "", "UIAtlas")) img = "Assembly-CSharp-firstpass";
+    arr = OgFindAll(img, "UIAtlas", &n);
+    void *gl = MethodOn(img, "", "UIAtlas", "get_spriteList", 0), *gt = MethodOn(img, "", "UIAtlas", "get_texture", 0);
+    for (long long i = 0; i < n && gl && gt; i++) {
+        void *atlas = NULL; if (!SafeRead((char *)arr + 0x20 + i * 8, &atlas, 8) || !atlas) continue;
+        void *list = Inv(gl, atlas, NULL), *items = NULL; int count = 0;
+        if (!list || !SafeRead((char *)list + 0x10, &items, 8) || !items || !SafeRead((char *)list + 0x18, &count, 4) || count <= 0 || count > 4000) continue;
+        void *tex = NULL;
+        for (int k = 0; k < count; k++) {
+            void *sd = NULL; if (!SafeRead((char *)items + 0x20 + k * 8, &sd, 8) || !sd) continue;
+            void *ns = NULL; int v[4] = { 0, 0, 0, 0 }; NSArray *names = @[@"x", @"y", @"width", @"height"];
+            for (NSArray *f in FieldList(sd)) {
+                if ([f[0] isEqualToString:@"name"]) SafeRead((char *)sd + [f[2] intValue], &ns, 8);
+                NSUInteger q = [names indexOfObject:f[0]]; if (q != NSNotFound) SafeRead((char *)sd + [f[2] intValue], &v[q], 4);
+            }
+            NSString *low = ns ? ReadMStr(ns).lowercaseString : nil;
+            if (!([low hasPrefix:@"ag_"] || [low hasPrefix:@"asg_"])) break;   // not an icon atlas
+            if (!tex) tex = Inv(gt, atlas, NULL);
+            if (!tex) break;
+            NSString *key = [NSString stringWithFormat:@"%p|%@", tex, low]; BOOL want = OgIconWanted(low);
+            if (want == [gOgPainted[key] boolValue]) continue;
+            if (OgPaint(tex, low, want, v[0], v[1], v[2], v[3])) painted++;
+            gOgPainted[key] = @(want);
+        }
+    }
+    if (textures || painted) gOgIconLog = [NSString stringWithFormat:@"changed %d icon textures, painted %d atlas pictures", textures, painted];
+}
 static void OgIcons(void) {
+    if (!gOgPainted) gOgPainted = [NSMutableDictionary dictionary];
+    OgAtlases();
     static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); static CFAbsoluteTime lastSprite; if (!gOgForce && now - last < 0.25) return; last = now;
     if (!gOgAll && !gOgIds.count && !gOgForce) { static int idle; if (++idle % 8) return; }
     if (!gOgPainted) gOgPainted = [NSMutableDictionary dictionary];
@@ -6789,7 +6845,8 @@ static BOOL TxLoadInto(void *tex, NSData *png) {
     void *bk = gIL2.class_from_name(gX.get_corlib(), "System", "Byte"), *arr = bk ? gX.array_new(bk, (unsigned long)png.length) : NULL;
     if (!(li || li2) || !arr) return NO;
     memcpy((char *)arr + 0x20, png.bytes, png.length);
-    BOOL nr = NO; void *a2[2] = { arr, &nr }, *a1[1] = { arr }, *exc = NULL;
+    BOOL nr = !gTxKeep; if (IL2FindMethod(tk, "LoadImage", 2)) { li = NULL; li2 = IL2FindMethod(tk, "LoadImage", 2); }
+    void *a2[2] = { arr, &nr }, *a1[1] = { arr }, *exc = NULL;
     void *r = gIL2.runtime_invoke(li ? li : li2, tex, li ? a1 : a2, &exc); unsigned char ok = 0;
     return !exc && r && SafeRead((char *)r + 0x10, &ok, 1) && ok;
 }
@@ -6843,7 +6900,7 @@ static NSString *TxReplace(NSArray *t, UIImage *im) {
 static int gHwPack = -1, gHwUrgent; static BOOL gHwSkyDue;
 static NSMutableDictionary *gHwNum, *gHwCur;   // texture instance id -> picture number / pack now shown
 static __weak UILabel *gHwLabel;
-static NSString *const kHwDir[8] = { @"v", @"halloween", @"ww2", @"future", @"random", @"summer", @"winter", @"spring" };
+static NSString *const kHwDir[8] = { @"v", @"halloween", @"ww2", @"future", @"random", @"space", @"winter", @"ops" };
 static NSString *HwPath(NSString *f) { return [NSString stringWithFormat:@"%@/OEPacks/%@", NSBundle.mainBundle.bundlePath, f]; }
 static NSString *HwFlag(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/oe_texture_pack"]; }
 static void HwLoad(void) {
@@ -6908,20 +6965,25 @@ static void HwPass(double budget) {
         if (want == cur) continue;
         @autoreleasepool {
             NSData *png = [NSData dataWithContentsOfFile:HwPath([NSString stringWithFormat:@"%@/%d.png", kHwDir[want], num.intValue]) options:NSDataReadingMappedIfSafe error:nil];
+            void *nm = Inv(gn, t, NULL); NSString *low = nm ? ReadMStr(nm).lowercaseString : @""; gTxKeep = [low hasPrefix:@"ag_"] || [low hasPrefix:@"asg_"];
             OEMark([NSString stringWithFormat:@"texture pack %d, picture %d", want, num.intValue]);
-            BOOL done = TxLoadInto(t, png); OEMark(nil);
+            BOOL done = TxLoadInto(t, png); gTxKeep = NO; OEMark(nil);
             if (done) {
                 if (want) gHwCur[iid] = @(want); else { [gHwCur removeObjectForKey:iid]; [gTxDone removeAllObjects]; }   // your own replacements come back
-                if (HwInt(gw, t) <= 256 && HwInt(gh, t) <= 256) {   // keep small ones loaded, so they never need swapping again
-                    int keep = want ? 32 : 0; void *ha[1] = { &keep }; SkInv(MethodOn("UnityEngine", "UnityEngine", "Object", "set_hideFlags", 1), t, ha);
-                }
             } else gHwNum[iid] = @0;
         }
         if (budget > 0 && CFAbsoluteTimeGetCurrent() - t0 > budget) { gHwUrgent = MAX(gHwUrgent, 1); break; }
     }
 }
+static int gMemWarn;
+static void OEWatchMemory(void) {
+    static BOOL on; if (on) return; on = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        gMemWarn++; OEMark([NSString stringWithFormat:@"iOS memory warning x%d (pack %d)", gMemWarn, gHwPack]); }];
+}
 // called every display frame
 static void HwTick(void) {
+    OEWatchMemory();
     if (gVer != 656 || !IL2Ready()) return;
     HwLoad();
     if (!gHwPack && !gHwCur.count && !gHwUrgent) return;
@@ -6937,7 +6999,7 @@ static void HwTick(void) {
     last = now; BOOL urgent = gHwUrgent > 0; if (urgent) gHwUrgent--;
     HwPass(urgent ? 0 : 0.008);
     if (gHwSkyDue && SkTexK()) { gHwSkyDue = NO; HwSky(); }
-    gHwLabel.text = gHwPack ? [NSString stringWithFormat:@"%@ is ON - %lu textures swapped", @[@"", @"Halloween", @"World War II", @"Futuristic", @"Random", @"Summer", @"Winter", @"Spring"][gHwPack], (unsigned long)gHwCur.count] : @"All packs OFF - original textures";
+    gHwLabel.text = gHwPack ? [NSString stringWithFormat:@"%@ is ON - %lu textures swapped", @[@"", @"Halloween", @"World War II", @"Futuristic", @"Random", @"Space", @"Christmas", @"Call of Duty"][gHwPack], (unsigned long)gHwCur.count] : @"All packs OFF - original textures";
 }
 static NSString *TxRestore(NSArray *t) {
     NSString *key = t[1]; TxTick(); [gTxOn removeObjectForKey:key]; [gTxDone removeObjectForKey:key];
@@ -6949,9 +7011,9 @@ static NSString *TxRestore(NSArray *t) {
 
 #define NPAGES 15
 #define HDR_H 42
-#define TAB_H 84
+#define TAB_H 42
 #define PILL_Y 7
-#define PILL_H 38
+#define PILL_H 36
 static const int kOrd[NPAGES]  = { 0, 1, 2, 12, 13, 14, 9, 10, 3, 4, 8, 11, 7, 5, 6 };   // tab slot -> page (Sky (10) sits right after Emotes (4))
 static const int kSlot[NPAGES] = { 0, 1, 2, 8, 9, 13, 14, 12, 10, 6, 7, 11, 3, 4, 5 };   // page -> tab slot
 // ===== v26 Weapon Lab UI state =====
@@ -7031,7 +7093,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     dispatch_once(&o, ^{
         CGRect b = UIApplication.sharedApplication.windows.firstObject.bounds;
         CGFloat W = MAX(b.size.width, b.size.height), H = MIN(b.size.width, b.size.height);
-        CGFloat pw = MAX(MIN(W * 0.46, 430), 340), ph = MIN(H * 0.84, 380);
+        CGFloat pw = MAX(MIN(W * 0.66, 600), 360), ph = MIN(H * 0.95, 460);
         m = [[OEPanel alloc] initWithFrame:CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph)];
         NSArray *pp = [NSUserDefaults.standardUserDefaults arrayForKey:@"oe_pos"];   // v21.1: remembered panel position
         if (pp.count == 2) { CGFloat fx = [pp[0] doubleValue], fy = [pp[1] doubleValue]; if (fx > 0.05 && fx < 0.95 && fy > 0.05 && fy < 0.95) m.center = CGPointMake(fx * W, fy * H); }
@@ -7084,14 +7146,14 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     NSArray *sym = @[@"person.fill", @"car.fill", @"lock.fill", @"cube.fill", @"face.smiling", @"gear", @"list.bullet.rectangle", @"antenna.radiowaves.left.and.right", @"scope", @"wrench.and.screwdriver.fill", @"cloud.fill", @"arrow.left.and.right", @"hammer.fill", @"crown.fill", @"tag.fill"];
     NSArray *names = @[@"General", @"Vehicles", @"Edit", @"Voxel", @"Emotes", @"Settings", @"Log", @"Photon", @"Crosshair", @"Dev Panel", @"Sky", @"Accessibility", @"Weapon Lab", @"OG Armory", @"Textures"];
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-    OEBtn *byPage[NPAGES]; CGFloat bw = (W - 8) / 8;
+    OEBtn *byPage[NPAGES]; CGFloat bw = (W - 8) / NPAGES;
     for (int s = 0; s < NPAGES; s++) {
-        int i = kOrd[s]; CGFloat tx = 4 + (s % 8) * bw + (s >= 8 ? bw / 2 : 0), ty = 3 + (s / 8) * (PILL_H + 2);
+        int i = kOrd[s]; CGFloat tx = 4 + s * bw, ty = 3;
         OEBtn *t = [OEBtn buttonWithType:UIButtonTypeCustom]; t.frame = CGRectMake(tx, ty, bw, PILL_H); t.layer.cornerRadius = 11;
         UIImage *im = (i == 14) ? OEHangerIcon() : (i == 11) ? OEAccessIcon() : [[UIImage systemImageNamed:sym[i] withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(2, 4, bw - 4, 18)]; iv.contentMode = UIViewContentModeCenter; iv.image = im; iv.tag = 1; [t addSubview:iv];
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(1, 23, bw - 2, 12)]; l.text = names[i]; l.tag = 2; l.textAlignment = NSTextAlignmentCenter;
-        l.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightBold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; [t addSubview:l];
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(1, 2, bw - 2, 20)]; iv.contentMode = UIViewContentModeCenter; iv.image = im; iv.tag = 1; [t addSubview:iv];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(0, 23, bw, 10)]; l.text = names[i]; l.tag = 2; l.textAlignment = NSTextAlignmentCenter;
+        l.font = [UIFont systemFontOfSize:7 weight:UIFontWeightBold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.55; [t addSubview:l];
         t.act = ^{ [me showPage:i]; }; [t addTarget:t action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
         [_tabStrip addSubview:t]; byPage[i] = t; _tx[s] = tx; _tw[s] = bw; _ty[s] = ty;
     }
@@ -8668,7 +8730,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
     y += 46;
     OgLabel(sv, CGRectMake(4, y, W - 8, 22), @"COMMUNITY TEXTURE PACKS", 14, UIFontWeightBlack, OgC(0xffa94d, 1), NSTextAlignmentLeft); y += 24;
     UILabel *st = OgLabel(sv, CGRectMake(4, y, W - 8, 18), @"All packs OFF - original textures", 11, UIFontWeightSemibold, OgC(0x999999, 1), NSTextAlignmentLeft); gHwLabel = st; y += 24;
-    NSArray *packs = @[@[@"\U0001F383 HALLOWEEN", @"Made by DevilHackZ"], @[@"\u2694\uFE0F WORLD WAR II TRIBUTE", @"Made by Deadpool"], @[@"\U0001F680 FUTURISTIC", @"Made by Deadpool"], @[@"\U0001F3B2 BLOCK CITY WARS RANDOM", @"Made by Deadpool"], @[@"\u2600\uFE0F SUMMER", @"Made by Croc"], @[@"\u2744\uFE0F WINTER", @"Made by Croc"], @[@"\U0001F338 SPRING", @"Made by Croc"]];
+    NSArray *packs = @[@[@"\U0001F383 HALLOWEEN", @"Made by DevilHackZ"], @[@"\u2694\uFE0F WORLD WAR II TRIBUTE", @"Made by Deadpool"], @[@"\U0001F680 FUTURISTIC", @"Made by Deadpool"], @[@"\U0001F3B2 BLOCK CITY WARS RANDOM", @"Made by Deadpool"], @[@"\U0001F30C SPACE", @"Made by Croc"], @[@"\U0001F384 CHRISTMAS", @"Made by Croc"], @[@"\U0001F396 CALL OF DUTY THEME", @"Fan-made by Croc"]];
     static const int c1[7] = { 0x431407, 0x1f2a12, 0x06283d, 0x4a0d33, 0x9a3412, 0x0c4a6e, 0x14532d }, c2[7] = { 0x2a0f4a, 0x3f3a22, 0x312e81, 0x1e1b4b, 0x0e7490, 0x334155, 0x9d174d };
     for (int k = 0; k < 7; k++) {
         UIView *card = OgCard(sv, CGRectMake(0, y, W, 96), c1[k], c2[k]);
@@ -8677,7 +8739,7 @@ static NSString *const kWkPreIcon[6] = { @"arrow.counterclockwise", @"flame.fill
         int pack = k + 1;
         OgButton(card, CGRectMake(12, 52, (W - 32) / 2, 34), @"TURN OFF", 0x334155, 0x475569, ^{ if (gHwPack == pack) HwSet(0); });
         OgButton(card, CGRectMake(20 + (W - 32) / 2, 52, (W - 32) / 2, 34), @"TURN ON", 0x15803d, 0x22c55e, ^{
-            if (!HwList(pack).count) { [me setInfo:@"Install the v9 IPA first"]; return; } HwSet(pack); HwTick(); });
+            if (!HwList(pack).count) { [me setInfo:@"Install the v10 IPA first"]; return; } HwSet(pack); HwTick(); });
         y += 104;
     }
     HwLoad();

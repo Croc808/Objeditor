@@ -24,23 +24,32 @@
     [self setInfo:d ? [NSString stringWithFormat:@"Selected %@  actor #%@  %@", d[@"id"], d[@"actor"], d[@"name"]] : @"Nothing there"];
     [self phRefresh];
 }
+// v28.3: one tap kicks (the old "tap twice within 0.1 s" arming was impossible to hit). A 0.35 s debounce stops accidental double fires;
+// the button flashes SENT (green) or FAILED (orange + shake) and the full reason goes to the info bar + Log tab.
+- (BOOL)phOnScreen {
+    if (_page != 7 || !self.window || self.window.hidden) return NO;
+    for (UIView *v = self; v; v = v.superview) if (v.hidden || v.alpha < 0.01) return NO;
+    return YES;
+}
+- (void)phKickRun:(NSString *)sx btn:(PhKickButton *)btn {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gPhArmT < 0.35) return;
+    gPhArmT = now; gPhArmID = sx;
+    NSString *r = PhKick(sx);
+    [self phLog:r];
+    BOOL ok = [r hasPrefix:@"Kick sent"];
+    [btn flash:ok ? @"SENT" : @"FAILED" ok:ok];
+    [self phRefresh];
+}
 - (void)phKickTap {
     NSDictionary *d = PhSelected();
     if (!d) { [self setInfo:@"Select a player first (tap one in the list)"]; return; }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if ([gPhArmID isEqual:gPhSelID] && now - gPhArmT < 0.1) {
-        gPhArmID = nil; [self phLog:PhKick(gPhSelID)]; [self phRefresh]; return;
-    }
-    gPhArmID = gPhSelID; gPhArmT = now;
-    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 0.1 s to kick %@ (actor #%@) - works only as Master Client", d[@"name"], d[@"actor"]]];
+    [self phKickRun:gPhSelID btn:nil];
 }
 - (void)phKickRow:(int)i {
     if (i >= (int)gPhPlayers.count) return;
-    NSDictionary *d = gPhPlayers[i]; NSString *sx = d[@"id"];
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if ([gPhArmID isEqual:sx] && now - gPhArmT < 0.1) { gPhArmID = nil; [self phLog:PhKick(sx)]; [self phRefresh]; return; }
-    gPhArmID = sx; gPhArmT = now;
-    [self setInfo:[NSString stringWithFormat:@"Tap Kick again within 0.1 s to kick %@ (actor #%@) - works only as Master Client", d[@"name"], d[@"actor"]]];
+    NSDictionary *d = gPhPlayers[i];
+    [self phKickRun:d[@"id"] btn:(i < (int)gPhKickBtns.count ? gPhKickBtns[i] : nil)];
 }
 - (void)phMsgRow:(int)i {
     if (i >= (int)gPhPlayers.count) return;
@@ -54,7 +63,7 @@
 - (void)buildPhotonPage {
     __unsafe_unretained OEPanel *me = self; const int pg = 7;
     [self note:@"PHOTON HOST: live lobby stats + the players of your match with Photon actor number and a permanent SX- ID. Tap a player to select. KICK uses Photon's own CloseConnection and only works while YOU are Master Client; otherwise it says why it is unavailable. Pickup spawning is not offered." pg:pg];
-    [self check:@"Live monitor (polls once a second)" pg:pg on:gPhOn act:^(BOOL on) {
+    [self check:@"Live monitor (updates only while this tab is open)" pg:pg on:gPhOn act:^(BOOL on) {
         gPhOn = on; [me setInfo:on ? @"Photon Host monitor ON" : @"Photon Host monitor OFF"]; [me phRefresh]; }];
     [self action:@"Refresh now" pg:pg act:^{ PhPollRoom(); PhLobbyRead(); [me phRefresh]; [me setInfo:@"Photon Host refreshed"]; }];
     [self action:@"Copy players + actor IDs + lobby report" pg:pg act:^{
@@ -77,12 +86,13 @@
     for (int i = 0; i < 16; i++) {   // player rows (reused every refresh): name + inline Kick + inline Msg
         int idx = i;
         UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, 0, _cw, 34)]; row.hidden = YES;
-        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(4, 0, _cw - 4 - 160, 34)];
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(4, 0, _cw - 4 - 172, 34)];
         lbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; lbl.textColor = cTxt();
         lbl.adjustsFontSizeToFitWidth = YES; lbl.minimumScaleFactor = 0.6; [row addSubview:lbl]; [_texts addObject:lbl];
-        OEBtn *kickBtn = [self miniBtn:@"Kick" frame:CGRectMake(_cw - 156, 0, 74, 34) in:row act:^{ [me phKickRow:idx]; }];
-        OEBtn *msgBtn  = [self miniBtn:@"Msg"  frame:CGRectMake(_cw - 78, 0, 74, 34) in:row act:^{ [me phMsgRow:idx]; }];
-        [_boxes addObject:kickBtn]; [_boxes addObject:msgBtn]; [_stepBtns addObject:kickBtn]; [_stepBtns addObject:msgBtn];
+        PhKickButton *kickBtn = [[PhKickButton alloc] initWithFrame:CGRectMake(_cw - 168, 0, 94, 34)];
+        kickBtn.onTap = ^{ [me phKickRow:idx]; }; [row addSubview:kickBtn];
+        OEBtn *msgBtn  = [self miniBtn:@"Msg"  frame:CGRectMake(_cw - 70, 0, 66, 34) in:row act:^{ [me phMsgRow:idx]; }];
+        [_boxes addObject:msgBtn]; [_stepBtns addObject:msgBtn];
         [_scrolls[pg] addSubview:row];
         [gPhNameLbls addObject:lbl]; [gPhKickBtns addObject:kickBtn]; [gPhMsgBtns addObject:msgBtn];
         [gPhPool addObject:row]; [gPhLayout addObject:row];
@@ -90,6 +100,7 @@
     [gPhLayout addObject:[self action:@"Drop pickups (unavailable by design)" pg:pg act:^{ [me phLog:PhDrop(nil, 0, gPhSelID)]; }]];
     [gPhLayout addObject:_phFeed];
     gPhUI = ^{ [me phRefresh]; };
+    gPhOpen = ^BOOL{ return [me phOnScreen]; };
     [self applyTheme];
     [self phRefresh];
 }
@@ -101,6 +112,7 @@
         if (i < (int)gPhPlayers.count) {
             NSDictionary *d = gPhPlayers[i];
             ((UILabel *)gPhNameLbls[i]).text = [NSString stringWithFormat:@"%@  #%@  %@%@%@", d[@"id"], d[@"actor"], d[@"name"], [d[@"master"] boolValue] ? @"  [host]" : @"", [d[@"me"] boolValue] ? @"  (you)" : @""];
+            [(PhKickButton *)gPhKickBtns[i] setKickable:![d[@"me"] boolValue] && [d[@"ptr"] isKindOfClass:NSValue.class]];
             row.hidden = NO;
         } else row.hidden = YES;
     }

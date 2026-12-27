@@ -227,7 +227,11 @@ __attribute__((unused)) static NSString *PhChatDiag(void) {
 
 // ---------- players: pointers, master status ----------
 static void *PhPtrForActor(int actor) {
-    void *pn = PhClass("PhotonNetwork"); if (!pn) return NULL;
+    void *pn = PhClass("PhotonNetwork");
+    if (!pn) {   // v28.4: scrambled PhotonNetwork - look the actor up in its player list instead
+        for (NSValue *k in PhScrambledPlayers()) { void *p = k.pointerValue; int a = 0; if (PhIntExact(p, "actorID", &a) && a == actor) return p; }
+        return NULL;
+    }
     void *list = PhCallAny(NULL, pn, kPList); long long n = PhArrLen(list);
     for (long long i = 0; i < n; i++) {
         void *p = ArrAt(list, i); if (!PhValid(p)) continue;
@@ -259,6 +263,7 @@ static NSDictionary *PhSelected(void) {
 //   methods (GetPing / FetchServerTimestamp / SendOutgoingCommands) and right before SetMasterClient (the other bool(PhotonPlayer) method).
 // The PhotonPlayer type is taken from the game's own OnPhotonPlayerConnected(PhotonPlayer) callback, so nothing is hard-coded per build.
 static NSData *gPhMeta; static NSString *gPhKCls, *gPhKMeth, *gPhMetaWhy; static BOOL gPhMetaTried;
+static NSString *gPhPL1, *gPhPL2;   // v28.4: scrambled names of PhotonNetwork's two static PhotonPlayer[] getters (playerList / otherPlayers), from the same metadata
 static BOOL PhMetaFind(void) {
     if (gPhMetaTried) return gPhKCls != nil;
     gPhMetaTried = YES;
@@ -282,7 +287,7 @@ static BOOL PhMetaFind(void) {
         if (boolType < 0 && !strcmp(n, "Equals") && MU16(m, 3) == 1) boolType = MI(m, 2);
     }
     if (ppType < 0 || boolType < 0) { gPhMetaWhy = @"PhotonPlayer / bool type not found in metadata"; return NO; }
-    int hits = 0; NSString *cn = nil, *mn = nil;
+    int hits = 0; long hitT = -1; NSString *cn = nil, *mn = nil;
     for (long t = 0; t < tN; t++) {
         if ((TI(t, 15) & 0x180) != 0x180 || TU16(t, 0) < 60) continue;   // static class with many methods
         long ms = TI(t, 17); int mc = TU16(t, 0);
@@ -294,8 +299,24 @@ static BOOL PhMetaFind(void) {
             if (!(MU16(m2, 0) & 0x10) || MU16(m2, 3) != 1 || MI(m2, 2) != boolType || PTYPE(m2) != ppType) continue;
             BOOL three = YES; for (int q = 1; q <= 3; q++) { long mq = m - q; if (!(MU16(mq, 0) & 0x10) || MU16(mq, 3) != 0) three = NO; }
             if (!three) continue;
-            hits++; cn = [NSString stringWithUTF8String:(const char *)b + strOff + TI(t, 0)]; mn = [NSString stringWithUTF8String:MNAME(m)];
+            hits++; hitT = t; cn = [NSString stringWithUTF8String:(const char *)b + strOff + TI(t, 0)]; mn = [NSString stringWithUTF8String:MNAME(m)];
         }
+    }
+    // v28.4: PhotonNetwork's player-list getters, by shape too. In the declaration order of this class the metadata has
+    //   [static PhotonPlayer get_player()] [static PhotonPlayer get_masterClient()] [static get_playerName()] [static set_playerName(1 arg)]
+    //   [static X[] get_playerList()] [static X[] get_otherPlayers()]      (the last two return the SAME type: PhotonPlayer[])
+    // so the two 0-argument static getters right after the setter that share one return type (not bool) are the player arrays.
+    if (hits == 1) {
+        long ms2 = TI(hitT, 17); int mc2 = TU16(hitT, 0);
+        #define ST0(x) ((MU16(x, 0) & 0x10) && MU16(x, 3) == 0)
+        for (int j = 0; j + 5 < mc2; j++) {
+            long m0 = ms2 + j;
+            if (!(ST0(m0) && ST0(m0 + 1) && MI(m0, 2) == ppType && MI(m0 + 1, 2) == ppType)) continue;                 // player, masterClient
+            if (!ST0(m0 + 2) || !((MU16(m0 + 3, 0) & 0x10) && MU16(m0 + 3, 3) == 1)) continue;                        // playerName getter + setter
+            if (!ST0(m0 + 4) || !ST0(m0 + 5) || MI(m0 + 4, 2) != MI(m0 + 5, 2) || MI(m0 + 4, 2) == boolType) continue; // two getters, same array type
+            gPhPL1 = [NSString stringWithUTF8String:MNAME(m0 + 4)]; gPhPL2 = [NSString stringWithUTF8String:MNAME(m0 + 5)]; break;
+        }
+        #undef ST0
     }
     #undef MI
     #undef MU16
@@ -320,6 +341,65 @@ static void *PhKickMethod(NSString **why) {
     if (!m) *why = @"scrambled CloseConnection method not found in the class";
     return m;
 }
+// ---------- v28.4: PhotonPlayer objects through the SCRAMBLED PhotonNetwork class ----------
+// Diagnostics showed this build has no "PhotonNetwork" / "PhotonPlayer" by name, and a PhotonView only stores the owner's actor NUMBER, so
+// there was no way to reach a PhotonPlayer object (-> "this player has no live Photon player object"). But CloseConnection IS resolved (by
+// metadata shape, above), and it tells us two things at runtime: the scrambled PhotonNetwork class (its declaring class) and the PhotonPlayer
+// type (its one parameter). PhotonNetwork's static player-list getters (playerList / otherPlayers) are the 0-argument static methods of that
+// class whose RETURN TYPE is PhotonPlayer[] - found by type, not by name, so nothing here depends on the scrambled names. Only those array
+// getters are ever invoked (never any other static method of the class).
+static NSArray *PhScrambledPlayers(void) {
+    static void *(*mRet)(void *); static void *(*cft)(void *); static void *(*elCls)(void *); static void *(*mCls)(void *);
+    static void *(*mParam)(void *, unsigned); static unsigned (*mFlags)(void *, unsigned *);
+    static NSMutableArray *cand; static BOOL ld;
+    if (!IL2Ready()) { gPhSclWhy = @"needs il2cpp reflection"; return nil; }
+    if (!cand) {
+        NSString *kw0 = nil; void *km0 = PhKickMethod(&kw0);   // runs the metadata scan once (sets gPhKCls / gPhPL1 / gPhPL2)
+        if (km0 && gPhKCls.length && gPhPL1.length && gPhPL2.length) {   // preferred: the two getters straight from the metadata match - no extra il2cpp exports needed
+            void *img = IL2Image("Assembly-CSharp"); void *K0 = img ? gIL2.class_from_name(img, "", gPhKCls.UTF8String) : NULL;
+            NSMutableArray *c0 = [NSMutableArray array];
+            for (NSString *nm in @[ gPhPL1, gPhPL2 ]) { void *m = K0 ? IL2FindMethod(K0, nm.UTF8String, 0) : NULL; if (m) [c0 addObject:[NSValue valueWithPointer:m]]; }
+            if (c0.count) { cand = c0; gPhSclWhy = [NSString stringWithFormat:@"scrambled PhotonNetwork '%@': %lu player-list getter(s) from metadata", gPhKCls, (unsigned long)c0.count]; }
+        }
+    }
+    if (!cand) {
+        if (!ld) { ld = YES;
+            *(void **)&mRet = dlsym(RTLD_DEFAULT, "il2cpp_method_get_return_type"); *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_class_from_type");
+            *(void **)&elCls = dlsym(RTLD_DEFAULT, "il2cpp_class_get_element_class"); *(void **)&mCls = dlsym(RTLD_DEFAULT, "il2cpp_method_get_class");
+            *(void **)&mParam = dlsym(RTLD_DEFAULT, "il2cpp_method_get_param"); *(void **)&mFlags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
+        if (!mRet || !cft || !elCls || !mParam) {
+            gPhSclWhy = [NSString stringWithFormat:@"il2cpp exports missing: method_get_return_type=%d class_from_type=%d class_get_element_class=%d method_get_param=%d", mRet != 0, cft != 0, elCls != 0, mParam != 0];
+            return nil;
+        }
+        NSString *kw = nil; void *km = PhKickMethod(&kw);   // (retried every poll until it resolves; the metadata scan itself only runs once)
+        if (!km) { gPhSclWhy = [@"CloseConnection not resolved: " stringByAppendingString:kw ?: @"?"]; return nil; }
+        void *K = mCls ? mCls(km) : NULL;
+        if (!K && gPhKCls) { void *img = IL2Image("Assembly-CSharp"); K = img ? gIL2.class_from_name(img, "", gPhKCls.UTF8String) : NULL; }
+        void *pt = mParam(km, 0); void *PP = pt ? cft(pt) : NULL;
+        if (!K || !PP) { gPhSclWhy = @"couldn't read the PhotonNetwork class / PhotonPlayer type from CloseConnection"; return nil; }
+        NSMutableArray *c = [NSMutableArray array]; void *it = NULL, *m;
+        while ((m = gIL2.class_get_methods(K, &it))) {
+            if (gIL2.method_get_param_count(m) != 0) continue;
+            unsigned ifl = 0; if (mFlags && !(mFlags(m, &ifl) & 0x10)) continue;   // static only
+            void *rt = mRet(m); if (!rt || gIL2.type_get_type(rt) != 29) continue; // returns an SZARRAY ...
+            void *ac = cft(rt); void *ec = ac ? elCls(ac) : NULL;
+            if (ec == PP) [c addObject:[NSValue valueWithPointer:m]];               // ... of PhotonPlayer
+        }
+        cand = c;
+        gPhSclWhy = [NSString stringWithFormat:@"scrambled PhotonNetwork class '%@' has %lu PhotonPlayer[] getter(s)", gPhKCls ?: @"(found by name)", (unsigned long)c.count];
+    }
+    NSMutableArray *out = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+    for (NSValue *mv in cand) {
+        void *exc = NULL; void *arr = gIL2.runtime_invoke(mv.pointerValue, NULL, NULL, &exc); if (exc) continue;
+        long long n = PhArrLen(arr);
+        for (long long i = 0; i < n; i++) {
+            void *p = ArrAt(arr, i); if (!p || !PhLooksLikePlayerObj(p)) continue;
+            NSValue *k = [NSValue valueWithPointer:p]; if ([seen containsObject:k]) continue; [seen addObject:k]; [out addObject:k];
+        }
+    }
+    return out;
+}
+
 // ---------- KICK (Photon's own CloseConnection; the game/Photon only honours the Master Client) ----------
 static NSString *PhKick(NSString *sx) {
     if (gVer != 656 || !IL2Ready()) return @"Kick unavailable: needs the 6.5.6 build with il2cpp reflection";
@@ -331,7 +411,7 @@ static NSString *PhKick(NSString *sx) {
     // attempt locally - CloseConnection itself checks it server-side and returns false / does nothing if you are not Master Client,
     // which PhKick already reports below. Attempting it is what the real game's own UI does too; it does not pre-check locally either.
     NSValue *pv = [t[@"ptr"] isKindOfClass:NSValue.class] ? t[@"ptr"] : nil; void *p = pv ? pv.pointerValue : NULL;
-    if (!p) { void *pn = PhClass("PhotonNetwork"); int a = [t[@"actor"] intValue]; if (pn && a > 0) p = PhPtrForActor(a); }
+    if (!p) { int a = [t[@"actor"] intValue]; if (a > 0) p = PhPtrForActor(a); }   // v28.4: works without the named PhotonNetwork class too
     if (!p || !PhValid(p)) return @"Kick unavailable: this player has no live Photon player object";
     NSString *kw = nil; void *km = PhKickMethod(&kw);
     if (!km) return [@"Kick unavailable: " stringByAppendingString:kw ?: @"CloseConnection not found"];
@@ -370,6 +450,7 @@ static NSString *PhKickVerify(void) {
     { NSString *kw = nil; void *km = PhKickMethod(&kw);
       [s appendFormat:@"CloseConnection %s | metadata: %@ class/method=%@ / %@ | ", km ? "RESOLVED" : "NOT resolved", gPhMetaWhy ?: @"-", gPhKCls ?: @"-", gPhKMeth ?: @"-"];
       if (!km && kw) [s appendFormat:@"why: %@ | ", kw]; }
+    { NSArray *sp = PhScrambledPlayers(); [s appendFormat:@"scrambled player list: %lu object(s) | %@ | ", (unsigned long)sp.count, gPhSclWhy ?: @"-"]; }
     NSDictionary *sel = PhSelected();
     [s appendFormat:@"selected: %@ | ", sel ? [NSString stringWithFormat:@"%@ actor #%@ ptr %s", sel[@"id"], sel[@"actor"], PhPtrForActor([sel[@"actor"] intValue]) ? "ok" : "none"] : @"none"];
     [s appendString:@"game-side names: "];

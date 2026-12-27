@@ -10,7 +10,69 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <ctype.h>
+#import <QuartzCore/QuartzCore.h>
 #import "oe_photon.h"
+
+// ---------- v28.3: the red KICK button used next to every player name in the Photon tab ----------
+// Gradient pill with a glow, a person-with-x icon, a press animation, and a result flash (SENT in green / FAILED in orange + shake).
+@interface PhKickButton : UIButton
+@property (nonatomic, copy) void (^onTap)(void);
+- (void)setKickable:(BOOL)k;
+- (void)flash:(NSString *)txt ok:(BOOL)ok;
+@end
+@implementation PhKickButton {
+    CAGradientLayer *_g; UIImageView *_ic; UILabel *_lb; NSInteger _flashGen;
+}
+static NSArray *PhKickCols(BOOL ok, BOOL warn) {
+    UIColor *a = ok ? [UIColor colorWithRed:0.20 green:0.85 blue:0.45 alpha:1] : warn ? [UIColor colorWithRed:1.00 green:0.65 blue:0.15 alpha:1] : [UIColor colorWithRed:1.00 green:0.30 blue:0.38 alpha:1];
+    UIColor *b = ok ? [UIColor colorWithRed:0.05 green:0.50 blue:0.25 alpha:1] : warn ? [UIColor colorWithRed:0.75 green:0.30 blue:0.05 alpha:1] : [UIColor colorWithRed:0.68 green:0.06 blue:0.17 alpha:1];
+    return @[ (id)a.CGColor, (id)b.CGColor ];
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if (!(self = [super initWithFrame:f])) return nil;
+    self.layer.cornerRadius = 12; self.layer.masksToBounds = NO;
+    self.layer.borderWidth = 1; self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.28].CGColor;
+    self.layer.shadowColor = [UIColor colorWithRed:1 green:0.15 blue:0.25 alpha:1].CGColor;
+    self.layer.shadowOpacity = 0.55; self.layer.shadowRadius = 7; self.layer.shadowOffset = CGSizeMake(0, 2);
+    _g = [CAGradientLayer layer]; _g.colors = PhKickCols(NO, NO); _g.startPoint = CGPointMake(0.5, 0); _g.endPoint = CGPointMake(0.5, 1);
+    _g.cornerRadius = 12; [self.layer insertSublayer:_g atIndex:0];
+    UIImage *img = [UIImage systemImageNamed:@"person.fill.xmark"] ?: [UIImage systemImageNamed:@"xmark.circle.fill"];
+    _ic = [[UIImageView alloc] initWithImage:[img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    _ic.tintColor = UIColor.whiteColor; _ic.contentMode = UIViewContentModeScaleAspectFit; _ic.userInteractionEnabled = NO; [self addSubview:_ic];
+    _lb = [UILabel new]; _lb.textColor = UIColor.whiteColor; _lb.userInteractionEnabled = NO; _lb.textAlignment = NSTextAlignmentCenter;
+    _lb.font = [UIFont systemFontOfSize:12 weight:UIFontWeightHeavy]; _lb.adjustsFontSizeToFitWidth = YES; _lb.minimumScaleFactor = 0.6;
+    _lb.attributedText = [[NSAttributedString alloc] initWithString:@"KICK" attributes:@{ NSKernAttributeName: @1.2 }];
+    [self addSubview:_lb];
+    [self addTarget:self action:@selector(down) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [self addTarget:self action:@selector(up) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+    [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin]; [CATransaction setDisableActions:YES]; _g.frame = self.bounds; [CATransaction commit];
+    CGFloat h = self.bounds.size.height; _ic.frame = CGRectMake(9, (h - 16) / 2, 16, 16);
+    _lb.frame = CGRectMake(28, 0, self.bounds.size.width - 32, h);
+}
+- (void)down { [UIView animateWithDuration:0.08 animations:^{ self.transform = CGAffineTransformMakeScale(0.93, 0.93); self.layer.shadowRadius = 3; }]; }
+- (void)up   { [UIView animateWithDuration:0.12 animations:^{ self.transform = CGAffineTransformIdentity; self.layer.shadowRadius = 7; }]; }
+- (void)tapped { [self up]; if (self.onTap) self.onTap(); }
+- (void)setKickable:(BOOL)k { self.alpha = k ? 1.0 : 0.45; self.layer.shadowOpacity = k ? 0.55 : 0; }
+- (void)flash:(NSString *)txt ok:(BOOL)ok {
+    NSInteger gen = ++_flashGen;
+    _g.colors = PhKickCols(ok, !ok); _lb.attributedText = [[NSAttributedString alloc] initWithString:txt attributes:@{ NSKernAttributeName: @1.2 }];
+    UINotificationFeedbackGenerator *fb = [UINotificationFeedbackGenerator new]; [fb notificationOccurred:ok ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
+    if (!ok) {
+        CAKeyframeAnimation *sh = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+        sh.values = @[ @0, @-5, @5, @-4, @4, @0 ]; sh.duration = 0.3; [self.layer addAnimation:sh forKey:@"shake"];
+    }
+    __weak PhKickButton *ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        PhKickButton *s = ws; if (!s || s->_flashGen != gen) return;
+        s->_g.colors = PhKickCols(NO, NO); s->_lb.attributedText = [[NSAttributedString alloc] initWithString:@"KICK" attributes:@{ NSKernAttributeName: @1.2 }];
+    });
+}
+@end
 
 static NSString *gPhSelID, *gPhArmID, *gPhSugJet, *gPhSugCash;   // selected player's SX- ID, armed-kick ID, names seen by the read-only pickup scan
 static CFAbsoluteTime gPhArmT;

@@ -22,6 +22,8 @@
 
 static BOOL gPhOn = YES;                       // live monitor (1 s poll)
 static void (^gPhUI)(void);                    // set by the panel: redraws the Photon Host tab
+static NSString *gPhSclWhy;                    // v28.4: how the scrambled-PhotonNetwork player list resolved (set in oe_photon_host.h)
+static NSArray *PhScrambledPlayers(void);      // v28.4: PhotonPlayer objects read through the scrambled PhotonNetwork class (defined in oe_photon_host.h)
 static BOOL (^gPhOpen)(void);                  // v28.3: set by the Photon tab - YES only while that tab is really on screen (no polling otherwise = no lag)
 static NSString *gPhRoom, *gPhLobNote, *gPhWhy;
 static NSArray *gPhPlayers, *gPhRows;          // players of YOUR match / rooms of the lobby
@@ -295,6 +297,11 @@ static void *PhOwnerOfView(void *view, int *actorOut) {
         if (!strcasestr(fn, "owner") && !strcasestr(fn, "actor") && !strcasestr(fn, "controller")) continue;
         int v = 0; if (SafeRead((char *)view + [f[2] intValue], &v, 4) && v > 0 && v < 100000) { *actorOut = v; break; }
     }
+    // v28.4: diagnostics on this build showed the view only stores the owner's actor NUMBER (ownerId), no PhotonPlayer object. Photon's own
+    // PhotonView.owner getter turns that number into the real object (PhotonPlayer.Find) - PhotonView is not renamed here, so try it.
+    static const char *const kViewOwner[] = { "get_owner", "get_Owner", "get_Controller", "get_controller", NULL };
+    void *oo = PhCallO(view, kViewOwner);
+    if (PhLooksLikePlayerObj(oo)) { int a = 0; if (PhIntExact(oo, "actorID", &a) && a > 0) *actorOut = a; return oo; }
     return NULL;
 }
 
@@ -369,8 +376,24 @@ static NSArray *PhPlayersNow(NSString **roomOut, NSString **why) {
         }
         if (out.count && !*why) *why = @"Photon player list not readable - using each player's own PhotonView/PhotonPlayer object";
     }
-    for (NSDictionary *b in behOnly)   // no PhotonPlayer object reachable for this one: still list it (actor number if we have one, else none; no kick)
+    if (!out.count) {   // v28.4: PhotonNetwork has a scrambled name -> take the real PhotonPlayer objects from ITS player-list getter (found by return type)
+        NSArray *sp = PhScrambledPlayers();
+        if (sp.count) {
+            NSMutableDictionary *nickByActor = [NSMutableDictionary dictionary], *meByActor = [NSMutableDictionary dictionary];
+            for (NSDictionary *b in behOnly) if ([b[@"actor"] intValue] > 0) { nickByActor[b[@"actor"]] = b[@"name"]; meByActor[b[@"actor"]] = b[@"me"]; }
+            for (NSValue *k in sp) {
+                void *p = k.pointerValue; int a = 0; PhIntExact(p, "actorID", &a);
+                NSString *nk = nickByPtr[k] ?: nickByActor[@(a)]; NSNumber *me = meByPtr[k] ?: meByActor[@(a)];
+                [out addObject:PhPlayerFromObj(p, nk, me)];
+            }
+            if (!*why) *why = @"players read through the scrambled PhotonNetwork player list";
+        }
+    }
+    NSMutableSet *have = [NSMutableSet set]; for (NSDictionary *d in out) if ([d[@"actor"] intValue] > 0) [have addObject:d[@"actor"]];
+    for (NSDictionary *b in behOnly) {   // no PhotonPlayer object reachable for this one: still list it (actor number if we have one, else none; no kick)
+        if ([b[@"actor"] intValue] > 0 && [have containsObject:b[@"actor"]]) continue;   // already listed through its real object
         [out addObject:@{ @"id": PhRecord(nil, b[@"name"]), @"name": b[@"name"], @"actor": b[@"actor"] ?: @0, @"master": @NO, @"me": b[@"me"] }];
+    }
     return out;
 }
 static void PhPollRoom(void) {
@@ -566,10 +589,28 @@ static NSString *PhCountsAndViewDump(void) {
     [s appendFormat:@" | owner via shape: %s actor(from view int, if no object)=%d", owner ? "FOUND" : "none", ao];
     return s;
 }
+// v28.4: which owner-ish getters the live PhotonView really has, and whether the object lookups now work.
+static NSString *PhViewMethodDump(void) {
+    void *arr = NULL; long long n = IL2LiveBehavioursEx(&arr, NO); void *v = NULL;
+    for (long long i = 0; i < n && arr && !v; i++) { void *o = ArrAt(arr, i); if (o && KindOf(o, "PhotonView")) v = o; }
+    if (!v) return @"PhotonView getters: no live view";
+    NSMutableString *s = [NSMutableString stringWithString:@"PhotonView owner-ish 0-arg methods: "]; int c = 0;
+    void *k = gIL2.object_get_class(v);
+    for (int d = 0; k && d < 4; d++, k = gIL2.class_get_parent(k)) {
+        void *it = NULL, *m;
+        while ((m = gIL2.class_get_methods(k, &it)) && c < 40) {
+            const char *mn = gIL2.method_get_name(m);
+            if (mn && gIL2.method_get_param_count(m) == 0 && (strcasestr(mn, "owner") || strcasestr(mn, "controller") || strcasestr(mn, "player") || strcasestr(mn, "actor"))) { [s appendFormat:@"%s, ", mn]; c++; }
+        }
+    }
+    int ao = 0; void *own = PhOwnerOfView(v, &ao);
+    [s appendFormat:@"| owner object via view: %s (actor %d) | scrambled player list: %lu object(s) - %@", own ? "FOUND" : "none", ao, (unsigned long)PhScrambledPlayers().count, gPhSclWhy ?: @"-"];
+    return s;
+}
 // Everything the lookups found - paste this back when a number shows "-" so the names can be tuned.
 static NSString *PhDiag(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
-    NSMutableString *s = [NSMutableString string];
+    NSMutableString *s = [NSMutableString stringWithString:@"[photon files v28.4] "];   // if this tag is missing in the Log, the old Photon files are still in the build
     const char *want[] = { "PhotonNetwork", "PhotonPlayer", "Room", "RoomInfo", "PhotonView", "PlayerBehavior" };
     for (size_t i = 0; i < sizeof want / sizeof *want; i++) [s appendFormat:@"%s:%s | ", want[i], PhClass(want[i]) ? "found" : "missing"];
     void *pn = PhClass("PhotonNetwork");
@@ -595,6 +636,7 @@ static NSString *PhDiag(void) {
     }
     [s appendString:PhPlayerDump()]; [s appendString:@" | "];
     [s appendString:PhCountsAndViewDump()]; [s appendString:@" | "];
+    [s appendString:PhViewMethodDump()]; [s appendString:@" | "];
     [s appendString:PhImageDump()];
     return s;
 }

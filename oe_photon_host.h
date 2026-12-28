@@ -434,7 +434,7 @@ static NSString *PhDrop(NSString *prefab, int count, NSString *forSelID) {
 // ---------- read-only scans ----------
 static NSString *PhKickVerify(void) {
     if (!IL2Ready()) return @"needs il2cpp reflection (6.5.6 only)";
-    NSMutableString *s = [NSMutableString string]; void *pn = PhClass("PhotonNetwork");
+    NSMutableString *s = [NSMutableString stringWithString:@"[photon files v28.4] "]; void *pn = PhClass("PhotonNetwork");
     [s appendFormat:@"PhotonNetwork:%s PhotonPlayer:%s Player:%s | ", pn ? "found" : "missing", PhClass("PhotonPlayer") ? "found" : "missing", PhClass("Player") ? "found" : "missing"];
     if (pn) {
         [s appendFormat:@"inRoom=%s master=%d (1 yes, 0 no, -1 unknown) | ", PhCallAny(NULL, pn, kRoom) ? "yes" : "no", PhIsMaster()];

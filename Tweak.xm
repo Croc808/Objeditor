@@ -1,4 +1,4 @@
-// ObjEditor v28.10 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.11 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.10"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.11"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -3243,7 +3243,7 @@ return @"Look-alike bot spawned - only you can see it";
 typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
 #define BOT_MAX 48
 static BotS gBots[BOT_MAX]; static int gBotN, gBotSel;   // gBotSel: 0..n-1 = that bot, -1 = ALL bots
-static OEBtn *gBotSelBtn;
+static UIButton *gBotSelBtn;   // really an OEBtn (that class is defined further down)
 static void *BotTOf(int i) {
 void *k = NULL; if (i < 0 || i >= gBotN || !gBots[i].go || !UAlive(gBots[i].go) || !SafeRead(gBots[i].go, &k, 8) || k != gBots[i].k) return NULL;
 return GOTransform(gBots[i].go);
@@ -3260,7 +3260,7 @@ if (!gBotN) return @"Control: no bots yet";
 if (gBotSel < 0) return [NSString stringWithFormat:@"Control: ALL %d bots (tap to switch)", gBotN];
 return [NSString stringWithFormat:@"Control: Bot %d of %d (tap to switch)", gBotSel + 1, gBotN];
 }
-static void BotRefreshLabel(void) { BotPrune(); if (gBotSelBtn) gBotSelBtn.lab.text = BotSelText(); }
+static void BotRefreshLabel(void) { BotPrune(); UILabel *l = gBotSelBtn ? [gBotSelBtn valueForKey:@"lab"] : nil; if ([l isKindOfClass:UILabel.class]) l.text = BotSelText(); }
 static NSString *BotNextSel(void) {   // Bot 1 -> Bot 2 -> ... -> ALL -> Bot 1
 BotPrune(); if (!gBotN) return @"Spawn a player bot first";
 if (gBotN == 1) gBotSel = 0;

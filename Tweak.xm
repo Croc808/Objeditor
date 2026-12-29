@@ -1,4 +1,4 @@
-// ObjEditor v28.9 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.10 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.9"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.10"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -3240,7 +3240,7 @@ for (long long i = 0; i < n && arr; i++) { void *b = ArrAt(arr, i); if (b) Behav
 DevTrack(go, SP_NPC, 0);
 return @"Look-alike bot spawned - only you can see it";
 }
-typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
+typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
 #define BOT_MAX 48
 static BotS gBots[BOT_MAX]; static int gBotN, gBotSel;   // gBotSel: 0..n-1 = that bot, -1 = ALL bots
 static OEBtn *gBotSelBtn;
@@ -6318,11 +6318,31 @@ for (long long j = 0; j < n && sc; j++) ObjDestroyNow(ArrAt(sc, j));
 TSetParent(t, tr, YES);
 b->fxGO[i] = go; SafeRead(go, &b->fxK[i], 8);
 }
+static void *BotPlayerComp(BotS *b) {   // the bot's PlayerBehavior (holds health / armor / immortal)
+void *k = NULL;
+if (b->pb && UAlive(b->pb) && SafeRead(b->pb, &k, 8) && KindOf(b->pb, "PlayerBehavior")) return b->pb;
+b->pb = NULL; void *tr = GOTransform(b->go), *arr = NULL; if (!tr) return NULL;
+long long n = CompsInChildren(tr, "UnityEngine", "UnityEngine", "MonoBehaviour", &arr);
+for (long long i = 0; i < n && arr; i++) { void *c = ArrAt(arr, i); if (c && KindOf(c, "PlayerBehavior")) { b->pb = c; break; } }
+return b->pb;
+}
+static void BotGodTick(BotS *b) {   // same as God mode on the menu: immortal + full health and armor
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+if ((!b->pb || !UAlive(b->pb)) && now - b->godTry < 2) return;
+b->godTry = now; void *p = BotPlayerComp(b); if (!p) return;
+*(unsigned char *)((char *)p + L.immortal) = 1;
+int mh = 0, ma = 0;
+SafeRead((char *)p + L.maxhp, &mh, 4); SafeRead((char *)p + L.maxarmor, &ma, 4);
+if (gVer == 441) return;
+if (mh > 0 && mh < 1000000) *(int *)((char *)p + L.hp) = mh;
+if (ma > 0 && ma < 1000000) *(int *)((char *)p + L.armor) = ma;
+}
 static void BotFxTick(void) {   // every 0.1 s: show the effect on you, resend it to others every 3 s (like the Emotes tab)
 static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 if (!gBotN || now - last < 0.1 || gVer != 656 || !IL2Ready()) return; last = now;
 for (int i = 0; i < gBotN; i++) {
 BotS *b = &gBots[i]; void *tr = BotTOf(i); if (!tr) continue;
+if (b->god) BotGodTick(b);
 for (int j = 0; j < 3; j++) {
 if (!((b->fx >> j) & 1)) { if (b->fxGO[j]) BotFxClear(b, j); continue; }
 if (!b->fxGO[j] && now - b->fxTry[j] > 2) { b->fxTry[j] = now; BotFxSpawn(b, j, tr); }
@@ -6340,6 +6360,17 @@ else gBots[i].fx &= ~(1u << j);   // the tick removes the visual
 }
 NSString *who = gBotSel < 0 ? [NSString stringWithFormat:@"ALL %d bots", gBotN] : [NSString stringWithFormat:@"Bot %d", gBotSel + 1];
 return [NSString stringWithFormat:@"%@: %s %@", who, kFx[j].label, anyOff ? @"ON" : @"OFF (gone for others within 3 s)"];
+}
+static NSString *BotGodToggle(void) {   // selected bot, or all bots
+BotPrune(); if (!gBotN) return @"Spawn a player bot first";
+int lo = gBotSel < 0 ? 0 : gBotSel, hi = gBotSel < 0 ? gBotN : gBotSel + 1; BOOL anyOff = NO;
+for (int i = lo; i < hi; i++) if (!gBots[i].god) anyOff = YES;
+for (int i = lo; i < hi; i++) {
+BotS *b = &gBots[i]; b->god = anyOff; b->godTry = 0;
+if (!anyOff) { void *p = BotPlayerComp(b); if (p) *(unsigned char *)((char *)p + L.immortal) = 0; }
+}
+NSString *who = gBotSel < 0 ? [NSString stringWithFormat:@"ALL %d bots", gBotN] : [NSString stringWithFormat:@"Bot %d", gBotSel + 1];
+return [NSString stringWithFormat:@"%@: God mode %@", who, anyOff ? @"ON" : @"OFF"];
 }
 static NSString *BotFxOff(void) {
 BotPrune(); if (!gBotN) return @"Spawn a player bot first";
@@ -7558,6 +7589,9 @@ for (int i = 0; i < 8; i++) { int c = i; [self tact:@(kCmd[i]) icon:nil pg:9 spa
 [self tact:@"Toxic" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxToggle(1)]; }];
 [self tact:@"Freeze" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxToggle(2)]; }];
 [self tact:@"Effects off" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxOff()]; }];
+[self gridEnd:9];
+[self gridBegin:9 cols:1 h:44];
+[self tact:@"Give bot god mode (toggle)" icon:@"shield.lefthalf.filled" pg:9 span:1 act:^{ [me setInfo:BotGodToggle()]; }];
 [self gridEnd:9];
 [self header:@"BOMBS & OBJECTS (OTHERS SEE)" pg:9];
 [self gridBegin:9 cols:3 h:44];

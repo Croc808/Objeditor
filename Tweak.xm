@@ -1,4 +1,4 @@
-// ObjEditor v28.4 merged single file (weapon menu icons restored: 165 pictures in kWkIco)
+// ObjEditor v28.6 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.4"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.6"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -3243,6 +3243,7 @@ if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
 void *k2 = NULL; if (gBotGO && UAlive(gBotGO) && SafeRead(gBotGO, &k2, 8) && k2 == gBotK) return @"A bot is already out - despawn it first";
 void *others[4]; if (LivePlayers(others, 4) > 1) return @"Only works in a private match with just you and one friend";
+void *pf = DevResLoad("Player"); if (!pf || !SafeObj(pf)) return @"'Player' prefab not found in Resources";
 void *pun = DevPunInstantiate(); if (!pun) return [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
 V3 pos = GetPos(pt); Q4 rot = GetRot(pt);
 pos.x += 6.f * (rot.x * rot.z + rot.w * rot.y); pos.z += 3.f * (1 - 2 * (rot.x * rot.x + rot.y * rot.y)); pos.y += 0.5f;
@@ -3275,6 +3276,7 @@ static const char *kGren[] = {
 "titan_03_rocket", "titan_04_plasma", "zomboomobj",
 };
 #define NGREN ((int)(sizeof kGren / sizeof *kGren))
+static BOOL gDevForcePV;   // YES = trust that the prefab has a PhotonView and let Photon decide (my detection can miss scrambled PhotonView classes)
 static NSString *DevNetSpawn(const char *path, int count);
 static int RealOthers(void) {   // other players, not counting your bot
 void *o[8]; int n = LivePlayers(o, 8), c = 0;
@@ -3284,7 +3286,23 @@ return c;
 static NSString *DevSpawnBomb(const char *name) {
 if (gVer != 656 || !IL2Ready()) return @"Bombs need the 6.5.6 build";
 if (RealOthers() > 1) return @"Bombs only spawn in a private match with just you and one friend";
-return DevNetSpawn([[@"grenade/" stringByAppendingString:@(name)] UTF8String], 1);
+NSString *path = [@"grenade/" stringByAppendingString:@(name)];
+void *pf = DevResLoad(path.UTF8String); if (!pf || !SafeObj(pf)) return [NSString stringWithFormat:@"'%@' not found in Resources", path];
+gDevForcePV = YES; NSString *r = DevNetSpawn(path.UTF8String, 1); gDevForcePV = NO;   // every bomb has a PhotonView: skip my detection, Photon decides
+return r;
+}
+static NSString *DevBombScan(void) {   // which bombs have a PhotonView (can be shown to others)
+if (gVer != 656 || !IL2Ready()) return @"Needs the 6.5.6 build";
+NSMutableString *with = [NSMutableString string], *without = [NSMutableString string]; int nw = 0, no = 0;
+for (int i = 0; i < NGREN; i++) {
+NSString *path = [@"grenade/" stringByAppendingString:@(kGren[i])];
+void *pf = DevResLoad(path.UTF8String);
+if (!pf || !SafeObj(pf)) { [without appendFormat:@"%s (not found), ", kGren[i]]; no++; }
+else if (DevHasPV(pf)) { [with appendFormat:@"%s, ", kGren[i]]; nw++; }
+else { [without appendFormat:@"%s, ", kGren[i]]; no++; }
+}
+void *pl = DevResLoad("Player");
+return [NSString stringWithFormat:@"Detected WITH PhotonView (%d): %@ | not detected (%d): %@ | Player bot prefab: %s", nw, nw ? with : @"(none)", no, no ? without : @"(none)", pl && SafeObj(pl) ? (DevHasPV(pl) ? "HAS PhotonView" : "no PhotonView") : "not found"];
 }
 static int gBotMode, gBotAct = -1; static float gBotT, gBotY; static V3 gBotOff; static Q4 gBotQ;   // mode: 0 stay, 1 follow, 2 walk
 static void *BotT(void) {
@@ -3354,7 +3372,7 @@ static NSString *DevNetSpawn(const char *path, int count) {
 if (gVer != 656 || !IL2Ready()) return @"Needs the 6.5.6 build";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
 void *prefab = DevResLoad(path); if (!prefab || !SafeObj(prefab)) return [NSString stringWithFormat:@"'%s' not found in Resources", path];
-if (!DevHasPV(prefab)) return [NSString stringWithFormat:@"'%s' has no PhotonView - Photon cannot show it to other players", path];
+if (!gDevForcePV && !DevHasPV(prefab)) return [NSString stringWithFormat:@"'%s' has no PhotonView - Photon cannot show it to other players", path];
 void *pun = DevPunInstantiate(); if (!pun) return [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
 count = MIN(MAX(count, 1), 20);
 V3 pp = GetPos(pt); Q4 rot = GetRot(pt);
@@ -7435,7 +7453,8 @@ for (int i = 0; i < 8; i++) { int c = i; [self tact:@(kCmd[i]) icon:nil pg:9 spa
 [self gridEnd:9];
 [self header:@"BOMBS & OBJECTS (OTHERS SEE)" pg:9];
 [self gridBegin:9 cols:3 h:44];
-[self tact:@"Animated door" icon:nil pg:9 span:3 act:^{ [me setInfo:DevNetSpawn("prefabs/animateddoorgroup", 1)]; }];
+[self tact:@"Check PhotonView detection (info only)" icon:nil pg:9 span:3 act:^{ [me setInfo:DevBombScan()]; }];
+[self tact:@"Animated door" icon:nil pg:9 span:3 act:^{ gDevForcePV = YES; NSString *r = DevNetSpawn("prefabs/animateddoorgroup", 1); gDevForcePV = NO; [me setInfo:r]; }];
 for (int i = 0; i < NGREN; i++) { const char *g = kGren[i]; [self tact:@(g) icon:nil pg:9 span:1 act:^{ [me setInfo:DevSpawnBomb(g)]; }]; }
 [self tact:@"Despawn bot, bombs, doors + NPCs" icon:@"trash.fill" pg:9 span:3 act:^{ [me setInfo:DevDespawn(SP_NPC)]; }];
 [self gridEnd:9];

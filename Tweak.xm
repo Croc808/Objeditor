@@ -1,4 +1,4 @@
-// ObjEditor v28.7 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.9 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.7"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.9"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -2666,6 +2666,7 @@ SetScale(t, s); gPApplied = YES;
 #import "oe_photon.h"
 #import "oe_photon_host.h"
 static BOOL gDevRepeat; static int gDevCount = 1, gDevLastIdx = -99; static float gDevAmount = 100.f, gDevMobScale = 1.f; static CFAbsoluteTime gDevAt;
+static void BotRefreshLabel(void);
 static NSMutableArray *gDevMobs;   // everything the Dev Panel spawned: @[GameObject, class, category, net]
 enum { SP_NPC, SP_PX, SP_DROP, SP_VEH, SP_BALL };
 static void DevTrack(void *go, int cat, int net) {   // net: 1 = Photon, 0 = local copy, 2 = check for a PhotonView later
@@ -3186,6 +3187,8 @@ Inv(MethodOn("UnityEngine", "UnityEngine", "GameObject", "SetActive", 1), o, arg
 } else { ObjDestroy(o); loc++; }
 [gDevMobs removeObjectAtIndex:i];
 }
+dispatch_async(dispatch_get_main_queue(), ^{ BotRefreshLabel(); });
+dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ BotRefreshLabel(); });
 static const char *names[] = { "NPC(s)", "Pixelmon", "drop(s)", "vehicle(s)", "ball(s)" };
 return [NSString stringWithFormat:@"Despawned %s: %d sent to Photon, %d removed on your screen%@", cat < 0 ? "everything" : names[cat], net, loc,
 kept ? @" - get out of your car to remove it too" : @""];
@@ -3220,7 +3223,7 @@ void *gt = GOTransform(go); if (gt) { V3 s0 = GetScale(GOTransform(gBallT)); V3 
 DevTrack(go, SP_BALL, 0);
 return @"Yellow ball spawned - only you can see it";
 }
-static NSString *DevSpawnDummy(void) {   // local copy of your character model, scripts switched off
+static __attribute__((unused)) NSString *DevSpawnDummy(void) {   // local copy of your character model, scripts switched off
 if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
 ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle"); if (!inst) return @"Instantiate icall missing";
@@ -3237,11 +3240,40 @@ for (long long i = 0; i < n && arr; i++) { void *b = ArrAt(arr, i); if (b) Behav
 DevTrack(go, SP_NPC, 0);
 return @"Look-alike bot spawned - only you can see it";
 }
-static void *gBotGO, *gBotK;
+typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
+#define BOT_MAX 48
+static BotS gBots[BOT_MAX]; static int gBotN, gBotSel;   // gBotSel: 0..n-1 = that bot, -1 = ALL bots
+static OEBtn *gBotSelBtn;
+static void *BotTOf(int i) {
+void *k = NULL; if (i < 0 || i >= gBotN || !gBots[i].go || !UAlive(gBots[i].go) || !SafeRead(gBots[i].go, &k, 8) || k != gBots[i].k) return NULL;
+return GOTransform(gBots[i].go);
+}
+static void BotPrune(void) {   // forget bots that were despawned
+void *selGo = (gBotSel >= 0 && gBotSel < gBotN) ? gBots[gBotSel].go : NULL; int j = 0;
+for (int i = 0; i < gBotN; i++) if (BotTOf(i)) gBots[j++] = gBots[i];
+gBotN = j;
+if (gBotSel >= 0) { int f = -1; for (int i = 0; i < gBotN; i++) if (gBots[i].go == selGo) f = i; gBotSel = f >= 0 ? f : 0; }
+if (!gBotN) gBotSel = 0;
+}
+static NSString *BotSelText(void) {
+if (!gBotN) return @"Control: no bots yet";
+if (gBotSel < 0) return [NSString stringWithFormat:@"Control: ALL %d bots (tap to switch)", gBotN];
+return [NSString stringWithFormat:@"Control: Bot %d of %d (tap to switch)", gBotSel + 1, gBotN];
+}
+static void BotRefreshLabel(void) { BotPrune(); if (gBotSelBtn) gBotSelBtn.lab.text = BotSelText(); }
+static NSString *BotNextSel(void) {   // Bot 1 -> Bot 2 -> ... -> ALL -> Bot 1
+BotPrune(); if (!gBotN) return @"Spawn a player bot first";
+if (gBotN == 1) gBotSel = 0;
+else if (gBotSel < 0) gBotSel = 0;
+else if (gBotSel + 1 >= gBotN) gBotSel = -1;
+else gBotSel++;
+BotRefreshLabel();
+return gBotSel < 0 ? [NSString stringWithFormat:@"Now controlling ALL %d bots", gBotN] : [NSString stringWithFormat:@"Now controlling bot %d of %d", gBotSel + 1, gBotN];
+}
 static NSString *DevSpawnPlayerBot(void) {   // real Player prefab over Photon, for testing in a private match with one friend
 if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
-void *k2 = NULL; if (gBotGO && UAlive(gBotGO) && SafeRead(gBotGO, &k2, 8) && k2 == gBotK) return @"A bot is already out - despawn it first";
+BotPrune(); if (gBotN >= BOT_MAX) return [NSString stringWithFormat:@"Bot limit (%d) reached - despawn some first", BOT_MAX];
 void *pf = DevResLoad("Player"); if (!pf || !SafeObj(pf)) return @"'Player' prefab not found in Resources";
 void *pun = DevPunInstantiate(); if (!pun) return [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
 V3 pos = GetPos(pt); Q4 rot = GetRot(pt);
@@ -3255,9 +3287,14 @@ for (long long i = 0; i < n && arr; i++) {   // stop the copy from reading your 
 void *b = ArrAt(arr, i); if (!b) continue;
 for (int j = 0; j < 5; j++) if (KindOf(b, off[j])) BehaviourEnable(b, NO);
 }
-gBotGO = go; SafeRead(go, &gBotK, 8); DevTrack(go, SP_NPC, 1);
+DevTrack(go, SP_NPC, 1);
 if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your player, so it was removed - rejoin if controls are stuck"; }
-return @"Player bot spawned - your friend should see it too";
+{
+BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
+void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
+}
+BotRefreshLabel();
+return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }
 static const char *kGren[] = {
 "bowloveobj", "bowmbobj", "bowobj", "c4obj",
@@ -3279,7 +3316,7 @@ static BOOL gDevForcePV;   // YES = trust that the prefab has a PhotonView and l
 static NSString *DevNetSpawn(const char *path, int count);
 static __attribute__((unused)) int RealOthers(void) {   // other players, not counting your bot
 void *o[8]; int n = LivePlayers(o, 8), c = 0;
-for (int i = 0; i < n; i++) if (GOOf(o[i]) != gBotGO) c++;
+for (int i = 0; i < n; i++) { BOOL isBot = NO; for (int j = 0; j < gBotN; j++) if (GOOf(o[i]) == gBots[j].go) isBot = YES; if (!isBot) c++; }
 return c;
 }
 static NSString *DevSpawnBomb(const char *name) {
@@ -3302,42 +3339,52 @@ else { [without appendFormat:@"%s, ", kGren[i]]; no++; }
 void *pl = DevResLoad("Player");
 return [NSString stringWithFormat:@"Detected WITH PhotonView (%d): %@ | not detected (%d): %@ | Player bot prefab: %s", nw, nw ? with : @"(none)", no, no ? without : @"(none)", pl && SafeObj(pl) ? (DevHasPV(pl) ? "HAS PhotonView" : "no PhotonView") : "not found"];
 }
-static int gBotMode, gBotAct = -1; static float gBotT, gBotY; static V3 gBotOff; static Q4 gBotQ;   // mode: 0 stay, 1 follow, 2 walk
-static void *BotT(void) {
-void *k = NULL; if (!gBotGO || !UAlive(gBotGO) || !SafeRead(gBotGO, &k, 8) || k != gBotK) return NULL;
-return GOTransform(gBotGO);
-}
-static void BotTick(void) {   // 20 ms
-if (gBotMode == 0 && gBotAct < 0) return;
-void *t = BotT(); if (!t) return;
+static void BotTick(void) {   // 20 ms: every bot keeps doing its own thing
+if (!gBotN) return;
+void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL;
+for (int i = 0; i < gBotN; i++) {
+BotS *b = &gBots[i]; if (b->mode == 0 && b->act < 0) continue;
+void *t = BotTOf(i); if (!t) continue;
 V3 v = GetPos(t);
-if (gBotMode == 1) {
-void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return;
-V3 m = GetPos(pt); v.x = m.x + gBotOff.x; v.y = m.y + gBotOff.y; v.z = m.z + gBotOff.z;
-gBotY = v.y; gBotQ = GetRot(pt); if (gBotAct < 0) SetRot(t, gBotQ);
-} else if (gBotMode == 2) {
-Q4 r = gBotQ; v.x += 0.16f * (r.x * r.z + r.w * r.y); v.z += 0.08f * (1 - 2 * (r.x * r.x + r.y * r.y));
+if (b->mode == 1) {
+if (!pt) continue;
+V3 m = GetPos(pt); v.x = m.x + b->off.x; v.y = m.y + b->off.y; v.z = m.z + b->off.z;
+b->y = v.y; b->q = GetRot(pt); if (b->act < 0) SetRot(t, b->q);
+} else if (b->mode == 2) {
+Q4 r = b->q; v.x += 0.16f * (r.x * r.z + r.w * r.y); v.z += 0.08f * (1 - 2 * (r.x * r.x + r.y * r.y));
 }
-gBotT += 0.02f;
-if (gBotAct == 0 || gBotAct == 2) SetRot(t, QMul(QAxis(1, gBotAct == 0 ? gBotT * 540.f : 60.f * sinf(gBotT * 6.f)), gBotQ));
-if (gBotAct == 1 || gBotAct == 2) v.y = gBotY + 0.6f * fabsf(sinf(gBotT * 6.f));
+b->t += 0.02f;
+if (b->act == 0 || b->act == 2) SetRot(t, QMul(QAxis(1, b->act == 0 ? b->t * 540.f : 60.f * sinf(b->t * 6.f)), b->q));
+if (b->act == 1 || b->act == 2) v.y = b->y + 0.6f * fabsf(sinf(b->t * 6.f));
 SetPos(t, v);
 }
+}
+static void BotCmdOne(int i, int cmd, V3 me, Q4 r, int idx, int cnt) {
+BotS *b = &gBots[i]; void *t = BotTOf(i); if (!t) return;
+if (b->act >= 0) { V3 v = GetPos(t); v.y = b->y; SetPos(t, v); SetRot(t, b->q); }   // end the last move cleanly
+b->act = -1; b->t = 0;
+V3 bot = GetPos(t);
+if (cmd == 3) {   // come here: in front of you, several bots spread side by side
+V3 f = { 2 * (r.x * r.z + r.w * r.y), 0, 1 - 2 * (r.x * r.x + r.y * r.y) };
+float fl = sqrtf(f.x * f.x + f.z * f.z); if (fl < 0.001f) { f.x = 0; f.z = 1; fl = 1; }
+f.x /= fl; f.z /= fl; float lat = (idx - (cnt - 1) * 0.5f) * 1.6f;
+bot = me; bot.x += f.x * 4.f + f.z * lat; bot.z += f.z * 4.f - f.x * lat; SetPos(t, bot);
+}
+b->y = bot.y; b->q = GetRot(t);
+if (cmd == 0) { b->mode = 1; b->off.x = bot.x - me.x; b->off.y = bot.y - me.y; b->off.z = bot.z - me.z; }
+else if (cmd == 2) b->mode = 2;
+else if (cmd == 1 || cmd == 3) b->mode = 0;
+else if (cmd == 4) { b->q = QMul(QAxis(1, 90.f), b->q); SetRot(t, b->q); }
+else b->act = cmd - 5;
+}
 static NSString *BotCmd(int cmd) {   // 0 follow, 1 stay, 2 walk, 3 come here, 4 turn, 5 spin, 6 hop, 7 dance
-void *t = BotT(); if (!t) return @"Spawn the player bot first";
+BotPrune(); if (!gBotN) return @"Spawn a player bot first";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet";
-if (gBotAct >= 0) { V3 v = GetPos(t); v.y = gBotY; SetPos(t, v); SetRot(t, gBotQ); }   // end the last move cleanly
-gBotAct = -1; gBotT = 0;
-V3 me = GetPos(pt), bot = GetPos(t); Q4 r = GetRot(pt);
-if (cmd == 3) { bot = me; bot.x += 4.f * (r.x * r.z + r.w * r.y); bot.z += 2.f * (1 - 2 * (r.x * r.x + r.y * r.y)); SetPos(t, bot); }
-gBotY = bot.y; gBotQ = GetRot(t);
-if (cmd == 0) { gBotMode = 1; gBotOff.x = bot.x - me.x; gBotOff.y = bot.y - me.y; gBotOff.z = bot.z - me.z; }
-else if (cmd == 2) gBotMode = 2;
-else if (cmd == 1 || cmd == 3) gBotMode = 0;
-else if (cmd == 4) { gBotQ = QMul(QAxis(1, 90.f), gBotQ); SetRot(t, gBotQ); }
-else gBotAct = cmd - 5;
-static NSString *const msg[8] = { @"Bot follows you", @"Bot stays", @"Bot walks forward", @"Bot brought to you", @"Bot turned", @"Bot spins", @"Bot hops", @"Bot dances" };
-return msg[cmd];
+V3 me = GetPos(pt); Q4 r = GetRot(pt);
+if (gBotSel < 0) for (int i = 0; i < gBotN; i++) BotCmdOne(i, cmd, me, r, i, gBotN);
+else BotCmdOne(gBotSel, cmd, me, r, 0, 1);
+static NSString *const msg[8] = { @"follows you", @"stays", @"walks forward", @"brought to you", @"turned", @"spins", @"hops", @"dances" };
+return gBotSel < 0 ? [NSString stringWithFormat:@"ALL %d bots %@", gBotN, msg[cmd]] : [NSString stringWithFormat:@"Bot %d %@", gBotSel + 1, msg[cmd]];
 }
 static const char *kNetCand[] = {
 "mobtypes/dog", "mobtypes/bunny", "enemies/enemydog", "enemies/enemyhuman", "enemybear",
@@ -6154,11 +6201,11 @@ static void *BoxNum(const char *cls, const char *txt) {   // Int32.Parse / Singl
 void *k = gIL2.class_from_name(gX.get_corlib(), "System", cls), *a[1] = { gIL2.string_new(txt) };
 return k ? Inv(IL2FindMethod(k, "Parse", 1), NULL, a) : NULL;
 }
-static void FxSend(int type) {
+static void FxSendT(void *tr, int type) {   // tr: transform of the player (or bot) whose PhotonView sends the effect
 if (!IL2XReady()) { gRpcMsg = @"reflection exports missing"; return; }
-void *p = MyPlayer(); if (!p) return;
-void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "Assembly-CSharp", "", "PhotonView", &arr);
-if (!n) n = CompsInChildren(GetTransform(p), "Assembly-CSharp-firstpass", "", "PhotonView", &arr);
+if (!tr) return;
+void *arr = NULL; long long n = CompsInChildren(tr, "Assembly-CSharp", "", "PhotonView", &arr);
+if (!n) n = CompsInChildren(tr, "Assembly-CSharp-firstpass", "", "PhotonView", &arr);
 if (!n) { gRpcMsg = @"no PhotonView on your player"; return; }
 void *pv = ArrAt(arr, 0), *it = NULL, *m, *found[8]; int c = 0;
 void *k = gIL2.object_get_class(pv);
@@ -6178,6 +6225,7 @@ int others = 1; void *a[3] = { gIL2.string_new("AddWeaponEffectRPC"), &others, a
 gIL2.runtime_invoke(found[gRpcPick % c], pv, a, &exc);
 gRpcMsg = [NSString stringWithFormat:@"method %d of %d %@", gRpcPick % c + 1, c, exc ? @"threw an error" : @"called"];
 }
+static void FxSend(int type) { void *p = MyPlayer(); if (p) FxSendT(GetTransform(p), type); }
 static void FxClear(int i) {
 void *k = NULL;
 if (gFxGO[i] && gFxOwner == MyPlayer() && SafeRead(gFxGO[i], &k, 8) && k == gFxK[i]) ObjDestroy(gFxGO[i]);
@@ -6251,10 +6299,58 @@ if (old && old.intValue != e) { EmoteApplyTo(live[i], old.intValue, NO); [playin
 if (e >= 0) { EmoteApplyTo(live[i], e, YES); playing[key] = @(e); }
 }
 }
+static void BotFxClear(BotS *b, int i) {
+void *k = NULL; if (b->fxGO[i] && SafeRead(b->fxGO[i], &k, 8) && k == b->fxK[i]) ObjDestroy(b->fxGO[i]);
+b->fxGO[i] = NULL;
+}
+static void BotFxSpawn(BotS *b, int i, void *tr) {   // same visual the Emotes tab puts on you, parented to the bot
+void *arr = NULL, *w = NULL, *prefab = NULL;
+if (CompsInChildren(tr, "Assembly-CSharp", "", "WeaponEffectWatcher", &arr)) w = ArrAt(arr, 0);
+if (!w) return;
+for (NSArray *f in FieldList(w)) if (!strcmp([f[0] UTF8String], kFx[i].field)) SafeRead((char *)w + [f[2] intValue], &prefab, 8);
+ICALL(inst, "UnityEngine.Object::INTERNAL_CALL_Internal_InstantiateSingle");
+if (!prefab || !inst) return;
+V3 pos = GetPos(tr); Q4 q = GetRot(tr);
+void *go = ((void *(*)(void *, V3 *, Q4 *))inst)(prefab, &pos, &q); if (!go) return;
+void *t = GOTransform(go), *sc = NULL;
+long long n = CompsInChildren(t, "UnityEngine", "UnityEngine", "MonoBehaviour", &sc);
+for (long long j = 0; j < n && sc; j++) ObjDestroyNow(ArrAt(sc, j));
+TSetParent(t, tr, YES);
+b->fxGO[i] = go; SafeRead(go, &b->fxK[i], 8);
+}
+static void BotFxTick(void) {   // every 0.1 s: show the effect on you, resend it to others every 3 s (like the Emotes tab)
+static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+if (!gBotN || now - last < 0.1 || gVer != 656 || !IL2Ready()) return; last = now;
+for (int i = 0; i < gBotN; i++) {
+BotS *b = &gBots[i]; void *tr = BotTOf(i); if (!tr) continue;
+for (int j = 0; j < 3; j++) {
+if (!((b->fx >> j) & 1)) { if (b->fxGO[j]) BotFxClear(b, j); continue; }
+if (!b->fxGO[j] && now - b->fxTry[j] > 2) { b->fxTry[j] = now; BotFxSpawn(b, j, tr); }
+if (now - b->fxSent[j] > 3.1) { b->fxSent[j] = now; FxSendT(tr, kFx[j].type); }
+}
+}
+}
+static NSString *BotFxToggle(int j) {   // j: 0 fire, 1 toxic, 2 freeze; on the selected bot, or all bots
+BotPrune(); if (!gBotN) return @"Spawn a player bot first";
+int lo = gBotSel < 0 ? 0 : gBotSel, hi = gBotSel < 0 ? gBotN : gBotSel + 1; BOOL anyOff = NO;
+for (int i = lo; i < hi; i++) if (!((gBots[i].fx >> j) & 1)) anyOff = YES;
+for (int i = lo; i < hi; i++) {
+if (anyOff) { gBots[i].fx |= 1u << j; gBots[i].fxSent[j] = 0; gBots[i].fxTry[j] = 0; }
+else gBots[i].fx &= ~(1u << j);   // the tick removes the visual
+}
+NSString *who = gBotSel < 0 ? [NSString stringWithFormat:@"ALL %d bots", gBotN] : [NSString stringWithFormat:@"Bot %d", gBotSel + 1];
+return [NSString stringWithFormat:@"%@: %s %@", who, kFx[j].label, anyOff ? @"ON" : @"OFF (gone for others within 3 s)"];
+}
+static NSString *BotFxOff(void) {
+BotPrune(); if (!gBotN) return @"Spawn a player bot first";
+int lo = gBotSel < 0 ? 0 : gBotSel, hi = gBotSel < 0 ? gBotN : gBotSel + 1;
+for (int i = lo; i < hi; i++) { gBots[i].fx = 0; for (int j = 0; j < 3; j++) if (gBots[i].fxGO[j]) BotFxClear(&gBots[i], j); }
+return gBotSel < 0 ? @"All effects off on ALL bots" : [NSString stringWithFormat:@"All effects off on bot %d", gBotSel + 1];
+}
 static const char *kMoves[] = { "Spin", "Hop", "Dance" };
 static int gMove = -1; static float gMoveT, gMoveY; static Q4 gMoveQ; static void *gMoveP;
 static void OEMoveTick(void) {   // 20 ms
-BotTick();
+BotTick(); BotFxTick();
 if (gMove < 0) { gMoveP = NULL; return; }
 void *p = MyPlayer(); void *t = p ? GetTransform(p) : NULL; if (!t) return;
 if (p != gMoveP) { gMoveP = p; gMoveT = 0; gMoveY = GetPos(t).y; gMoveQ = GetRot(t); }
@@ -6932,6 +7028,12 @@ UIImageView *iv = [[UIImageView alloc] initWithImage:ic]; iv.contentMode = UIVie
 UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(10, fr.size.height - 28, fr.size.width - 16, 20)]; l.text = lab;
 l.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold]; l.adjustsFontSizeToFitWidth = YES; l.minimumScaleFactor = 0.6; l.userInteractionEnabled = NO;
 if (!ic && fr.size.height < 56) { l.frame = CGRectMake(6, 0, fr.size.width - 12, fr.size.height); l.textAlignment = NSTextAlignmentCenter; }
+else if (ic && fr.size.height < 56) {   // short button with an icon: icon on the left, text beside it (the tall layout put the text on top of the icon)
+if (fr.size.width >= 96) {
+iv.frame = CGRectMake(10, (fr.size.height - 22) / 2, 22, 22);
+l.frame = CGRectMake(38, 0, fr.size.width - 38 - (tog ? 24 : 8), fr.size.height); l.textAlignment = NSTextAlignmentLeft; l.numberOfLines = 2;
+} else { iv.hidden = YES; l.frame = CGRectMake(6, 0, fr.size.width - 12, fr.size.height); l.textAlignment = NSTextAlignmentCenter; }   // too narrow for both: keep the text
+}
 [b addSubview:l]; b.lab = l;
 if (tog) {
 UIView *d = [[UIView alloc] initWithFrame:CGRectMake(fr.size.width - 19, 11, 8, 8)]; d.layer.cornerRadius = 4; d.userInteractionEnabled = NO;
@@ -7440,14 +7542,22 @@ DevVehIconAsync(@"privatecars/car_hearse", ^(UIImage *im) { [me setInfo:im ? @"S
 for (int i = 0; i < NPX; i++) { int idx = i; [self tact:[@(kPx[i]) capitalizedString] icon:nil pg:9 span:1 act:^{ [me setInfo:DevPxDirectNet(idx, gDevCount)]; }]; }
 [self tact:@"Despawn my Pixelmon" icon:@"trash.fill" pg:9 span:3 act:^{ [me setInfo:DevDespawn(SP_PX)]; }];
 [self gridEnd:9];
-[self header:@"PLAYER BOT" pg:9];
-[self gridBegin:9 cols:2 h:58];
-[self tact:@"Player bot (friend sees it)" icon:@"person.2.fill" pg:9 span:1 act:^{ [me setInfo:DevSpawnPlayerBot()]; }];
-[self tact:@"Look-alike (only you)" icon:@"person.fill" pg:9 span:1 act:^{ [me setInfo:DevSpawnDummy()]; }];
+[self header:@"PLAYER BOTS (OTHERS SEE)" pg:9];
+[self gridBegin:9 cols:1 h:58];
+[self tact:@"Spawn player bot" icon:@"person.2.fill" pg:9 span:1 act:^{ [me setInfo:DevSpawnPlayerBot()]; }];
 [self gridEnd:9];
+[self gridBegin:9 cols:1 h:44];
+gBotSelBtn = [self tact:@"Control: no bots yet" icon:@"arrow.triangle.2.circlepath" pg:9 span:1 act:^{ [me setInfo:BotNextSel()]; }];
+[self gridEnd:9]; BotRefreshLabel();
 [self gridBegin:9 cols:4 h:44];
 static const char *kCmd[] = { "Follow me", "Stay", "Walk", "Come here", "Turn", "Spin", "Hop", "Dance" };
 for (int i = 0; i < 8; i++) { int c = i; [self tact:@(kCmd[i]) icon:nil pg:9 span:1 act:^{ [me setInfo:BotCmd(c)]; }]; }
+[self gridEnd:9];
+[self gridBegin:9 cols:4 h:44];
+[self tact:@"Fire" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxToggle(0)]; }];
+[self tact:@"Toxic" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxToggle(1)]; }];
+[self tact:@"Freeze" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxToggle(2)]; }];
+[self tact:@"Effects off" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxOff()]; }];
 [self gridEnd:9];
 [self header:@"BOMBS & OBJECTS (OTHERS SEE)" pg:9];
 [self gridBegin:9 cols:3 h:44];

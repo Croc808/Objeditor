@@ -1,4 +1,4 @@
-// ObjEditor v28.6 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.7 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.6"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.7"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -3242,7 +3242,6 @@ static NSString *DevSpawnPlayerBot(void) {   // real Player prefab over Photon, 
 if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
 void *k2 = NULL; if (gBotGO && UAlive(gBotGO) && SafeRead(gBotGO, &k2, 8) && k2 == gBotK) return @"A bot is already out - despawn it first";
-void *others[4]; if (LivePlayers(others, 4) > 1) return @"Only works in a private match with just you and one friend";
 void *pf = DevResLoad("Player"); if (!pf || !SafeObj(pf)) return @"'Player' prefab not found in Resources";
 void *pun = DevPunInstantiate(); if (!pun) return [@"PUN Instantiate not found: " stringByAppendingString:gDevPunWhy];
 V3 pos = GetPos(pt); Q4 rot = GetRot(pt);
@@ -3278,14 +3277,13 @@ static const char *kGren[] = {
 #define NGREN ((int)(sizeof kGren / sizeof *kGren))
 static BOOL gDevForcePV;   // YES = trust that the prefab has a PhotonView and let Photon decide (my detection can miss scrambled PhotonView classes)
 static NSString *DevNetSpawn(const char *path, int count);
-static int RealOthers(void) {   // other players, not counting your bot
+static __attribute__((unused)) int RealOthers(void) {   // other players, not counting your bot
 void *o[8]; int n = LivePlayers(o, 8), c = 0;
 for (int i = 0; i < n; i++) if (GOOf(o[i]) != gBotGO) c++;
 return c;
 }
 static NSString *DevSpawnBomb(const char *name) {
 if (gVer != 656 || !IL2Ready()) return @"Bombs need the 6.5.6 build";
-if (RealOthers() > 1) return @"Bombs only spawn in a private match with just you and one friend";
 NSString *path = [@"grenade/" stringByAppendingString:@(name)];
 void *pf = DevResLoad(path.UTF8String); if (!pf || !SafeObj(pf)) return [NSString stringWithFormat:@"'%@' not found in Resources", path];
 gDevForcePV = YES; NSString *r = DevNetSpawn(path.UTF8String, 1); gDevForcePV = NO;   // every bomb has a PhotonView: skip my detection, Photon decides

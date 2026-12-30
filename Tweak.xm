@@ -1,4 +1,4 @@
-// ObjEditor v28.12 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.13 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.12"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.13"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -3292,8 +3292,9 @@ for (long long i = 0; i < n && arr; i++) { void *b = ArrAt(arr, i); if (b) Behav
 DevTrack(go, SP_NPC, 0);
 return @"Look-alike bot spawned - only you can see it";
 }
-typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; BOOL guard; int hpBase, hpBig; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
+typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; BOOL seen, dead; CFAbsoluteTime watchTry; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
 #define BOT_MAX 48
+static void BotScheduleFix(void); static NSString *DevFixMyControls(void);
 static BotS gBots[BOT_MAX]; static int gBotN, gBotSel;   // gBotSel: 0..n-1 = that bot, -1 = ALL bots
 static UIButton *gBotSelBtn;   // really an OEBtn (that class is defined further down)
 static void *BotTOf(int i) {
@@ -3302,7 +3303,7 @@ return GOTransform(gBots[i].go);
 }
 static void BotPrune(void) {   // forget bots that were despawned
 void *selGo = (gBotSel >= 0 && gBotSel < gBotN) ? gBots[gBotSel].go : NULL; int j = 0;
-for (int i = 0; i < gBotN; i++) if (BotTOf(i)) gBots[j++] = gBots[i];
+for (int i = 0; i < gBotN; i++) { if (BotTOf(i)) gBots[j++] = gBots[i]; else if (gBots[i].go) BotScheduleFix(); }
 gBotN = j;
 if (gBotSel >= 0) { int f = -1; for (int i = 0; i < gBotN; i++) if (gBots[i].go == selGo) f = i; gBotSel = f >= 0 ? f : 0; }
 if (!gBotN) gBotSel = 0;
@@ -3323,30 +3324,28 @@ BotRefreshLabel();
 return gBotSel < 0 ? [NSString stringWithFormat:@"Now controlling ALL %d bots", gBotN] : [NSString stringWithFormat:@"Now controlling bot %d of %d", gBotSel + 1, gBotN];
 }
 static void *BotPlayerComp(BotS *b);
-// A bot that really dies runs the game's death code for the local player (you), because you own the bot.
-// So the bot gets a big health buffer, and when it has lost what a normal player would (90%) it is removed cleanly BEFORE it can die.
-static void BotGuardInit(BotS *b) {
-if (gVer == 441) return;
-void *p = BotPlayerComp(b); if (!p) return;
-int mh = 0, hp = 0; if (!SafeRead((char *)p + L.maxhp, &mh, 4) || !SafeRead((char *)p + L.hp, &hp, 4)) return;
-if (mh < 10 || mh > 50000 || hp <= 0) return;
-b->hpBase = mh; b->hpBig = mh * 20;
-*(int *)((char *)p + L.maxhp) = b->hpBig; *(int *)((char *)p + L.hp) = b->hpBig - (mh - hp); b->guard = YES;
+static void *BotPlayerComp(BotS *b);
+static CFAbsoluteTime gFixAt[3], gFixWatch; static void *gFixMy;
+static void BotScheduleFix(void) {   // fix your controls a few times after a bot spawns, dies or disappears
+CFAbsoluteTime n = CFAbsoluteTimeGetCurrent(); gFixAt[0] = n + 0.3; gFixAt[1] = n + 1.2; gFixAt[2] = n + 3.0; gFixWatch = n + 20;
 }
-static void BotSafeKill(int i) {   // remove the bot over Photon (it vanishes for everyone) instead of letting it die
-BotS *b = &gBots[i]; void *go = b->go, *gk = b->k; b->go = NULL;   // forget it first: BotTOf() is now NULL
-void *pd = DevPunDestroyM();
-if (pd) { void *args[1] = { go }; Inv(pd, NULL, args); } else ObjDestroy(go);
-dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-void *now = NULL; if (UAlive(go) && SafeRead(go, &now, 8) && now == gk) ObjDestroy(go); });
-dispatch_async(dispatch_get_main_queue(), ^{ BotRefreshLabel(); });
+static void BotAutoFixTick(void) {   // 20 ms
+if (gVer != 656) return;
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+void *my = MyPlayer();
+if (my && my != gFixMy) { if (gFixMy && (gBotN || now < gFixWatch)) BotScheduleFix(); gFixMy = my; }   // you respawned / got a new player object
+for (int k = 0; k < 3; k++) if (gFixAt[k] && now >= gFixAt[k]) { gFixAt[k] = 0; DevFixMyControls(); }
 }
-static void BotGuardTick(int i) {   // 20 ms
-BotS *b = &gBots[i]; if (!b->guard || !b->go) return;
-void *p = (b->pb && UAlive(b->pb)) ? b->pb : BotPlayerComp(b); if (!p) return;
-int mh = 0, hp = 0; if (!SafeRead((char *)p + L.maxhp, &mh, 4) || !SafeRead((char *)p + L.hp, &hp, 4)) return;
-if (mh == b->hpBig) { if (hp <= mh - (b->hpBase * 9) / 10) BotSafeKill(i); }
-else if (mh == b->hpBase) { *(int *)((char *)p + L.maxhp) = b->hpBig; *(int *)((char *)p + L.hp) = hp + (b->hpBig - b->hpBase); }   // the game reset the max: put the buffer back
+static void BotWatchBot(int i) {   // a bot that dies or vanishes runs the game's death code for you: repair your controls afterwards
+BotS *b = &gBots[i]; if (!b->go) return;
+if (!BotTOf(i)) { b->go = NULL; BotScheduleFix(); return; }
+if (b->dead) return;
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); void *p = NULL;
+if (b->pb && UAlive(b->pb)) p = b->pb;
+else if (now - b->watchTry >= 2) { b->watchTry = now; p = BotPlayerComp(b); }
+if (!p) return;
+int hp = 0; if (!SafeRead((char *)p + L.hp, &hp, 4)) return;
+if (hp > 0) b->seen = YES; else if (b->seen) { b->dead = YES; BotScheduleFix(); }
 }
 static NSString *DevSpawnPlayerBot(void) {   // real Player prefab over Photon, for testing in a private match with one friend
 if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
@@ -3371,7 +3370,7 @@ if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your p
 BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
 void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
 }
-BotGuardInit(nb);
+BotScheduleFix();
 BotRefreshLabel();
 return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }
@@ -3419,10 +3418,11 @@ void *pl = DevResLoad("Player");
 return [NSString stringWithFormat:@"Detected WITH PhotonView (%d): %@ | not detected (%d): %@ | Player bot prefab: %s", nw, nw ? with : @"(none)", no, no ? without : @"(none)", pl && SafeObj(pl) ? (DevHasPV(pl) ? "HAS PhotonView" : "no PhotonView") : "not found"];
 }
 static void BotTick(void) {   // 20 ms: every bot keeps doing its own thing
+BotAutoFixTick();
 if (!gBotN) return;
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL;
 for (int i = 0; i < gBotN; i++) {
-BotGuardTick(i);
+BotWatchBot(i);
 BotS *b = &gBots[i]; if (b->mode == 0 && b->act < 0) continue;
 void *t = BotTOf(i); if (!t) continue;
 V3 v = GetPos(t);
@@ -7682,7 +7682,6 @@ for (int i = 0; i < 8; i++) { int c = i; [self tact:@(kCmd[i]) icon:nil pg:9 spa
 [self tact:@"Effects off" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxOff()]; }];
 [self gridEnd:9];
 [self gridBegin:9 cols:1 h:44];
-[self tact:@"Fix my controls (if weapons/car are stuck)" icon:@"wrench.and.screwdriver.fill" pg:9 span:1 act:^{ [me setInfo:DevFixMyControls()]; }];
 [self tact:@"Give bot god mode (toggle)" icon:@"shield.lefthalf.filled" pg:9 span:1 act:^{ [me setInfo:BotGodToggle()]; }];
 [self gridEnd:9];
 [self header:@"BOMBS & OBJECTS (OTHERS SEE)" pg:9];

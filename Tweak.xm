@@ -1,4 +1,4 @@
-// ObjEditor v28.11 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.12 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.11"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.12"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -350,7 +350,7 @@ typedef struct { float r, g, b, a; } Col;
 typedef struct { V3 origin, dir; } Ray;
 typedef struct { V3 point, normal; int faceID; float distance; float uv[2]; void *collider; } RaycastHit;
 static intptr_t gSlide; static int gVer; // 656 = BCW 6.5.6 ("standard"), 441 = BCW 4.4.1 ("qwe.qwe.sdd")
-static int gSub; // for gVer==656 only: 0 = original build (croc v13), 1 = the newer "standard" build with a different binary hash
+static int gSub; // for gVer==656 only: 0 = original build (croc v13), 1 = the newer "standard" build with a different binary hash, 2 = Didy 6.5.5 ("dfxm", does not export il2cpp_*)
 static const struct mach_header_64 *gHdr;
 static UIWindow *gWin;
 static BOOL UAlive(void *o);     // defined after SafeObj
@@ -393,6 +393,13 @@ static const uintptr_t kA656_new[NKT] = {
 0x101be807c, 0x101be80a0, 0x101bde5a4,
 0x101a25fac, 0x101a25ff4, 0x101a262b0,
 };
+static const uintptr_t kA655[NKT] = {   // Didy 6.5.5 ("dfxm"): decoded from this binary's icall registration code (same method reproduces kA441 exactly)
+0x1013a5d3c, 0x1013a5ce4, 0x1013a57f4, 0x1013a5838, 0x1013a5a9c, 0x1013a5ac4, 0x10120f2a4, 0x10120ef88,
+0x1013a9088, 0x1013a90d0, 0x1013a92e0, 0x1013a9320, 0x1013a91fc, 0x1013a9238, 0x1013a7ce8, 0x1013a7d44,
+0x10139d4a8, 0x10139d4c4, 0x10121060c, 0x10121064c, 0x101210598, 0x1012105d8, 0x1012102ac, 0x1013a7890,
+0x1013a7900, 0x1013a7850, 0x1013a8920, 0x1013a9ddc, 0x10139aa68, 0x10139a9f8, 0x10139aa2c, 0x10139ab34,
+0x1013a5460, 0x1013a5484, 0x10139c868, 0x10120f530, 0x10120f578, 0x10120f834,
+};
 static const uintptr_t kA441[NKT] = {
 0x1010d7604, 0x1010d75ac, 0x1010d7110, 0x1010d7154, 0x1010d7364, 0x1010d738c, 0x100f4e654, 0x100f4e508,
 0x1010daa28, 0x1010daa70, 0x1010dac80, 0x1010dacc0, 0x1010dab9c, 0x1010dabd8, 0x1010d9770, 0x1010d97cc,
@@ -404,9 +411,48 @@ static const uintptr_t kA441[NKT] = {
 static void *IcallAddr(const char *n) {
 for (int i = 0; i < NKT; i++) {
 if (strcmp(kN[i], n)) continue;
-uintptr_t a = gVer == 441 ? kA441[i] : (gSub == 1 ? kA656_new[i] : kA656_old[i]);
+uintptr_t a = gVer == 441 ? kA441[i] : (gSub == 2 ? kA655[i] : (gSub == 1 ? kA656_new[i] : kA656_old[i]));
 return a ? (void *)(a + gSlide) : NULL; // 0 = not filled in yet
 }
+return NULL;
+}
+static const struct { const char *n; uintptr_t a; } kIL2_655[] = {   // il2cpp API stubs of the Didy build (not exported there, so dlsym cannot find them)
+{ "il2cpp_array_new", 0x10185c7b0 },
+{ "il2cpp_assembly_get_image", 0x10185c7c0 },
+{ "il2cpp_class_from_name", 0x10185c7dc },
+{ "il2cpp_class_from_type", 0x10185c814 },
+{ "il2cpp_class_get_assemblyname", 0x10185c828 },
+{ "il2cpp_class_get_fields", 0x10185c7e0 },
+{ "il2cpp_class_get_image", 0x10185c824 },
+{ "il2cpp_class_get_methods", 0x10185c7e8 },
+{ "il2cpp_class_get_name", 0x10185c7ec },
+{ "il2cpp_class_get_namespace", 0x10185c7f0 },
+{ "il2cpp_class_get_parent", 0x10185c7f4 },
+{ "il2cpp_class_get_type", 0x10185c818 },
+{ "il2cpp_domain_assembly_open", 0x10185c830 },
+{ "il2cpp_domain_get", 0x10185c82c },
+{ "il2cpp_field_get_flags", 0x10185c848 },
+{ "il2cpp_field_get_name", 0x10185c844 },
+{ "il2cpp_field_get_offset", 0x10185c850 },
+{ "il2cpp_field_get_type", 0x10185c854 },
+{ "il2cpp_gchandle_new", 0x10185c860 },
+{ "il2cpp_get_corlib", 0x10185c79c },
+{ "il2cpp_method_get_class", 0x10185c898 },
+{ "il2cpp_method_get_name", 0x10185c880 },
+{ "il2cpp_method_get_param", 0x10185c894 },
+{ "il2cpp_method_get_param_count", 0x10185c890 },
+{ "il2cpp_object_get_class", 0x10185c8a0 },
+{ "il2cpp_object_new", 0x10185c8a8 },
+{ "il2cpp_runtime_invoke", 0x10185c900 },
+{ "il2cpp_string_new", 0x10185c934 },
+{ "il2cpp_type_get_class_or_element_class", 0x10185c954 },
+{ "il2cpp_type_get_object", 0x10185c94c },
+{ "il2cpp_type_get_type", 0x10185c950 },
+};
+static void *IL2Sym(const char *name) {
+void *p = dlsym(RTLD_DEFAULT, name);
+if (p || gVer != 656 || gSub != 2) return p;
+for (size_t i = 0; i < sizeof kIL2_655 / sizeof kIL2_655[0]; i++) if (!strcmp(kIL2_655[i].n, name)) return (void *)(kIL2_655[i].a + gSlide);
 return NULL;
 }
 #define ICALL(var, name) static void *var; if (!var) var = IcallAddr(name)
@@ -499,6 +545,7 @@ BoxSet(col, "UnityEngine.BoxCollider::INTERNAL_set_size", sz); counts[g]++;
 static struct { int pTC, pWM, pNick, walk, trot, run, jump, jetAcc, jetpack, hp, maxhp, armor, maxarmor, immortal, wmSlots, ch, am, mch, mam, wDmg, wTbs, wSpread, wMin, wMax, wGrowth, wBul, wCBul, fallMin, carDmg,
 respawnPos, carJumpBase, carJumpOff, rendererField, carSpeedOff, waterWalk, waterRun; } L;
 static uintptr_t gSetNameAddr, gGetInCarAddr, gMyPlayerAddr;
+static int gOffWantCar = 704, gOffCarInitSpd = 832, gOffCarInitTq = 836;   // PlayerBehavior.carIWantGet, CarBehavior.initialMaxSpeed / initialEngineTorque (moved in the Didy 6.5.5 build)
 typedef struct { int base, n, off[3]; BOOL on; float val, orig[3]; } FMod;
 static FMod gMod[3];   // 0 = speed, 1 = jump height, 2 = jetpack speed
 static BOOL gGod, gJet, gUnlock, gRapid, gNoSpread, gSuperSpread, gOneShot;
@@ -528,6 +575,11 @@ gSetNameAddr  = (gSub == 1) ? 0x1005f91bc : 0x1004e25f8; // PlayerBehavior::setN
 gGetInCarAddr = (gSub == 1) ? 0x10060279c : 0x1004eb824; // PlayerBehavior::GetInCar
 gMyPlayerAddr = (gSub == 1) ? 0x1005df074 : 0x1004cc1cc; // PlayerBehavior::get_MyPlayer
 L.respawnPos = -1; L.carJumpBase = 696; L.carJumpOff = 1064; L.rendererField = 496; L.carSpeedOff = 824; L.waterWalk = 184; L.waterRun = 188;
+if (gSub == 2) {   // Didy 6.5.5 ("dfxm"): PlayerBehavior gained prefabPlayer @520 and CarBehavior shifted; values read from this build's IL2CPP metadata
+L.pTC = 552; L.pWM = 568; L.carDmg = 675; L.carJumpBase = 704; L.carJumpOff = 1056; L.carSpeedOff = 816;
+gSetNameAddr = 0x1002508e4; gGetInCarAddr = 0x10025b310; gMyPlayerAddr = 0x1002492c8;
+gOffWantCar = 712; gOffCarInitSpd = 824; gOffCarInitTq = 828;
+}
 }
 FMod s = { L.pTC, 3, { L.walk, L.trot, L.run }, NO, 1, { 0, 0, 0 } };
 FMod j = { L.pTC, 1, { L.jump, 0, 0 }, NO, 1, { 0, 0, 0 } };
@@ -772,10 +824,10 @@ if (hold > 0) { hold--; void *t = GetTransform(p); if (t) SetPos(t, gLockedRespa
 #define OFF_RCC_NOS 736
 #define OFF_RCC_NOSUSE 740
 #define OFF_RCC_NOSREGEN 744
-#define OFF_CAR_INITSPD 832
-#define OFF_CAR_INITTQ 836
+#define OFF_CAR_INITSPD gOffCarInitSpd
+#define OFF_CAR_INITTQ gOffCarInitTq
 #define OFF_NEARCAR 512   // PlayerBehavior.nearestCar
-#define OFF_WANTCAR 704   // PlayerBehavior.carIWantGet
+#define OFF_WANTCAR gOffWantCar   // PlayerBehavior.carIWantGet (704 / 712 on Didy)
 #define SPEED_PUSH 8.0f   // extra forward acceleration (m/s^2) per +1.0 of the speed multiplier, while gas is held
 #define SPEED_CAP 1000.f  // never push beyond this many m/s
 #define JUMP_BASE 7.0f    // m/s of upward speed per 1.0 of the car jump multiplier (JUMP button)
@@ -1190,7 +1242,7 @@ static BOOL IL2Ready(void) {
 if (gVer != 656) return NO;
 if (gIL2.tried) return gIL2.ok;
 gIL2.tried = YES;
-#define DL(f) (*(void **)&gIL2.f = dlsym(RTLD_DEFAULT, "il2cpp_" #f))
+#define DL(f) (*(void **)&gIL2.f = IL2Sym("il2cpp_" #f))
 BOOL ok = DL(domain_get) && DL(domain_assembly_open) && DL(assembly_get_image) && DL(class_from_name) && DL(class_get_type) &&
 DL(type_get_object) && DL(class_get_methods) && DL(method_get_name) && DL(method_get_param_count) && DL(runtime_invoke) &&
 DL(string_new) && DL(class_get_parent) && DL(class_get_fields) && DL(field_get_name) && DL(field_get_type) &&
@@ -1208,7 +1260,7 @@ const char *tries[2] = { asmName, dll };
 for (int i = 0; i < 2 && !img; i++) { void *a = gIL2.domain_assembly_open(dom, tries[i]); if (a) img = gIL2.assembly_get_image(a); }
 if (!img) {   // fall back to the image of a class in your player's inheritance chain whose assembly name matches
 static const char *(*cgan)(void *); static void *(*cgi)(void *); static BOOL ld;
-if (!ld) { ld = YES; *(void **)&cgan = dlsym(RTLD_DEFAULT, "il2cpp_class_get_assemblyname"); *(void **)&cgi = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image"); }
+if (!ld) { ld = YES; *(void **)&cgan = IL2Sym("il2cpp_class_get_assemblyname"); *(void **)&cgi = IL2Sym("il2cpp_class_get_image"); }
 void *pl = MyPlayer();
 if (pl && cgan && cgi) for (void *k = gIL2.object_get_class(pl); k && !img; k = gIL2.class_get_parent(k)) { const char *an = cgan(k); if (an && strstr(an, asmName)) img = cgi(k); }
 }
@@ -1297,15 +1349,15 @@ static BOOL IL2XReady(void) {
 if (!IL2Ready()) return NO;
 if (gX.tried) return gX.ok;
 gX.tried = YES;
-*(void **)&gX.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
-*(void **)&gX.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
-*(void **)&gX.field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
-*(void **)&gX.field_static_set_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
-*(void **)&gX.array_new = dlsym(RTLD_DEFAULT, "il2cpp_array_new");
-*(void **)&gX.get_corlib = dlsym(RTLD_DEFAULT, "il2cpp_get_corlib");
-*(void **)&gX.method_get_param = dlsym(RTLD_DEFAULT, "il2cpp_method_get_param");
-*(void **)&gX.class_get_namespace = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
-*(void **)&gX.class_get_image = dlsym(RTLD_DEFAULT, "il2cpp_class_get_image");
+*(void **)&gX.image_get_class_count = IL2Sym("il2cpp_image_get_class_count");
+*(void **)&gX.image_get_class = IL2Sym("il2cpp_image_get_class");
+*(void **)&gX.field_static_get_value = IL2Sym("il2cpp_field_static_get_value");
+*(void **)&gX.field_static_set_value = IL2Sym("il2cpp_field_static_set_value");
+*(void **)&gX.array_new = IL2Sym("il2cpp_array_new");
+*(void **)&gX.get_corlib = IL2Sym("il2cpp_get_corlib");
+*(void **)&gX.method_get_param = IL2Sym("il2cpp_method_get_param");
+*(void **)&gX.class_get_namespace = IL2Sym("il2cpp_class_get_namespace");
+*(void **)&gX.class_get_image = IL2Sym("il2cpp_class_get_image");
 gX.ok = gX.array_new && gX.get_corlib && gX.method_get_param;   // v18.9: the static-field functions are NOT exported by this binary, so they are optional
 return gX.ok;
 }
@@ -1313,9 +1365,9 @@ static NSString *OERoomAPIScan(BOOL matchOnly) {
 if (gVer != 656) return @"Room API scan: this build is 6.5.6 only";
 if (!IL2Ready()) return @"Room API scan: core IL2CPP reflection exports unavailable";
 if (!gX.image_get_class_count)
-*(void **)&gX.image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+*(void **)&gX.image_get_class_count = IL2Sym("il2cpp_image_get_class_count");
 if (!gX.image_get_class)
-*(void **)&gX.image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+*(void **)&gX.image_get_class = IL2Sym("il2cpp_image_get_class");
 if (!gX.image_get_class_count || !gX.image_get_class)
 return [NSString stringWithFormat:@"Room API scan: class enumeration symbols missing (count=%@, class=%@)",
 gX.image_get_class_count ? @"found" : @"missing",
@@ -1874,7 +1926,7 @@ static NSArray *V3FieldList(void *obj) {
 static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
 static void *(*cft)(void *); static BOOL ld;
 if (!obj || !IL2Ready() || !ObjLive(obj)) return nil;   // v21.9
-if (!ld) { ld = YES; *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_class_from_type"); }
+if (!ld) { ld = YES; *(void **)&cft = IL2Sym("il2cpp_class_from_type"); }
 void *k0 = gIL2.object_get_class(obj); if (!k0) return nil;
 NSValue *key = [NSValue valueWithPointer:k0]; NSArray *hit = cache[key]; if (hit) return hit;
 NSMutableArray *a = [NSMutableArray array]; void *k = k0;
@@ -2710,7 +2762,7 @@ static void *gPM, *gPMk; static CFAbsoluteTime gPMat;
 static void *DevPoolMgr(void) { return DevFindLive("PoolManager", &gPM, &gPMk, &gPMat); }
 static void *DevClassFromType(void *ty) {
 static void *(*cft)(void *); static BOOL ld;
-if (!ld) { ld = YES; *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_class_from_type"); if (!cft) *(void **)&cft = dlsym(RTLD_DEFAULT, "il2cpp_type_get_class_or_element_class"); }
+if (!ld) { ld = YES; *(void **)&cft = IL2Sym("il2cpp_class_from_type"); if (!cft) *(void **)&cft = IL2Sym("il2cpp_type_get_class_or_element_class"); }
 return (cft && ty) ? cft(ty) : NULL;
 }
 typedef union { int i; float f; unsigned char b; V3 v; } DevArg;
@@ -2875,7 +2927,7 @@ const char **keys = loose ? lz : (which ? sr : xp);
 if (!IL2XReady() || !gX.image_get_class_count || !gX.image_get_class) return 0;
 void *img = IL2Image("Assembly-CSharp"); if (!img) return 0;
 static unsigned (*mflags)(void *, unsigned *); static BOOL ld;
-if (!ld) { ld = YES; *(void **)&mflags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
+if (!ld) { ld = YES; *(void **)&mflags = IL2Sym("il2cpp_method_get_flags"); }
 unsigned long cnt = gX.image_get_class_count(img); int c = 0;
 for (int pass = 0; pass < 2; pass++) for (unsigned long ci = 0; ci < cnt && c < max; ci++) {   // pass 0: Add*/Give* names first
 void *k = gX.image_get_class(img, ci); if (!k) continue;
@@ -3024,7 +3076,7 @@ return CompsInChildren(t, "Assembly-CSharp-firstpass", "", "PhotonView", &arr) >
 static void *gDevPun; static NSString *gDevPunWhy = @"not searched yet"; static CFAbsoluteTime gDevPunAt;
 static void *DevPunSigMethod(void *k) {
 static unsigned (*mflags)(void *, unsigned *); static BOOL ld;
-if (!ld) { ld = YES; *(void **)&mflags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
+if (!ld) { ld = YES; *(void **)&mflags = IL2Sym("il2cpp_method_get_flags"); }
 void *it = NULL, *mm;
 while ((mm = gIL2.class_get_methods(k, &it))) {
 if (gIL2.method_get_param_count(mm) != 4) continue;
@@ -3069,7 +3121,7 @@ void *a = IL2Image("Assembly-CSharp-firstpass"); if (a) images[ni++] = a;
 void *b = IL2Image("Assembly-CSharp"); if (b) images[ni++] = b;
 if (!ni) { gDevPunWhy = @"no assembly image found"; return NULL; }
 static unsigned (*mflags)(void *, unsigned *); static BOOL ld;
-if (!ld) { ld = YES; *(void **)&mflags = dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags"); }
+if (!ld) { ld = YES; *(void **)&mflags = IL2Sym("il2cpp_method_get_flags"); }
 static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
 for (int i = 0; i < ni; i++) for (int j = 0; names[j]; j++) {
 void *k = gIL2.class_from_name(images[i], "", names[j]); if (!k) continue;
@@ -3150,8 +3202,8 @@ static void *DevPunDestroyM(void) {   // PhotonNetwork.Destroy(GameObject), on t
 static void *found; if (found) return found;
 void *pun = DevPunInstantiate(); if (!pun) return NULL;
 void *(*owner)(void *) = NULL;
-*(void **)&owner = dlsym(RTLD_DEFAULT, "il2cpp_method_get_class");
-if (!owner) *(void **)&owner = dlsym(RTLD_DEFAULT, "il2cpp_method_get_declaring_type");
+*(void **)&owner = IL2Sym("il2cpp_method_get_class");
+if (!owner) *(void **)&owner = IL2Sym("il2cpp_method_get_declaring_type");
 void *k = owner ? owner(pun) : NULL; if (!k) return NULL;
 void *it = NULL, *m, *only = NULL; int n = 0;
 while ((m = gIL2.class_get_methods(k, &it))) {
@@ -3240,7 +3292,7 @@ for (long long i = 0; i < n && arr; i++) { void *b = ArrAt(arr, i); if (b) Behav
 DevTrack(go, SP_NPC, 0);
 return @"Look-alike bot spawned - only you can see it";
 }
-typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
+typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; BOOL guard; int hpBase, hpBig; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
 #define BOT_MAX 48
 static BotS gBots[BOT_MAX]; static int gBotN, gBotSel;   // gBotSel: 0..n-1 = that bot, -1 = ALL bots
 static UIButton *gBotSelBtn;   // really an OEBtn (that class is defined further down)
@@ -3270,6 +3322,32 @@ else gBotSel++;
 BotRefreshLabel();
 return gBotSel < 0 ? [NSString stringWithFormat:@"Now controlling ALL %d bots", gBotN] : [NSString stringWithFormat:@"Now controlling bot %d of %d", gBotSel + 1, gBotN];
 }
+static void *BotPlayerComp(BotS *b);
+// A bot that really dies runs the game's death code for the local player (you), because you own the bot.
+// So the bot gets a big health buffer, and when it has lost what a normal player would (90%) it is removed cleanly BEFORE it can die.
+static void BotGuardInit(BotS *b) {
+if (gVer == 441) return;
+void *p = BotPlayerComp(b); if (!p) return;
+int mh = 0, hp = 0; if (!SafeRead((char *)p + L.maxhp, &mh, 4) || !SafeRead((char *)p + L.hp, &hp, 4)) return;
+if (mh < 10 || mh > 50000 || hp <= 0) return;
+b->hpBase = mh; b->hpBig = mh * 20;
+*(int *)((char *)p + L.maxhp) = b->hpBig; *(int *)((char *)p + L.hp) = b->hpBig - (mh - hp); b->guard = YES;
+}
+static void BotSafeKill(int i) {   // remove the bot over Photon (it vanishes for everyone) instead of letting it die
+BotS *b = &gBots[i]; void *go = b->go, *gk = b->k; b->go = NULL;   // forget it first: BotTOf() is now NULL
+void *pd = DevPunDestroyM();
+if (pd) { void *args[1] = { go }; Inv(pd, NULL, args); } else ObjDestroy(go);
+dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+void *now = NULL; if (UAlive(go) && SafeRead(go, &now, 8) && now == gk) ObjDestroy(go); });
+dispatch_async(dispatch_get_main_queue(), ^{ BotRefreshLabel(); });
+}
+static void BotGuardTick(int i) {   // 20 ms
+BotS *b = &gBots[i]; if (!b->guard || !b->go) return;
+void *p = (b->pb && UAlive(b->pb)) ? b->pb : BotPlayerComp(b); if (!p) return;
+int mh = 0, hp = 0; if (!SafeRead((char *)p + L.maxhp, &mh, 4) || !SafeRead((char *)p + L.hp, &hp, 4)) return;
+if (mh == b->hpBig) { if (hp <= mh - (b->hpBase * 9) / 10) BotSafeKill(i); }
+else if (mh == b->hpBase) { *(int *)((char *)p + L.maxhp) = b->hpBig; *(int *)((char *)p + L.hp) = hp + (b->hpBig - b->hpBase); }   // the game reset the max: put the buffer back
+}
 static NSString *DevSpawnPlayerBot(void) {   // real Player prefab over Photon, for testing in a private match with one friend
 if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL; if (!pt) return @"No player yet - join a match first";
@@ -3293,6 +3371,7 @@ if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your p
 BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
 void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
 }
+BotGuardInit(nb);
 BotRefreshLabel();
 return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }
@@ -3343,6 +3422,7 @@ static void BotTick(void) {   // 20 ms: every bot keeps doing its own thing
 if (!gBotN) return;
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL;
 for (int i = 0; i < gBotN; i++) {
+BotGuardTick(i);
 BotS *b = &gBots[i]; if (b->mode == 0 && b->act < 0) continue;
 void *t = BotTOf(i); if (!t) continue;
 V3 v = GetPos(t);
@@ -3536,7 +3616,7 @@ if (!tex || !IL2XReady()) return nil;
 NSString *cn = ObjClassName(tex);
 if ([cn isEqualToString:@"Sprite"]) { tex = Inv(MethodOn("UnityEngine", "UnityEngine", "Sprite", "get_texture", 0), tex, NULL); if (!tex) return nil; cn = ObjClassName(tex); }
 if (![cn isEqualToString:@"Texture2D"]) return nil;
-static void *(*objNew)(void *); static BOOL ld; if (!ld) { ld = YES; *(void **)&objNew = dlsym(RTLD_DEFAULT, "il2cpp_object_new"); }
+static void *(*objNew)(void *); static BOOL ld; if (!ld) { ld = YES; *(void **)&objNew = IL2Sym("il2cpp_object_new"); }
 void *blit = DevBlitM(), *getTmp = MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "GetTemporary", 3);
 void *relTmp = MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "ReleaseTemporary", 1), *setAct = MethodOn("UnityEngine", "UnityEngine", "RenderTexture", "set_active", 1);
 void *img = IL2Image("UnityEngine"); if (!img) img = IL2Image("UnityEngine.CoreModule");
@@ -5052,7 +5132,7 @@ static NSMutableSet *gSkSeen; static CFAbsoluteTime gSkSceneT; static int gSkSch
 static void *SkNewTex(void) {
 if (!IL2XReady()) return NULL;
 static void *(*objNew)(void *); static uint32_t (*gcNew)(void *, int); static BOOL ld;
-if (!ld) { ld = YES; *(void **)&objNew = dlsym(RTLD_DEFAULT, "il2cpp_object_new"); *(void **)&gcNew = dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new"); }
+if (!ld) { ld = YES; *(void **)&objNew = IL2Sym("il2cpp_object_new"); *(void **)&gcNew = IL2Sym("il2cpp_gchandle_new"); }
 void *k = SkTexK(), *ctor = k ? IL2FindMethod(k, ".ctor", 2) : NULL;
 if (!k || !ctor || !objNew) return NULL;
 void *t = objNew(k); int w = 16, h = 256; void *ca[2] = { &w, &h };
@@ -6372,6 +6452,17 @@ if (!anyOff) { void *p = BotPlayerComp(b); if (p) *(unsigned char *)((char *)p +
 NSString *who = gBotSel < 0 ? [NSString stringWithFormat:@"ALL %d bots", gBotN] : [NSString stringWithFormat:@"Bot %d", gBotSel + 1];
 return [NSString stringWithFormat:@"%@: God mode %@", who, anyOff ? @"ON" : @"OFF"];
 }
+static NSString *DevFixMyControls(void) {   // re-runs the game's own enable code for your HUD / weapon slots / controls
+void *p = MyPlayer(); if (!p) return @"No player yet - join a match first";
+void *arr = NULL; long long n = CompsInChildren(GetTransform(p), "UnityEngine", "UnityEngine", "MonoBehaviour", &arr); int c = 0;
+static const char *redo[] = { "PlayerHUD", "ControllsModifire", "PlayerAreaBehavior", "ThirdPersonController" };
+for (long long i = 0; i < n && arr; i++) {
+void *b = ArrAt(arr, i); if (!b) continue;
+if (KindOf(b, "PlayerBehavior")) { BehaviourEnable(b, YES); continue; }
+for (int j = 0; j < 4; j++) if (KindOf(b, redo[j])) { BehaviourEnable(b, NO); BehaviourEnable(b, YES); c++; }
+}
+return [NSString stringWithFormat:@"Re-enabled %d of your control/HUD scripts - try your weapon slots and car now", c];
+}
 static NSString *BotFxOff(void) {
 BotPrune(); if (!gBotN) return @"Spawn a player bot first";
 int lo = gBotSel < 0 ? 0 : gBotSel, hi = gBotSel < 0 ? gBotN : gBotSel + 1;
@@ -7591,6 +7682,7 @@ for (int i = 0; i < 8; i++) { int c = i; [self tact:@(kCmd[i]) icon:nil pg:9 spa
 [self tact:@"Effects off" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxOff()]; }];
 [self gridEnd:9];
 [self gridBegin:9 cols:1 h:44];
+[self tact:@"Fix my controls (if weapons/car are stuck)" icon:@"wrench.and.screwdriver.fill" pg:9 span:1 act:^{ [me setInfo:DevFixMyControls()]; }];
 [self tact:@"Give bot god mode (toggle)" icon:@"shield.lefthalf.filled" pg:9 span:1 act:^{ [me setInfo:BotGodToggle()]; }];
 [self gridEnd:9];
 [self header:@"BOMBS & OBJECTS (OTHERS SEE)" pg:9];
@@ -9551,10 +9643,11 @@ else [g fail:@"No approved account for this username on this device."];
 @end
 %ctor {
 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-BOOL found = NO;
+BOOL found = NO, isDidy = NO;
 for (uint32_t i = 0; i < _dyld_image_count(); i++) {
 const char *p = _dyld_get_image_name(i);
 if (!p) continue;
+if (strstr(p, ".app/dfxm")) { gVer = 656; isDidy = YES; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); found = YES; break; }
 if (strstr(p, ".app/standard")) { gVer = 656; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); found = YES; break; }
 if (strstr(p, ".app/qwe.qwe.sdd")) { gVer = 441; gSlide = _dyld_get_image_vmaddr_slide(i); gHdr = (const struct mach_header_64 *)_dyld_get_image_header(i); found = YES; break; }
 }
@@ -9569,6 +9662,7 @@ if (!strcmp(sg->segname, "__TEXT")) { if (sg->vmsize > 0x2200000) gSub = 1; brea
 }
 lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
 }
+if (isDidy) gSub = 2;
 }
 InitLayout();
 gTheme = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_theme"]; // 0 (Dark) if never set

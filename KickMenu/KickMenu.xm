@@ -281,8 +281,27 @@ static NSArray *KMPlayers(void) {
 }
 
 - (void)kick:(UIButton *)b {
-    NSValue *v = self.targets[@(b.tag)]; if (!v || !KMResolve()) return;
-    void *p = v.pointerValue; void *args[1] = { p }; void *exc = NULL;
+    // The button is associated with the PhotonPlayer object used to build the
+    // visible row. Re-read the live room before invoking CloseConnection so a
+    // player who left (or a row refreshed) cannot leave us using a stale pointer.
+    NSValue *selected = self.targets[@(b.tag)];
+    if (!selected || !KMResolve() || !KMInRoom()) { [self tick]; return; }
+
+    void *selectedPlayer = selected.pointerValue;
+    void *livePlayer = NULL;
+    for (NSDictionary *row in KMPlayers()) {
+        NSValue *candidate = row[@"p"];
+        if (candidate && candidate.pointerValue == selectedPlayer) {
+            livePlayer = candidate.pointerValue;
+            break;
+        }
+    }
+    if (!livePlayer) { [self tick]; return; }
+
+    // CloseConnection expects the actual PhotonPlayer object as its sole
+    // argument. Photon/server-side Master Client authorization remains intact.
+    void *args[1] = { livePlayer };
+    void *exc = NULL;
     pInvoke(mClose, NULL, args, &exc);
     [self tick];
 }

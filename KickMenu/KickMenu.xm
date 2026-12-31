@@ -26,7 +26,7 @@ static fn_method_param_count pMParams; static fn_runtime_invoke pInvoke;
 static fn_object_get_class pObjClass; static fn_class_get_parent pParent; static fn_class_get_name pClsNm; static fn_string_new pStrNew;
 
 static void *kPN, *kPP;                                   // PhotonNetwork, PhotonPlayer classes
-static void *mInRoom, *mOthers, *mClose, *mName, *mID, *mProps;    // methods (mProps = PhotonPlayer.customProperties, optional)
+static void *mInRoom, *mMaster, *mOthers, *mClose, *mName, *mID, *mProps;    // methods (mProps = PhotonPlayer.customProperties, optional)
 static NSString *gWhy = @"starting...";
 
 static BOOL KMLoadAPI(void) {
@@ -65,10 +65,10 @@ static BOOL KMResolve(void) {
     if (!KMLoadAPI()) return NO;
     kPN = KMFindClass("PhotonNetwork"); kPP = KMFindClass("PhotonPlayer");
     if (!kPN || !kPP) { gWhy = @"PhotonNetwork/PhotonPlayer not found (names scrambled in this build?)"; return NO; }
-    mInRoom = KMMethod(kPN, "get_inRoom", 0); mOthers = KMMethod(kPN, "get_otherPlayers", 0); mClose = KMMethod(kPN, "CloseConnection", 1);
+    mInRoom = KMMethod(kPN, "get_inRoom", 0); mMaster = KMMethod(kPN, "get_isMasterClient", 0); mOthers = KMMethod(kPN, "get_otherPlayers", 0); mClose = KMMethod(kPN, "CloseConnection", 1);
     mName = KMMethod(kPP, "get_name", 0); mID = KMMethod(kPP, "get_ID", 0); mProps = KMMethod(kPP, "get_customProperties", 0);
-    if (!mInRoom || !mOthers || !mClose || !mName || !mID) {
-        gWhy = [NSString stringWithFormat:@"Photon method missing: inRoom=%d others=%d close=%d name=%d id=%d", mInRoom != 0, mOthers != 0, mClose != 0, mName != 0, mID != 0];
+    if (!mInRoom || !mMaster || !mOthers || !mClose || !mName || !mID) {
+        gWhy = [NSString stringWithFormat:@"Photon method missing: inRoom=%d master=%d others=%d close=%d name=%d id=%d", mInRoom != 0, mMaster != 0, mOthers != 0, mClose != 0, mName != 0, mID != 0];
         mClose = NULL; return NO;
     }
     gWhy = nil; return YES;
@@ -120,6 +120,13 @@ static NSString *KMCustomName(void *player) {
     return nil;
 }
 
+static BOOL KMMaster(void) {
+    if (!mMaster) return NO;
+    void *exc = NULL;
+    void *r = pInvoke(mMaster, NULL, NULL, &exc);
+    return (!exc && r && *(char *)((char *)r + 0x10) != 0);
+}
+
 static BOOL KMInRoom(void) {
     void *exc = NULL; void *r = pInvoke(mInRoom, NULL, NULL, &exc); return (!exc && r && *(char *)((char *)r + 0x10) != 0);
 }
@@ -137,14 +144,17 @@ static NSArray *KMPlayers(void) {
         exc = NULL;
         void *idb = pInvoke(mID, p, NULL, &exc);
         int pid = (!exc && idb) ? *(int *)((char *)idb + 0x10) : 0;
-        [out addObject:@{ @"p": [NSValue valueWithPointer:p], @"label": [@"Kick: " stringByAppendingString:nm.length ? nm : [NSString stringWithFormat:@"Player %d", pid]] }];
+        NSString *displayName = nm.length ? nm : [NSString stringWithFormat:@"Player %d", pid];
+        NSString *label = [[NSString stringWithFormat:@"#%d  ", pid] stringByAppendingString:displayName];
+        [out addObject:@{ @"p": [NSValue valueWithPointer:p], @"label": label }];
     }
     return out;
 }
 
-@interface KickMenuUI : NSObject
+@interface KickMenuUI : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIButton *toggle;
 @property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UITapGestureRecognizer *threeFingerTap;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSValue *> *targets;
 @property (nonatomic) BOOL open;
 + (instancetype)shared;
@@ -171,14 +181,20 @@ static NSArray *KMPlayers(void) {
     [self.toggle addTarget:self action:@selector(flip) forControlEvents:UIControlEventTouchUpInside];
     self.panel = [[UIView alloc] initWithFrame:CGRectMake(180, 120, 260, 0)];
     [w addSubview:self.panel]; [w addSubview:self.toggle];
+    self.threeFingerTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(threeFingerToggle:)];
+    self.threeFingerTap.numberOfTouchesRequired = 3; self.threeFingerTap.numberOfTapsRequired = 1;
+    self.threeFingerTap.cancelsTouchesInView = NO; self.threeFingerTap.delaysTouchesBegan = NO;
+    self.threeFingerTap.delegate = self; [w addGestureRecognizer:self.threeFingerTap];
     [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     [self tick];
 }
 
 - (void)flip { self.open = !self.open; [self tick]; }
+- (void)threeFingerToggle:(UITapGestureRecognizer *)gesture { if (gesture.state == UIGestureRecognizerStateRecognized) [self flip]; }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer { return YES; }
 
 - (void)tick {
-    BOOL ready = KMResolve(); BOOL inRoom = ready && KMInRoom();
+    BOOL ready = KMResolve(); BOOL inRoom = ready && KMInRoom(); BOOL master = inRoom && KMMaster();
     self.toggle.hidden = !inRoom && ready;                       // like the original: nothing unless in a room (status shown if API failed)
     [self.toggle setTitle:(!ready ? @"Kick Menu (!)" : self.open ? @"Kick Menu [X]" : @"Kick Menu") forState:UIControlStateNormal];
     for (UIView *v in self.panel.subviews.copy) [v removeFromSuperview];
@@ -191,7 +207,7 @@ static NSArray *KMPlayers(void) {
         int i = 0;
         for (NSDictionary *d in KMPlayers()) {
             UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem]; b.frame = CGRectMake(0, y, 240, 50);
-            b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; b.layer.cornerRadius = 10; b.tintColor = UIColor.whiteColor;
+            b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; b.layer.cornerRadius = 10; b.tintColor = UIColor.whiteColor; b.enabled = master; b.alpha = master ? 1.0 : 0.45;
             [b setTitle:d[@"label"] forState:UIControlStateNormal]; b.tag = ++i; self.targets[@(i)] = d[@"p"];
             [b addTarget:self action:@selector(kick:) forControlEvents:UIControlEventTouchUpInside];
             [self.panel addSubview:b]; y += 55;

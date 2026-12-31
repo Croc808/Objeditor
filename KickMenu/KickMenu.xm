@@ -80,10 +80,21 @@ static BOOL KMLoadAPI(void) {
 
 static void *KMFindClass(const char *name) {
     void *dom = pDomain(); if (!dom) return NULL;
-    static const char *asms[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
-    for (int i = 0; i < 2; i++) {
+    // Photon types can live in a separate PUN assembly/namespace. Search the game's
+    // assemblies and the common PUN namespaces instead of assuming Assembly-CSharp/""
+    // (the reference APK's OnGUI handler accesses PhotonPlayer through otherPlayers).
+    static const char *asms[] = {
+        "Assembly-CSharp", "Assembly-CSharp-firstpass",
+        "PhotonUnityNetworking", "PhotonRealtime", "Photon3Unity3D"
+    };
+    static const char *namespaces[] = { "", "Photon", "Photon.Pun", "Photon.Realtime", "ExitGames.Client.Photon" };
+    for (size_t i = 0; i < sizeof asms / sizeof asms[0]; i++) {
         void *a = pAsmOpen(dom, asms[i]); void *img = a ? pImg(a) : NULL;
-        void *c = img ? pClsName(img, "", name) : NULL; if (c) return c;
+        if (!img) continue;
+        for (size_t j = 0; j < sizeof namespaces / sizeof namespaces[0]; j++) {
+            void *c = pClsName(img, namespaces[j], name);
+            if (c) return c;
+        }
     }
     return NULL;
 }
@@ -105,8 +116,13 @@ static BOOL KMResolve(void) {
     if (!KMLoadAPI()) return NO;
     kPN = KMFindClass("PhotonNetwork"); kPP = KMFindClass("PhotonPlayer");
     if (!kPN || !kPP) { gWhy = @"PhotonNetwork/PhotonPlayer not found (names scrambled in this build?)"; return NO; }
-    mInRoom = KMMethod(kPN, "get_inRoom", 0); mMaster = KMMethod(kPN, "get_isMasterClient", 0); mOthers = KMMethod(kPN, "get_otherPlayers", 0); mClose = KMMethod(kPN, "CloseConnection", 1);
-    mName = KMMethod(kPP, "get_name", 0); mID = KMMethod(kPP, "get_ID", 0); mProps = KMMethod(kPP, "get_customProperties", 0);
+    mInRoom = KMMethodChain(kPN, "get_inRoom", 0);
+    mMaster = KMMethodChain(kPN, "get_isMasterClient", 0);
+    mOthers = KMMethodChain(kPN, "get_otherPlayers", 0);
+    mClose = KMMethodChain(kPN, "CloseConnection", 1);
+    mName = KMMethodChain(kPP, "get_name", 0);
+    mID = KMMethodChain(kPP, "get_ID", 0);
+    mProps = KMMethodChain(kPP, "get_customProperties", 0);
     if (!mInRoom || !mMaster || !mOthers || !mClose || !mName || !mID) {
         gWhy = [NSString stringWithFormat:@"Photon method missing: inRoom=%d master=%d others=%d close=%d name=%d id=%d", mInRoom != 0, mMaster != 0, mOthers != 0, mClose != 0, mName != 0, mID != 0];
         mClose = NULL; return NO;

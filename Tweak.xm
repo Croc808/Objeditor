@@ -1581,8 +1581,9 @@ for (int j = 0; j < ns; j++) StealOverride(sits[j], seen);
 for (NSNumber *k in [gSitSaved allKeys]) if (![seen containsObject:k]) StealRestoreOne(k);   // car out of range
 }
 // ===== v28.14 chat broadcast: "Software X is Superior" =====
+static float gChatSoxEvery = 0.5f;   // seconds between messages, set by the slider (0.1 - 60)
 static BOOL gChatSox; static CFAbsoluteTime gChatSoxAt; static void *gChatCtl, *gChatCtlK;
-static const char *kSoxMsg = "[FF0000]S[FF3A00]o[FF7300]f[FFAD00]t[FFE700]w[DDFF00]a[A4FF00]r[6AFF00]e [00FF0A]X [00FF7D]i[00FFB7]s [00D4FF]S[009AFF]u[0060FF]p[0027FF]e[1300FF]r[4D00FF]i[8600FF]o[C000FF]r[FA00FF]![-]";
+static const char *kSoxMsg = "[i][b][c][FF0000]S[FF3A00]o[FF7300]f[FFAD00]t[FFE700]w[DDFF00]a[A4FF00]r[6AFF00]e [00FF0A]X [00FF7D]i[00FFB7]s [00D4FF]S[009AFF]u[0060FF]p[0027FF]e[1300FF]r[4D00FF]i[8600FF]o[C000FF]r[FA00FF]![-]";
 static int64_t ChatEnumVal(const char *cls, const char *ns, const char *field, int64_t dflt) {   // value of an enum member, read from the game
 if (!IL2XReady()) return dflt;
 static const char *asms[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
@@ -1621,7 +1622,7 @@ return exc ? @"The chat call threw an error" : @"Posted to general chat";
 }
 static void ChatSoxTick(void) {
 if (!gChatSox) return;
-CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gChatSoxAt < 0.5) return; gChatSoxAt = now;
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gChatSoxAt < MAX(0.0, (double)gChatSoxEvery - 0.03)) return; gChatSoxAt = now;
 ChatSoxSend();
 }
 static void ShowGetInCarButton(void) {
@@ -7374,8 +7375,24 @@ __unsafe_unretained OEPanel *me = self;
 [self tile:@"Broadcast name to others (repeats every 3 s in a match)" label:@"Broadcast name" icon:@"dot.radiowaves.left.and.right" pg:0 on:NO span:1 act:^(BOOL on) {
 gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
 [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
-[self tile:@"Post the rainbow 'Software X is Superior' message to general chat every 0.5 s" label:@"Software X is Superior" icon:@"megaphone.fill" pg:0 on:NO span:1 act:^(BOOL on) {
+[self tile:@"Post the rainbow 'Software X is Superior' message to general chat (speed set by the slider)" label:@"Software X is Superior" icon:@"megaphone.fill" pg:0 on:NO span:1 act:^(BOOL on) {
 gChatSox = on; gChatSoxAt = CFAbsoluteTimeGetCurrent(); [me setInfo:on ? ChatSoxSend() : @"Chat broadcast OFF"]; }];
+{   // interval slider: fills the other two cells of this row (same width as "SoftwareX tag" + "Broadcast name"), 0.1 s .. 60 s, log scale
+    NSString *skey = @"Chat message interval (s)";
+    OESldRow *rc = [[OESldRow alloc] initWithFrame:[self gridCell:0 span:2] min:0.1f max:60.f def:0.5f tmax:60.f log:YES act:nil];
+    __unsafe_unretained OESldRow *wrc = rc;
+    rc.act = ^(float v) {
+        gChatSoxEvery = v;
+        wrc.titleLab.text = v < 1.f ? [NSString stringWithFormat:@"Speed: %.3g msgs / s", 1.f / v]
+                          : v < 1.5f ? @"Speed: 1 msg / s"
+                          : v < 60.f ? [NSString stringWithFormat:@"Speed: 1 msg / %.3g s", v] : @"Speed: 1 msg / min";
+    };
+    [_scrolls[0] addSubview:rc]; [_sliders addObject:rc]; [_texts addObject:rc.titleLab];
+    NSNumber *sv0 = _ps[skey];
+    if (sv0 && sv0.floatValue == sv0.floatValue && sv0.floatValue >= 0.1f && sv0.floatValue <= 60.f && fabsf(sv0.floatValue - 0.5f) > 1e-6f) { [rc setV:sv0.floatValue fire:NO]; [_pendingS addObject:rc]; }
+    rc.persist = ^(float v) { me->_ps[skey] = @(v); [me queueSave]; };
+    gChatSoxEvery = rc.cur; rc.act(rc.cur);
+}
 [self gridEnd:0];
 [self header:@"PLAYER" pg:0];
 OESldRow *rs = [self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }];

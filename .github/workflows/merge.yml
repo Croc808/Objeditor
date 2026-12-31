@@ -4,7 +4,7 @@ on:
     inputs:
       file:
         description: "Path of your menu source"
-        default: "Tweak.xm"
+        default: "Tweak.xm" 
         required: true
 permissions:
   contents: write

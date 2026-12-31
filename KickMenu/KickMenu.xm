@@ -157,6 +157,7 @@ static NSArray *KMPlayers(void) {
 @property (nonatomic, strong) UITapGestureRecognizer *threeFingerTap;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSValue *> *targets;
 @property (nonatomic) BOOL open;
+@property (nonatomic) BOOL iconVisible;
 + (instancetype)shared;
 - (void)start;
 @end
@@ -179,6 +180,7 @@ static NSArray *KMPlayers(void) {
     self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
     self.toggle.layer.cornerRadius = 10; self.toggle.tintColor = UIColor.whiteColor;
     [self.toggle addTarget:self action:@selector(flip) forControlEvents:UIControlEventTouchUpInside];
+    self.iconVisible = NO; self.toggle.hidden = YES; self.panel.hidden = YES;
     self.panel = [[UIView alloc] initWithFrame:CGRectMake(180, 120, 260, 0)];
     [w addSubview:self.panel]; [w addSubview:self.toggle];
     self.threeFingerTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(threeFingerToggle:)];
@@ -189,13 +191,19 @@ static NSArray *KMPlayers(void) {
     [self tick];
 }
 
-- (void)flip { self.open = !self.open; [self tick]; }
-- (void)threeFingerToggle:(UITapGestureRecognizer *)gesture { if (gesture.state == UIGestureRecognizerStateRecognized) [self flip]; }
+- (void)flip { if (!self.iconVisible) return; self.open = !self.open; [self tick]; }
+- (void)threeFingerToggle:(UITapGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateRecognized) return;
+    self.iconVisible = !self.iconVisible;
+    if (!self.iconVisible) self.open = NO;
+    [self tick];
+}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer { return YES; }
 
 - (void)tick {
-    BOOL ready = KMResolve(); BOOL inRoom = ready && KMInRoom(); BOOL master = inRoom && KMMaster();
-    self.toggle.hidden = !inRoom && ready;                       // like the original: nothing unless in a room (status shown if API failed)
+    BOOL ready = KMResolve(); BOOL inRoom = ready && KMInRoom();
+    self.toggle.hidden = !self.iconVisible;
+    self.panel.hidden = !self.iconVisible || !self.open;
     [self.toggle setTitle:(!ready ? @"Kick Menu (!)" : self.open ? @"Kick Menu [X]" : @"Kick Menu") forState:UIControlStateNormal];
     for (UIView *v in self.panel.subviews.copy) [v removeFromSuperview];
     [self.targets removeAllObjects];
@@ -207,7 +215,7 @@ static NSArray *KMPlayers(void) {
         int i = 0;
         for (NSDictionary *d in KMPlayers()) {
             UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem]; b.frame = CGRectMake(0, y, 240, 50);
-            b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; b.layer.cornerRadius = 10; b.tintColor = UIColor.whiteColor; b.enabled = master; b.alpha = master ? 1.0 : 0.45;
+            b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; b.layer.cornerRadius = 10; b.tintColor = UIColor.whiteColor; b.enabled = YES; b.alpha = 1.0; // No local Master Client gate; Photon/server authority still decides whether CloseConnection is accepted.
             [b setTitle:d[@"label"] forState:UIControlStateNormal]; b.tag = ++i; self.targets[@(i)] = d[@"p"];
             [b addTarget:self action:@selector(kick:) forControlEvents:UIControlEventTouchUpInside];
             [self.panel addSubview:b]; y += 55;

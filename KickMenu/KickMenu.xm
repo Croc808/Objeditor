@@ -4,6 +4,7 @@
 // Photon only honours CloseConnection from the Master Client.
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #import <string.h>
 
 typedef void *(*fn_domain_get)(void);
@@ -29,8 +30,46 @@ static void *kPN, *kPP;                                   // PhotonNetwork, Phot
 static void *mInRoom, *mMaster, *mOthers, *mClose, *mName, *mID, *mProps;    // methods (mProps = PhotonPlayer.customProperties, optional)
 static NSString *gWhy = @"starting...";
 
+// Didy 6.5.5 (dfxm) does not export its IL2CPP API through dlsym.
+// Use the same in-image stubs and dyld slide as ObjEditor's 6.5.5 resolver.
+static intptr_t KMDidySlide(void) {
+    static BOOL tried = NO; static intptr_t slide = 0; static BOOL found = NO;
+    if (tried) return found ? slide : 0;
+    tried = YES;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *p = _dyld_get_image_name(i);
+        if (p && strstr(p, ".app/dfxm")) {
+            slide = _dyld_get_image_vmaddr_slide(i); found = YES; break;
+        }
+    }
+    return found ? slide : 0;
+}
+static void *KMSymbol(const char *name) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (p) return p;
+    static const struct { const char *name; uintptr_t address; } map[] = {
+        { "il2cpp_domain_get", 0x10185c82c },
+        { "il2cpp_domain_assembly_open", 0x10185c830 },
+        { "il2cpp_assembly_get_image", 0x10185c7c0 },
+        { "il2cpp_class_from_name", 0x10185c7dc },
+        { "il2cpp_class_get_methods", 0x10185c7e8 },
+        { "il2cpp_method_get_name", 0x10185c880 },
+        { "il2cpp_method_get_param_count", 0x10185c890 },
+        { "il2cpp_runtime_invoke", 0x10185c900 },
+        { "il2cpp_object_get_class", 0x10185c8a0 },
+        { "il2cpp_class_get_parent", 0x10185c7f4 },
+        { "il2cpp_class_get_name", 0x10185c7ec },
+        { "il2cpp_string_new", 0x10185c934 },
+    };
+    intptr_t slide = KMDidySlide();
+    if (!slide) return NULL;
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (!strcmp(name, map[i].name)) return (void *)(map[i].address + slide);
+    return NULL;
+}
+
 static BOOL KMLoadAPI(void) {
-    #define KM(v, n) *(void **)&v = dlsym(RTLD_DEFAULT, "il2cpp_" n); if (!v) { gWhy = @"il2cpp_" n " missing"; return NO; }
+    #define KM(v, n) *(void **)&v = KMSymbol("il2cpp_" n); if (!v) { gWhy = @"il2cpp_" n " missing (6.5.5 stub lookup failed)"; return NO; }
     KM(pDomain, "domain_get") KM(pAsmOpen, "domain_assembly_open") KM(pImg, "assembly_get_image") KM(pClsName, "class_from_name")
     KM(pMethods, "class_get_methods") KM(pMName, "method_get_name") KM(pMParams, "method_get_param_count") KM(pInvoke, "runtime_invoke")
     KM(pObjClass, "object_get_class") KM(pParent, "class_get_parent") KM(pClsNm, "class_get_name") KM(pStrNew, "string_new")

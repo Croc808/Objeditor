@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <stdint.h>
 #import <string.h>
 
 typedef void *(*fn_domain_get)(void);

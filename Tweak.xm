@@ -1,4 +1,4 @@
-// ObjEditor v28.13 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v29 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -7,7 +7,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.13"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "29"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -1004,19 +1004,8 @@ float dx = pp.x - cp.x, dy = pp.y - cp.y, dz = pp.z - cp.z;
 if (dx*dx + dy*dy + dz*dz > CAR_DOOR_RANGE * CAR_DOOR_RANGE) return;   // only near the car, like the game's own trigger
 ShowGetInCarButton();
 }
-static void StealTick(void) {
-static CFAbsoluteTime last;
-if (!gSteal || gVer != 656) return;
-void *p = MyPlayer(); if (!p) return;
-void *cur = NULL; if (!SafeRead((char *)p + L.carJumpBase, &cur, 8) || cur) return;   // already driving
-CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-if (now - last < 0.25) return; last = now;   // scan 4x/second, not every tick
-void *nc = FindNearestCar(); if (!nc) return;
-*(void **)((char *)p + OFF_NEARCAR) = nc;
-*(void **)((char *)p + OFF_WANTCAR) = nc;
-StealPrepCar(nc);          // v19.7: make the car look like yours (ownership/lock flags by name)
-ShowGetInCarButtonNear(nc);   // v23.5: the door button only within 3.5 m of the car (was: forced whenever a car was within 12 m)
-}
+static void StealSeatsTick(void); static void StealSeatsRestore(void);
+static void StealTick(void) { StealSeatsTick(); }   // v28.14: Steal cars = every seat counts as free + enabled (SitPoint.free / SitPoint.enabled)
 static NSString *EnterNearestCar(void) {
 if (gVer != 656) return @"Steal cars is 6.5.6 only";
 if (!gGetInCarAddr) return @"GetInCar address isn't verified for this build yet";
@@ -1515,6 +1504,125 @@ if (v < 0) continue;
 unsigned char *p = (unsigned char *)r + [f[2] intValue], cur = 9;
 if (SafeRead(p, &cur, 1) && cur <= 1) *p = (unsigned char)v;
 }
+}
+static long long CompsInChildren(void *comp, const char *asmName, const char *ns, const char *cn, void **arr);
+// ===== v28.14 Steal cars: SitPoint override =====
+// The game's SitPoint has free = (inObject == null) and enabled = _enabled. For the cars around you (while you are on foot) the seats are made
+// free and enabled, so the normal door button works on occupied cars too; the real values are put back when you leave, sit down, or switch it off.
+static NSMutableDictionary *gSitSaved;   // @(SitPoint) -> @[orig inObject, orig enabled, offInObject, offEnabled, class]
+#define STEAL_RANGE 25.f
+static int StealSits(void *holder, void **out, int cur, int max) {
+for (NSArray *f in FieldList(holder)) {
+int ty = [f[1] intValue]; if (ty != 18 && ty != 21 && ty != 29) continue;
+void *v = NULL; if (!SafeRead((char *)holder + [f[2] intValue], &v, 8) || (uintptr_t)v < 0x100000000ULL) continue;
+char n[16]; ClassName(v, n);
+if (!strcmp(n, "SitPoint")) { if (cur < max) out[cur++] = v; continue; }
+void *items = NULL; long long cnt = 0;
+if (ty == 29) { items = v; SafeRead((char *)v + 0x18, &cnt, 8); }          // SitPoint[]
+else if (ty == 21) { int sz = 0; SafeRead((char *)v + 0x10, &items, 8); SafeRead((char *)v + 0x18, &sz, 4); cnt = sz; }   // List<SitPoint>
+if (!items || (uintptr_t)items < 0x100000000ULL || cnt <= 0 || cnt > 32) continue;
+for (long long i = 0; i < cnt && cur < max; i++) {
+void *e = ArrAt(items, i); if (!e || (uintptr_t)e < 0x100000000ULL) continue;
+char en[16]; ClassName(e, en); if (!strcmp(en, "SitPoint")) out[cur++] = e;
+}
+}
+return cur;
+}
+static void StealSitEnabled(void *sp, int offEn, BOOL on) {   // through the game's own setter (it also switches the exit points), else the field
+void *k = gIL2.object_get_class(sp), *m = k ? IL2FindMethod(k, "set_enabled", 1) : NULL;
+if (m) { BOOL v = on; void *a[1] = { &v }, *exc = NULL; gIL2.runtime_invoke(m, sp, a, &exc); if (!exc) return; }
+if (offEn >= 0) *(unsigned char *)((char *)sp + offEn) = on ? 1 : 0;
+}
+static void StealRestoreOne(NSNumber *key) {
+NSArray *e = gSitSaved[key]; [gSitSaved removeObjectForKey:key]; if (!e) return;
+void *sp = (void *)(uintptr_t)key.unsignedLongLongValue, *k0 = NULL;
+if (!SafeRead(sp, &k0, 8) || k0 != (void *)(uintptr_t)[e[4] unsignedLongLongValue]) return;   // freed / reused: leave it
+int offIn = [e[2] intValue], offEn = [e[3] intValue]; void *orig = (void *)(uintptr_t)[e[0] unsignedLongLongValue], *now = (void *)1;
+if (orig && offIn >= 0 && SafeRead((char *)sp + offIn, &now, 8) && now == NULL) *(void **)((char *)sp + offIn) = orig;
+if (![e[1] boolValue] && offEn >= 0) StealSitEnabled(sp, offEn, NO);
+}
+static void StealSeatsRestore(void) { for (NSNumber *k in [gSitSaved allKeys]) StealRestoreOne(k); }
+static void StealOverride(void *sp, NSMutableSet *seen) {
+NSNumber *key = @((unsigned long long)(uintptr_t)sp); [seen addObject:key];
+int offIn = -1, offEn = -1;
+for (NSArray *f in FieldList(sp)) {
+const char *n = [f[0] UTF8String];
+if (!strcmp(n, "_inObject")) offIn = [f[2] intValue]; else if (!strcmp(n, "_enabled") && [f[1] intValue] == 2) offEn = [f[2] intValue];
+}
+if (offIn < 0) return;
+void *in = NULL; if (!SafeRead((char *)sp + offIn, &in, 8)) return;
+NSArray *e = gSitSaved[key];
+if (e && in) { [gSitSaved removeObjectForKey:key]; return; }   // the game seated somebody (maybe you): leave it exactly as the game has it
+unsigned char en = 1; if (offEn >= 0) SafeRead((char *)sp + offEn, &en, 1);
+if (!e && (in || !en)) { void *k0 = NULL; SafeRead(sp, &k0, 8);
+if (!gSitSaved) gSitSaved = [NSMutableDictionary dictionary];
+gSitSaved[key] = @[@((unsigned long long)(uintptr_t)in), @(en != 0), @(offIn), @(offEn), @((unsigned long long)(uintptr_t)k0)]; }
+if (in) *(void **)((char *)sp + offIn) = NULL;        // free  => true
+if (!en) StealSitEnabled(sp, offEn, YES);              // enabled => true
+}
+static void StealSeatsTick(void) {
+static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+if (now - last < 0.25) return; last = now;
+if (!gSteal || gVer != 656 || !IL2Ready()) { if (gSitSaved.count) StealSeatsRestore(); return; }
+void *p = MyPlayer(); if (!p) return;
+void *cur = NULL; if (SafeRead((char *)p + L.carJumpBase, &cur, 8) && cur) { if (gSitSaved.count) StealSeatsRestore(); return; }   // in a car: seats are left alone
+void *pt = GetTransform(p); if (!pt) return; V3 pp = GetPos(pt);
+void *arr = NULL; long long n = LiveActive(&arr); NSMutableSet *seen = [NSMutableSet set];
+for (long long i = 0; i < n && arr; i++) {
+void *o = ArrAt(arr, i); if (!o || !KindOf(o, "CarBehavior")) continue;
+void *t = GetTransform(o); if (!t) continue;
+V3 q = GetPos(t); float dx = q.x - pp.x, dy = q.y - pp.y, dz = q.z - pp.z;
+if (dx*dx + dy*dy + dz*dz > STEAL_RANGE * STEAL_RANGE) continue;
+void *sits[16]; int ns = StealSits(o, sits, 0, 16);
+void *carr = NULL; long long cn = CompsInChildren(t, "UnityEngine", "UnityEngine", "MonoBehaviour", &carr);
+for (long long j = 0; j < cn && carr && ns < 16; j++) { void *c = ArrAt(carr, j); if (c && c != o) ns = StealSits(c, sits, ns, 16); }
+for (int j = 0; j < ns; j++) StealOverride(sits[j], seen);
+}
+for (NSNumber *k in [gSitSaved allKeys]) if (![seen containsObject:k]) StealRestoreOne(k);   // car out of range
+}
+// ===== v28.14 chat broadcast: "Software X is Superior" =====
+static BOOL gChatSox; static CFAbsoluteTime gChatSoxAt; static void *gChatCtl, *gChatCtlK;
+static const char *kSoxMsg = "[FF0000]S[FF3A00]o[FF7300]f[FFAD00]t[FFE700]w[DDFF00]a[A4FF00]r[6AFF00]e [00FF0A]X [00FF7D]i[00FFB7]s [00D4FF]S[009AFF]u[0060FF]p[0027FF]e[1300FF]r[4D00FF]i[8600FF]o[C000FF]r[FA00FF]![-]";
+static int64_t ChatEnumVal(const char *cls, const char *ns, const char *field, int64_t dflt) {   // value of an enum member, read from the game
+if (!IL2XReady()) return dflt;
+static const char *asms[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
+for (int a = 0; a < 2; a++) {
+void *img = IL2Image(asms[a]); if (!img || !gX.image_get_class_count) continue;
+unsigned long cnt = gX.image_get_class_count(img);
+for (unsigned long ci = 0; ci < cnt; ci++) {
+void *k = gX.image_get_class(img, ci); if (!k) continue;
+const char *cn = gIL2.class_get_name(k); if (!cn || strcmp(cn, cls)) continue;
+if (ns) { const char *kn = gX.class_get_namespace ? gX.class_get_namespace(k) : ""; if (!kn || strcmp(kn, ns)) continue; }
+void *it = NULL, *f;
+while ((f = gIL2.class_get_fields(k, &it))) {
+const char *fn = gIL2.field_get_name(f); if (!fn || strcmp(fn, field) || !(gIL2.field_get_flags(f) & 0x10)) continue;
+int64_t v = 0; gX.field_static_get_value(f, &v); return v;
+}
+}
+}
+return dflt;
+}
+static NSString *ChatSoxSend(void) {
+if (gVer != 656 || !IL2Ready()) return @"Chat broadcast needs the 6.5.6 build";
+void *k0 = NULL; if (gChatCtl && (!UAlive(gChatCtl) || !SafeRead(gChatCtl, &k0, 8) || k0 != gChatCtlK)) gChatCtl = NULL;
+if (!gChatCtl) {
+void *arr = NULL; long long n = LiveAll(&arr);
+for (long long i = 0; i < n && arr && !gChatCtl; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "ChatController")) { gChatCtl = o; SafeRead(o, &gChatCtlK, 8); } }
+}
+if (!gChatCtl) return @"Chat not found yet - join a match first";
+void *k = gIL2.object_get_class(gChatCtl), *m = k ? IL2FindMethod(k, "postMessageToChat", 3) : NULL;
+if (!m) return @"postMessageToChat(string, team, chat type) not found";
+static int64_t team = -1, chat = -1;
+if (team < 0) team = ChatEnumVal("Team", "PunTeams", "none", 0);
+if (chat < 0) chat = ChatEnumVal("IdChatType", NULL, "general", 0);
+void *args[3] = { gIL2.string_new(kSoxMsg), &team, &chat }, *exc = NULL;
+gIL2.runtime_invoke(m, gChatCtl, args, &exc);
+return exc ? @"The chat call threw an error" : @"Posted to general chat";
+}
+static void ChatSoxTick(void) {
+if (!gChatSox) return;
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gChatSoxAt < 0.5) return; gChatSoxAt = now;
+ChatSoxSend();
 }
 static void ShowGetInCarButton(void) {
 static void *holder, *holderK; static int off = -1; static CFAbsoluteTime t;
@@ -5346,7 +5454,7 @@ InvisTick();
 FOVTick();
 AxTick();   // v24: aspect ratio / stretched look
 AntiFireTick(); WkTick(); OgTick();   // v25: anti-fire + Weapon Lab
-StealTick();
+StealTick(); ChatSoxTick();
 tick++;
 if (tick % 3 == 0) EnemyScaleTick();
 InfRangeTick();   // v21.5
@@ -7266,6 +7374,8 @@ __unsafe_unretained OEPanel *me = self;
 [self tile:@"Broadcast name to others (repeats every 3 s in a match)" label:@"Broadcast name" icon:@"dot.radiowaves.left.and.right" pg:0 on:NO span:1 act:^(BOOL on) {
 gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
 [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
+[self tile:@"Post the rainbow 'Software X is Superior' message to general chat every 0.5 s" label:@"Software X is Superior" icon:@"megaphone.fill" pg:0 on:NO span:1 act:^(BOOL on) {
+gChatSox = on; gChatSoxAt = CFAbsoluteTimeGetCurrent(); [me setInfo:on ? ChatSoxSend() : @"Chat broadcast OFF"]; }];
 [self gridEnd:0];
 [self header:@"PLAYER" pg:0];
 OESldRow *rs = [self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }];
@@ -7372,8 +7482,8 @@ __unsafe_unretained OEPanel *me = self;
 [self header:@"GARAGE CONTROLS" pg:1];
 [self gridBegin:1 cols:2 h:72];
 [self tile:@"Anti-bulldoze (immune to being run over by cars)" label:@"Anti-bulldoze" icon:@"shield.fill" pg:1 on:NO span:1 act:^(BOOL on) { [me setAntiBulldoze:on]; }];
-[self tile:@"Steal cars (door button targets the nearest car within 12 m, even other players')" label:@"Steal cars" icon:@"key.fill" pg:1 on:NO span:1 act:^(BOOL on) {
-gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
+[self tile:@"Steal cars (every seat of the cars around you counts as free, so the door button works on other players' cars)" label:@"Steal cars" icon:@"key.fill" pg:1 on:NO span:1 act:^(BOOL on) {
+gSteal = on; if (!on) StealSeatsRestore(); [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to any car and use the normal door button" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF (seats back to normal)"]; }];
 [self tile:@"Remove car spawn cooldown (instant respawn of your car)" label:@"No car cooldown" icon:@"timer" pg:1 on:NO span:1 act:^(BOOL on) {
 gNoCarCD = on; [me setInfo:on ? (gVer == 656 ? @"Car cooldown removal ON - run 'Cooldown diag' if the wait is still there" : @"Car cooldown removal is 6.5.6 only") : @"Car cooldown removal OFF (original timers restored)"]; }];
 [self tile:@"Infinite nitro (nitro fuel locked at full while boosting)" label:@"Infinite nitro" icon:@"flame.fill" pg:1 on:NO span:1 act:^(BOOL on) {

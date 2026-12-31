@@ -402,7 +402,7 @@ static NSArray *PhScrambledPlayers(void) {
 
 // ---------- KICK (Photon's own CloseConnection; the game/Photon only honours the Master Client) ----------
 static NSString *PhKick(NSString *sx) {
-    if (gVer != 656 || !IL2Ready()) return @"Kick unavailable: needs the 6.5.6 build with il2cpp reflection";
+    if (!IL2Ready()) return @"Kick unavailable: IL2CPP reflection is not ready";
     NSString *room = nil, *why = nil; NSDictionary *t = nil;
     for (NSDictionary *d in PhPlayersNow(&room, &why)) if ([d[@"id"] isEqual:sx]) t = d;
     if (!t) return @"Kick unavailable: that player is no longer in the room";

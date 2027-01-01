@@ -47,8 +47,9 @@
     [self phKickRun:gPhSelID btn:nil];
 }
 - (void)phKickRow:(int)i {
-    if (i >= (int)gPhPlayers.count) return;
+    if (i < 0 || i >= (int)gPhPlayers.count) { [self phLog:@"Kick not sent: player row is no longer available; refresh the list."]; return; }
     NSDictionary *d = gPhPlayers[i];
+    if (![d[@"id"] isKindOfClass:NSString.class] || [d[@"me"] boolValue]) { [self phLog:@"Kick not sent: invalid player selection."]; return; }
     [self phKickRun:d[@"id"] btn:(i < (int)gPhKickBtns.count ? gPhKickBtns[i] : nil)];
 }
 - (void)phMsgRow:(int)i {
@@ -112,7 +113,7 @@
         if (i < (int)gPhPlayers.count) {
             NSDictionary *d = gPhPlayers[i];
             ((UILabel *)gPhNameLbls[i]).text = [NSString stringWithFormat:@"%@  #%@  %@%@%@", d[@"id"], d[@"actor"], d[@"name"], [d[@"master"] boolValue] ? @"  [host]" : @"", [d[@"me"] boolValue] ? @"  (you)" : @""];
-            [(PhKickButton *)gPhKickBtns[i] setKickable:![d[@"me"] boolValue] && [d[@"ptr"] isKindOfClass:NSValue.class]];
+            [(PhKickButton *)gPhKickBtns[i] setKickable:![d[@"me"] boolValue] && ([d[@"ptr"] isKindOfClass:NSValue.class] || [d[@"actor"] intValue] > 0)];
             row.hidden = NO;
         } else row.hidden = YES;
     }

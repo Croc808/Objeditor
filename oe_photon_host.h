@@ -245,6 +245,8 @@ static void *PhPtrForActor(int actor) {
 // it by comparing actor numbers against the room, which needs the Room/PhotonNetwork classes this build can't resolve by name).
 // So the only TRUSTWORTHY source here is PhotonNetwork's own static getter; there is no reliable per-player fallback to fall back to -
 // a fallback that read gPhPlayers[*]["master"] would just always read "false" and falsely claim you are never the Master Client.
+static int PhHostActor(void);   // defined further down in this file
+static int PhMyActor(void);
 static int PhIsMaster(void) {   // 1 host, 0 not, -1 unknown
     void *pn = PhClass("PhotonNetwork"); int v = 0;
     if (pn && PhUnbox(PhCallAny(NULL, pn, kPNMaster), &v, 1)) return v == 1;

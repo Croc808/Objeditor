@@ -601,6 +601,44 @@ if (mprotect((void *)page, getpagesize() * 2, PROT_READ | PROT_WRITE | PROT_EXEC
 *(volatile int32_t *)p = on ? 1 : 0;
 }
 
+// v28.13: the real Photon operation. Patches above make the LOCAL client always show/believe it's master; this asks
+// the server itself to transfer master to the local player, which only the server can actually grant. PUN allows this
+// call from any client (it's a compare-and-swap against the room's current master on the server side, not restricted
+// to the current master) - whether the server approves still depends on its own rules. Safe to call repeatedly: it is
+// a no-op once you already are master. Uses the same IL2CPP reflection style as the rest of this file (IL2XReady,
+// gIL2.class_from_name, gIL2.runtime_invoke), not a binary patch, since it needs to pass a live PhotonPlayer object.
+static void *PN_Klass(void) {
+static void *k; if (k) return k;
+if (!IL2XReady()) return NULL;
+void *a = IL2Image("Assembly-CSharp-firstpass"); void *b = IL2Image("Assembly-CSharp");
+static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
+for (int i = 0; i < 2; i++) { void *img = i ? b : a; if (!img) continue;
+for (int j = 0; names[j]; j++) { void *kk = gIL2.class_from_name(img, "", names[j]); if (kk) { k = kk; return k; } } }
+return NULL;
+}
+static void *PN_Method(const char *name, int argc) {
+void *k = PN_Klass(); if (!k) return NULL;
+void *it = NULL, *mm;
+while ((mm = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(mm); if (n && !strcmp(n, name) && gIL2.method_get_param_count(mm) == argc) return mm; }
+return NULL;
+}
+static NSString *PN_SetMasterClient(void) {
+void *getPlayer = PN_Method("get_player", 0), *setMaster = PN_Method("SetMasterClient", 1);
+if (!getPlayer || !setMaster) return @"SetMasterClient: PhotonNetwork reflection not ready yet (try again once a match has loaded)";
+void *exc = NULL; void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
+if (exc || !player) return @"SetMasterClient: no local player yet (not in a room)";
+void *args[1] = { player }; exc = NULL;
+gIL2.runtime_invoke(setMaster, NULL, args, &exc);
+return exc ? @"SetMasterClient: the call threw (the server likely refused it)" : @"SetMasterClient: requested - the server decides whether to grant it";
+}
+static BOOL gPNWasInRoom;
+static void PN_PollOnce(void) {
+void *inRoomM = PN_Method("get_inRoom", 0); if (!inRoomM) return;
+void *exc = NULL; void *r = gIL2.runtime_invoke(inRoomM, NULL, NULL, &exc); if (exc || !r) return;
+BOOL inRoom = NO; SafeRead((char *)r + 0x10, &inRoom, 1);   // boxed bool, value at +0x10 as elsewhere in this file
+if (inRoom && !gPNWasInRoom) PN_SetMasterClient();   // just joined/created a room: ask once
+gPNWasInRoom = inRoom;
+}
 static BOOL gAlwaysHostRoom;
 static void SetAlwaysHostRoom(BOOL on) {
 gAlwaysHostRoom = on; [NSUserDefaults.standardUserDefaults setBool:on forKey:@"oe_alwaysHostRoom"];
@@ -1391,45 +1429,6 @@ gX.tried = YES;
 *(void **)&gX.class_get_image = IL2Sym("il2cpp_class_get_image");
 gX.ok = gX.array_new && gX.get_corlib && gX.method_get_param;   // v18.9: the static-field functions are NOT exported by this binary, so they are optional
 return gX.ok;
-}
-
-// v28.13: the real Photon operation. Patches above make the LOCAL client always show/believe it's master; this asks
-// the server itself to transfer master to the local player, which only the server can actually grant. PUN allows this
-// call from any client (it's a compare-and-swap against the room's current master on the server side, not restricted
-// to the current master) - whether the server approves still depends on its own rules. Safe to call repeatedly: it is
-// a no-op once you already are master. Uses the same IL2CPP reflection style as the rest of this file (IL2XReady,
-// gIL2.class_from_name, gIL2.runtime_invoke), not a binary patch, since it needs to pass a live PhotonPlayer object.
-static void *PN_Klass(void) {
-static void *k; if (k) return k;
-if (!IL2XReady()) return NULL;
-void *a = IL2Image("Assembly-CSharp-firstpass"); void *b = IL2Image("Assembly-CSharp");
-static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
-for (int i = 0; i < 2; i++) { void *img = i ? b : a; if (!img) continue;
-for (int j = 0; names[j]; j++) { void *kk = gIL2.class_from_name(img, "", names[j]); if (kk) { k = kk; return k; } } }
-return NULL;
-}
-static void *PN_Method(const char *name, int argc) {
-void *k = PN_Klass(); if (!k) return NULL;
-void *it = NULL, *mm;
-while ((mm = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(mm); if (n && !strcmp(n, name) && gIL2.method_get_param_count(mm) == argc) return mm; }
-return NULL;
-}
-static NSString *PN_SetMasterClient(void) {
-void *getPlayer = PN_Method("get_player", 0), *setMaster = PN_Method("SetMasterClient", 1);
-if (!getPlayer || !setMaster) return @"SetMasterClient: PhotonNetwork reflection not ready yet (try again once a match has loaded)";
-void *exc = NULL; void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
-if (exc || !player) return @"SetMasterClient: no local player yet (not in a room)";
-void *args[1] = { player }; exc = NULL;
-gIL2.runtime_invoke(setMaster, NULL, args, &exc);
-return exc ? @"SetMasterClient: the call threw (the server likely refused it)" : @"SetMasterClient: requested - the server decides whether to grant it";
-}
-static BOOL gPNWasInRoom;
-static void PN_PollOnce(void) {
-void *inRoomM = PN_Method("get_inRoom", 0); if (!inRoomM) return;
-void *exc = NULL; void *r = gIL2.runtime_invoke(inRoomM, NULL, NULL, &exc); if (exc || !r) return;
-BOOL inRoom = NO; SafeRead((char *)r + 0x10, &inRoom, 1);   // boxed bool, value at +0x10 as elsewhere in this file
-if (inRoom && !gPNWasInRoom) PN_SetMasterClient();   // just joined/created a room: ask once
-gPNWasInRoom = inRoom;
 }
 static NSString *OERoomAPIScan(BOOL matchOnly) {
 if (gVer != 656) return @"Room API scan: this build is 6.5.6 only";
@@ -3440,8 +3439,8 @@ if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your p
 {
 BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
 void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
-BotGuardInit(nb);
 }
+BotGuardInit(nb);
 BotRefreshLabel();
 return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }

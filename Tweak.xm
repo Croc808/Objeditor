@@ -1,4 +1,4 @@
-// ObjEditor v28.12 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v29.1 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -8,7 +8,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "28.12"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "29.1"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -601,44 +601,6 @@ if (mprotect((void *)page, getpagesize() * 2, PROT_READ | PROT_WRITE | PROT_EXEC
 *(volatile int32_t *)p = on ? 1 : 0;
 }
 
-// v28.13: the real Photon operation. Patches above make the LOCAL client always show/believe it's master; this asks
-// the server itself to transfer master to the local player, which only the server can actually grant. PUN allows this
-// call from any client (it's a compare-and-swap against the room's current master on the server side, not restricted
-// to the current master) - whether the server approves still depends on its own rules. Safe to call repeatedly: it is
-// a no-op once you already are master. Uses the same IL2CPP reflection style as the rest of this file (IL2XReady,
-// gIL2.class_from_name, gIL2.runtime_invoke), not a binary patch, since it needs to pass a live PhotonPlayer object.
-static void *PN_Klass(void) {
-static void *k; if (k) return k;
-if (!IL2XReady()) return NULL;
-void *a = IL2Image("Assembly-CSharp-firstpass"); void *b = IL2Image("Assembly-CSharp");
-static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
-for (int i = 0; i < 2; i++) { void *img = i ? b : a; if (!img) continue;
-for (int j = 0; names[j]; j++) { void *kk = gIL2.class_from_name(img, "", names[j]); if (kk) { k = kk; return k; } } }
-return NULL;
-}
-static void *PN_Method(const char *name, int argc) {
-void *k = PN_Klass(); if (!k) return NULL;
-void *it = NULL, *mm;
-while ((mm = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(mm); if (n && !strcmp(n, name) && gIL2.method_get_param_count(mm) == argc) return mm; }
-return NULL;
-}
-static NSString *PN_SetMasterClient(void) {
-void *getPlayer = PN_Method("get_player", 0), *setMaster = PN_Method("SetMasterClient", 1);
-if (!getPlayer || !setMaster) return @"SetMasterClient: PhotonNetwork reflection not ready yet (try again once a match has loaded)";
-void *exc = NULL; void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
-if (exc || !player) return @"SetMasterClient: no local player yet (not in a room)";
-void *args[1] = { player }; exc = NULL;
-gIL2.runtime_invoke(setMaster, NULL, args, &exc);
-return exc ? @"SetMasterClient: the call threw (the server likely refused it)" : @"SetMasterClient: requested - the server decides whether to grant it";
-}
-static BOOL gPNWasInRoom;
-static void PN_PollOnce(void) {
-void *inRoomM = PN_Method("get_inRoom", 0); if (!inRoomM) return;
-void *exc = NULL; void *r = gIL2.runtime_invoke(inRoomM, NULL, NULL, &exc); if (exc || !r) return;
-BOOL inRoom = NO; SafeRead((char *)r + 0x10, &inRoom, 1);   // boxed bool, value at +0x10 as elsewhere in this file
-if (inRoom && !gPNWasInRoom) PN_SetMasterClient();   // just joined/created a room: ask once
-gPNWasInRoom = inRoom;
-}
 static BOOL gAlwaysHostRoom;
 static void SetAlwaysHostRoom(BOOL on) {
 gAlwaysHostRoom = on; [NSUserDefaults.standardUserDefaults setBool:on forKey:@"oe_alwaysHostRoom"];
@@ -1287,7 +1249,7 @@ static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (define
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
-static void FastTick(void) { OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
+static void FastTick(void) { ChatSoxTick(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
 typedef struct { void *(*domain_get)(void); void *(*domain_assembly_open)(void *, const char *); void *(*assembly_get_image)(void *);
 void *(*class_from_name)(void *, const char *, const char *); void *(*class_get_type)(void *); void *(*type_get_object)(void *);
 void *(*class_get_methods)(void *, void **); const char *(*method_get_name)(void *); unsigned (*method_get_param_count)(void *);
@@ -1499,6 +1461,44 @@ if (!hits) [report appendString:@"\nNo matching runtime methods were found in th
 [report appendString:@"\nNames/counts are discovery evidence only; no methods were called."];
 return report;
 }
+// v28.13: the real Photon operation. Patches above make the LOCAL client always show/believe it's master; this asks
+// the server itself to transfer master to the local player, which only the server can actually grant. PUN allows this
+// call from any client (it's a compare-and-swap against the room's current master on the server side, not restricted
+// to the current master) - whether the server approves still depends on its own rules. Safe to call repeatedly: it is
+// a no-op once you already are master. Uses the same IL2CPP reflection style as the rest of this file (IL2XReady,
+// gIL2.class_from_name, gIL2.runtime_invoke), not a binary patch, since it needs to pass a live PhotonPlayer object.
+static void *PN_Klass(void) {
+static void *k; if (k) return k;
+if (!IL2XReady()) return NULL;
+void *a = IL2Image("Assembly-CSharp-firstpass"); void *b = IL2Image("Assembly-CSharp");
+static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
+for (int i = 0; i < 2; i++) { void *img = i ? b : a; if (!img) continue;
+for (int j = 0; names[j]; j++) { void *kk = gIL2.class_from_name(img, "", names[j]); if (kk) { k = kk; return k; } } }
+return NULL;
+}
+static void *PN_Method(const char *name, int argc) {
+void *k = PN_Klass(); if (!k) return NULL;
+void *it = NULL, *mm;
+while ((mm = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(mm); if (n && !strcmp(n, name) && gIL2.method_get_param_count(mm) == argc) return mm; }
+return NULL;
+}
+static NSString *PN_SetMasterClient(void) {
+void *getPlayer = PN_Method("get_player", 0), *setMaster = PN_Method("SetMasterClient", 1);
+if (!getPlayer || !setMaster) return @"SetMasterClient: PhotonNetwork reflection not ready yet (try again once a match has loaded)";
+void *exc = NULL; void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
+if (exc || !player) return @"SetMasterClient: no local player yet (not in a room)";
+void *args[1] = { player }; exc = NULL;
+gIL2.runtime_invoke(setMaster, NULL, args, &exc);
+return exc ? @"SetMasterClient: the call threw (the server likely refused it)" : @"SetMasterClient: requested - the server decides whether to grant it";
+}
+static BOOL gPNWasInRoom;
+static void PN_PollOnce(void) {
+void *inRoomM = PN_Method("get_inRoom", 0); if (!inRoomM) return;
+void *exc = NULL; void *r = gIL2.runtime_invoke(inRoomM, NULL, NULL, &exc); if (exc || !r) return;
+BOOL inRoom = NO; SafeRead((char *)r + 0x10, &inRoom, 1);   // boxed bool, value at +0x10 as elsewhere in this file
+if (inRoom && !gPNWasInRoom) PN_SetMasterClient();   // just joined/created a room: ask once
+gPNWasInRoom = inRoom;
+}
 static void *IL2MethodUp(void *k, const char *nm, int pc) {
 for (int d = 0; k && d < 10; d++, k = gIL2.class_get_parent(k)) { void *m = IL2FindMethod(k, nm, pc); if (m) return m; }
 return NULL;
@@ -1584,6 +1584,52 @@ if (v < 0) continue;
 unsigned char *p = (unsigned char *)r + [f[2] intValue], cur = 9;
 if (SafeRead(p, &cur, 1) && cur <= 1) *p = (unsigned char)v;
 }
+}
+// ===== v28.14 chat broadcast: "Software X is Superior" =====
+static BOOL gChatSox; static CFAbsoluteTime gChatSoxAt; static void *gChatCtl, *gChatCtlK;
+static double gChatSoxEvery = 0.5;   // seconds between messages (slider: 0.1 .. 60)
+static void ChatSoxTick(void);
+static const char *kSoxMsg = "[i][b][c][FF0000]S[FF3A00]o[FF7300]f[FFAD00]t[FFE700]w[DDFF00]a[A4FF00]r[6AFF00]e [00FF0A]X [00FF7D]i[00FFB7]s [00D4FF]S[009AFF]u[0060FF]p[0027FF]e[1300FF]r[4D00FF]i[8600FF]o[C000FF]r[FA00FF]![-]";
+static int64_t ChatEnumVal(const char *cls, const char *ns, const char *field, int64_t dflt) {   // value of an enum member, read from the game
+if (!IL2XReady()) return dflt;
+static const char *asms[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
+for (int a = 0; a < 2; a++) {
+void *img = IL2Image(asms[a]); if (!img || !gX.image_get_class_count) continue;
+unsigned long cnt = gX.image_get_class_count(img);
+for (unsigned long ci = 0; ci < cnt; ci++) {
+void *k = gX.image_get_class(img, ci); if (!k) continue;
+const char *cn = gIL2.class_get_name(k); if (!cn || strcmp(cn, cls)) continue;
+if (ns) { const char *kn = gX.class_get_namespace ? gX.class_get_namespace(k) : ""; if (!kn || strcmp(kn, ns)) continue; }
+void *it = NULL, *f;
+while ((f = gIL2.class_get_fields(k, &it))) {
+const char *fn = gIL2.field_get_name(f); if (!fn || strcmp(fn, field) || !(gIL2.field_get_flags(f) & 0x10)) continue;
+int64_t v = 0; gX.field_static_get_value(f, &v); return v;
+}
+}
+}
+return dflt;
+}
+static NSString *ChatSoxSend(void) {
+if (gVer != 656 || !IL2Ready()) return @"Chat broadcast needs the 6.5.6 build";
+void *k0 = NULL; if (gChatCtl && (!UAlive(gChatCtl) || !SafeRead(gChatCtl, &k0, 8) || k0 != gChatCtlK)) gChatCtl = NULL;
+if (!gChatCtl) {
+void *arr = NULL; long long n = LiveAll(&arr);
+for (long long i = 0; i < n && arr && !gChatCtl; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "ChatController")) { gChatCtl = o; SafeRead(o, &gChatCtlK, 8); } }
+}
+if (!gChatCtl) return @"Chat not found yet - join a match first";
+void *k = gIL2.object_get_class(gChatCtl), *m = k ? IL2FindMethod(k, "postMessageToChat", 3) : NULL;
+if (!m) return @"postMessageToChat(string, team, chat type) not found";
+static int64_t team = -1, chat = -1;
+if (team < 0) team = ChatEnumVal("Team", "PunTeams", "none", 0);
+if (chat < 0) chat = ChatEnumVal("IdChatType", NULL, "general", 0);
+void *args[3] = { gIL2.string_new(kSoxMsg), &team, &chat }, *exc = NULL;
+gIL2.runtime_invoke(m, gChatCtl, args, &exc);
+return exc ? @"The chat call threw an error" : @"Posted to general chat";
+}
+static void ChatSoxTick(void) {
+if (!gChatSox) return;
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gChatSoxAt < gChatSoxEvery - 0.01) return; gChatSoxAt = now;
+ChatSoxSend();
 }
 static void ShowGetInCarButton(void) {
 static void *holder, *holderK; static int off = -1; static CFAbsoluteTime t;
@@ -3439,8 +3485,8 @@ if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your p
 {
 BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
 void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
-}
 BotGuardInit(nb);
+}
 BotRefreshLabel();
 return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }
@@ -7358,6 +7404,16 @@ __unsafe_unretained OEPanel *me = self;
 [self tile:@"Broadcast name to others (repeats every 3 s in a match)" label:@"Broadcast name" icon:@"dot.radiowaves.left.and.right" pg:0 on:NO span:1 act:^(BOOL on) {
 gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
 [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
+[self tile:@"Post the rainbow 'Software X is Superior' message to general chat (how often: use the slider next to it)" label:@"Software X is Superior" icon:@"megaphone.fill" pg:0 on:NO span:1 act:^(BOOL on) {
+gChatSox = on; gChatSoxAt = CFAbsoluteTimeGetCurrent(); [me setInfo:on ? ChatSoxSend() : @"Chat broadcast OFF"]; }];
+{   // interval slider: fills the two cells next to the tile (same size as the SoftwareX tag + Broadcast name tiles)
+CGRect cell = [self gridCell:0 span:2]; CGFloat keepY = _cy[0];
+OESldRow *rsx = [self slider:@"Chat message every (seconds)" pg:0 min:0.1f max:60.f def:0.5f tmax:60.f log:YES act:^(float v) { gChatSoxEvery = v; }];
+rsx.frame = cell; CGFloat w = cell.size.width;
+rsx.titleLab.frame = CGRectMake(16, 10, w - 122, 18); rsx.tf.frame = CGRectMake(w - 98, 8, 56, 24); rsx.rs.frame = CGRectMake(w - 34, 9, 22, 22);
+rsx.trk.frame = CGRectMake(14, cell.size.height - 30, w - 28, 24); [rsx setV:rsx.cur fire:NO];
+_cy[0] = keepY; ((UIScrollView *)_scrolls[0]).contentSize = CGSizeMake(_cw, _cy[0] + 8);
+}
 [self gridEnd:0];
 [self header:@"PLAYER" pg:0];
 OESldRow *rs = [self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }];

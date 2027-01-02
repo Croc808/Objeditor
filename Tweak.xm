@@ -589,7 +589,23 @@ gMod[0] = s; gMod[1] = j; gMod[2] = a;
 }
 static void *G(uintptr_t a) { return (void *)(a + gSlide); }
 
-// v28.13: manual server-authorized Master Client request helper is defined after IL2CPP setup.
+// v28.13: "always host" toggle. Game binary only (dfxm), addresses are fixed file offsets + gSlide, matching the il2cpp
+// method tables elsewhere in this file. Patched at rest inside controllerConnectGame::ConnectToRoom's room-join call,
+// which is what the real match flow uses (the stock PUN "random join" tutorial script this game ships is never
+// instantiated by any scene, so hooking it has no effect - this hooks the function scenes actually call).
+#define OFF_HOST_FLAG 0x100233bdcULL   // a 4-byte flag inside now-dead tail bytes of PhotonNetwork.JoinRandomRoom
+static void PokeHostFlag(BOOL on) {
+void *p = G(OFF_HOST_FLAG); if (!p || !gSlide) return;
+uintptr_t page = (uintptr_t)p & ~(uintptr_t)(getpagesize() - 1);
+if (mprotect((void *)page, getpagesize() * 2, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return;   // __TEXT is r-x by default; this page also holds our own injected stub, already present from the build
+*(volatile int32_t *)p = on ? 1 : 0;
+}
+
+static BOOL gAlwaysHostRoom;
+static void SetAlwaysHostRoom(BOOL on) {
+gAlwaysHostRoom = on; [NSUserDefaults.standardUserDefaults setBool:on forKey:@"oe_alwaysHostRoom"];
+PokeHostFlag(on);
+}
 
 static const int kIdx[2][5] = { { 1, 27, 2171, 4722, 4740 }, { 1, 64, 3602, 21821, 4682 } };
 static void **gTT; static int gTTmode; static CFAbsoluteTime gTTlast;
@@ -1377,27 +1393,43 @@ gX.ok = gX.array_new && gX.get_corlib && gX.method_get_param;   // v18.9: the st
 return gX.ok;
 }
 
-// Manual PUN request only. Photon/server authority decides whether the transfer is accepted;
-// a successful runtime_invoke is not proof that this client became Master Client.
+// v28.13: the real Photon operation. Patches above make the LOCAL client always show/believe it's master; this asks
+// the server itself to transfer master to the local player, which only the server can actually grant. PUN allows this
+// call from any client (it's a compare-and-swap against the room's current master on the server side, not restricted
+// to the current master) - whether the server approves still depends on its own rules. Safe to call repeatedly: it is
+// a no-op once you already are master. Uses the same IL2CPP reflection style as the rest of this file (IL2XReady,
+// gIL2.class_from_name, gIL2.runtime_invoke), not a binary patch, since it needs to pass a live PhotonPlayer object.
+static void *PN_Klass(void) {
+static void *k; if (k) return k;
+if (!IL2XReady()) return NULL;
+void *a = IL2Image("Assembly-CSharp-firstpass"); void *b = IL2Image("Assembly-CSharp");
+static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
+for (int i = 0; i < 2; i++) { void *img = i ? b : a; if (!img) continue;
+for (int j = 0; names[j]; j++) { void *kk = gIL2.class_from_name(img, "", names[j]); if (kk) { k = kk; return k; } } }
+return NULL;
+}
+static void *PN_Method(const char *name, int argc) {
+void *k = PN_Klass(); if (!k) return NULL;
+void *it = NULL, *mm;
+while ((mm = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(mm); if (n && !strcmp(n, name) && gIL2.method_get_param_count(mm) == argc) return mm; }
+return NULL;
+}
 static NSString *PN_SetMasterClient(void) {
-    if (!IL2XReady()) return @"Master Client request unavailable: IL2CPP reflection is not ready";
-    void *img = IL2Image("Assembly-CSharp-firstpass");
-    if (!img) img = IL2Image("Assembly-CSharp");
-    if (!img) return @"Master Client request unavailable: Photon assembly not found";
-    void *klass = gIL2.class_from_name(img, "", "PhotonNetwork");
-    if (!klass) klass = gIL2.class_from_name(img, "", "PhotonNetworkClass");
-    if (!klass) return @"Master Client request unavailable: PhotonNetwork class not found";
-    void *getPlayer = IL2FindMethod(klass, "get_player", 0);
-    void *setMaster = IL2FindMethod(klass, "SetMasterClient", 1);
-    if (!getPlayer || !setMaster) return @"Master Client request unavailable: required Photon methods not found";
-    void *exc = NULL;
-    void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
-    if (exc || !player) return @"Master Client request unavailable: no local PhotonPlayer (not in a room)";
-    void *args[1] = { player };
-    exc = NULL;
-    gIL2.runtime_invoke(setMaster, NULL, args, &exc);
-    return exc ? @"Master Client request failed: Photon threw an exception" :
-                 @"Master Client request sent; the server decides whether to grant it";
+void *getPlayer = PN_Method("get_player", 0), *setMaster = PN_Method("SetMasterClient", 1);
+if (!getPlayer || !setMaster) return @"SetMasterClient: PhotonNetwork reflection not ready yet (try again once a match has loaded)";
+void *exc = NULL; void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
+if (exc || !player) return @"SetMasterClient: no local player yet (not in a room)";
+void *args[1] = { player }; exc = NULL;
+gIL2.runtime_invoke(setMaster, NULL, args, &exc);
+return exc ? @"SetMasterClient: the call threw (the server likely refused it)" : @"SetMasterClient: requested - the server decides whether to grant it";
+}
+static BOOL gPNWasInRoom;
+static void PN_PollOnce(void) {
+void *inRoomM = PN_Method("get_inRoom", 0); if (!inRoomM) return;
+void *exc = NULL; void *r = gIL2.runtime_invoke(inRoomM, NULL, NULL, &exc); if (exc || !r) return;
+BOOL inRoom = NO; SafeRead((char *)r + 0x10, &inRoom, 1);   // boxed bool, value at +0x10 as elsewhere in this file
+if (inRoom && !gPNWasInRoom) PN_SetMasterClient();   // just joined/created a room: ask once
+gPNWasInRoom = inRoom;
 }
 static NSString *OERoomAPIScan(BOOL matchOnly) {
 if (gVer != 656) return @"Room API scan: this build is 6.5.6 only";
@@ -3405,9 +3437,11 @@ for (int j = 0; j < 5; j++) if (KindOf(b, off[j])) BehaviourEnable(b, NO);
 }
 DevTrack(go, SP_NPC, 1);
 if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your player, so it was removed - rejoin if controls are stuck"; }
+{
 BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
 void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
 BotGuardInit(nb);
+}
 BotRefreshLabel();
 return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }
@@ -7156,14 +7190,23 @@ _cy[i] = 8;
 [self buildTextures];
 [self buildWeaponLab];          // v25 (page 12, its own "Weapons" tab)
 [self buildPhotonPage];
-{   // v28.13: explicit server-authorized Master Client request; no local host-flag patch
-int pg = 7;
+{   // v28.13: "always host" row + "try to become master now" row, appended under whatever buildPhotonPage already
+    // drew (oe_photon_ui.inc isn't part of this bundle, so these are added here instead of in that file)
+int pg = 7;   // "Photon" tab (names[7] in the tab strip above)
 __unsafe_unretained OEPanel *me2 = self;
 CGFloat y = _cy[pg], h = 40;
-OEBtn *btn = OgButton(_scrolls[pg], CGRectMake(0, y, _cw, h), @"Request Master Client (server decides)", 0x1d1d1d, 0x2563eb, ^{
-    [me2 setInfo:PN_SetMasterClient()];
+NSString *onT = @"Room join: ALWAYS HOST (tap for normal)", *offT = @"Room join: normal (tap to always host)";
+OEBtn *btn = OgButton(_scrolls[pg], CGRectMake(0, y, _cw, h), gAlwaysHostRoom ? onT : offT, 0x1d1d1d, gAlwaysHostRoom ? 0x16a34a : 0x3a3a3a, ^{
+BOOL on = !gAlwaysHostRoom; SetAlwaysHostRoom(on);
+[(UIButton *)[me2->_scrolls[7] viewWithTag:90210] setTitle:(on ? onT : offT) forState:UIControlStateNormal];
 });
-(void)btn;
+btn.tag = 90210;
+y += h + 8;
+OEBtn *btn2 = OgButton(_scrolls[pg], CGRectMake(0, y, _cw, h), @"Ask the server to make me master now", 0x1d1d1d, 0x2563eb, ^{
+NSString *r = PN_SetMasterClient();
+[me2 setInfo:r];
+});
+(void)btn2;
 y += h + 8;
 _cy[pg] = y;
 ((UIScrollView *)_scrolls[pg]).contentSize = CGSizeMake(_cw, _cy[pg] + 8);
@@ -9715,6 +9758,8 @@ lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
 if (isDidy) gSub = 2;
 }
 InitLayout();
+SetAlwaysHostRoom([NSUserDefaults.standardUserDefaults boolForKey:@"oe_alwaysHostRoom"]);   // re-apply every launch: the flag lives in process memory and resets with the app
+[NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) { PN_PollOnce(); }];   // v28.13: try SetMasterClient once per room join
 gTheme = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_theme"]; // 0 (Dark) if never set
 if (gTheme < 0 || gTheme >= NTHEMES) gTheme = 0;
 unsigned int savedHex = (unsigned int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_customhex"];

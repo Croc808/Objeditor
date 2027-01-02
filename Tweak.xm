@@ -1,4 +1,4 @@
-// ObjEditor v29.1 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v29.2 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -8,7 +8,7 @@
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "29.1"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "29.2"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -1249,6 +1249,7 @@ static BOOL gNoCarCD;                // v19.7: remove car spawn cooldown (define
 static void CooldownTick(void);
 static void WeaponScaleTick(void);   // v20.3 weapon size slider (defined after Akimbo)
 static void OEMoveTick(void);
+static void ChatSoxTick(void);
 static void FastTick(void) { ChatSoxTick(); OEMoveTick(); WeaponScaleTick(); WeaponModsTick(); CarModsTick(); NitroTick(); DriftTick(); TitanTick(); CooldownTick(); LockRespawnTick(); PlayerScaleTick(); FlyTick(); AutoShootTick(); SilentAimTick(); MeleeRangeTick(); CamTick(); if (gJet) JetTick(); }
 typedef struct { void *(*domain_get)(void); void *(*domain_assembly_open)(void *, const char *); void *(*assembly_get_image)(void *);
 void *(*class_from_name)(void *, const char *, const char *); void *(*class_get_type)(void *); void *(*type_get_object)(void *);

@@ -245,10 +245,11 @@ static void *PhPtrForActor(int actor) {
 // it by comparing actor numbers against the room, which needs the Room/PhotonNetwork classes this build can't resolve by name).
 // So the only TRUSTWORTHY source here is PhotonNetwork's own static getter; there is no reliable per-player fallback to fall back to -
 // a fallback that read gPhPlayers[*]["master"] would just always read "false" and falsely claim you are never the Master Client.
-static int PhIsMaster(void) {
-    void *pn = PhClass("PhotonNetwork"); if (!pn || !IL2Ready()) return -1;
-    int v = 0; if (PhUnbox(PhCallAny(NULL, pn, kPNMaster), &v, 1)) return v == 1 ? 1 : 0;
-    return -1;
+static int PhIsMaster(void) {   // 1 host, 0 not, -1 unknown
+    void *pn = PhClass("PhotonNetwork"); int v = 0;
+    if (pn && PhUnbox(PhCallAny(NULL, pn, kPNMaster), &v, 1)) return v == 1;
+    int host = PhHostActor(), me = PhMyActor();
+    return (host && me) ? host == me : -1;
 }
 static NSDictionary *PhSelected(void) {
     if (!gPhSelID) return nil;
@@ -263,6 +264,7 @@ static NSDictionary *PhSelected(void) {
 //   methods (GetPing / FetchServerTimestamp / SendOutgoingCommands) and right before SetMasterClient (the other bool(PhotonPlayer) method).
 // The PhotonPlayer type is taken from the game's own OnPhotonPlayerConnected(PhotonPlayer) callback, so nothing is hard-coded per build.
 static NSData *gPhMeta; static NSString *gPhKCls, *gPhKMeth, *gPhMetaWhy; static BOOL gPhMetaTried;
+static NSString *gPhMe, *gPhHostM;   // scrambled names of PhotonNetwork.player / .masterClient getters
 static NSString *gPhPL1, *gPhPL2;   // v28.4: scrambled names of PhotonNetwork's two static PhotonPlayer[] getters (playerList / otherPlayers), from the same metadata
 static BOOL PhMetaFind(void) {
     if (gPhMetaTried) return gPhKCls != nil;
@@ -314,6 +316,8 @@ static BOOL PhMetaFind(void) {
             if (!(ST0(m0) && ST0(m0 + 1) && MI(m0, 2) == ppType && MI(m0 + 1, 2) == ppType)) continue;                 // player, masterClient
             if (!ST0(m0 + 2) || !((MU16(m0 + 3, 0) & 0x10) && MU16(m0 + 3, 3) == 1)) continue;                        // playerName getter + setter
             if (!ST0(m0 + 4) || !ST0(m0 + 5) || MI(m0 + 4, 2) != MI(m0 + 5, 2) || MI(m0 + 4, 2) == boolType) continue; // two getters, same array type
+            gPhMe = [NSString stringWithUTF8String:MNAME(m0)];
+            gPhHostM = [NSString stringWithUTF8String:MNAME(m0 + 1)];
             gPhPL1 = [NSString stringWithUTF8String:MNAME(m0 + 4)]; gPhPL2 = [NSString stringWithUTF8String:MNAME(m0 + 5)]; break;
         }
         #undef ST0
@@ -400,9 +404,42 @@ static NSArray *PhScrambledPlayers(void) {
     return out;
 }
 
+// Only a method that is provably "static, no arguments, returns an object with an int field actorID" is ever invoked.
+// (The getters are found by their position in the scrambled metadata, so a wrong guess must never be called blind.)
+static BOOL PhRetHasActor(void *m) {
+    static void *(*grt)(void *); static void *(*cft)(void *); static uint32_t (*mfl)(void *, uint32_t *); static BOOL ld;
+    if (!ld) { ld = YES; *(void **)&grt = IL2Sym("il2cpp_method_get_return_type"); *(void **)&cft = IL2Sym("il2cpp_class_from_type"); *(void **)&mfl = IL2Sym("il2cpp_method_get_flags"); }
+    if (!m || !grt || !cft || !mfl) return NO;
+    uint32_t ifl = 0; if (!(mfl(m, &ifl) & 0x10)) return NO;               // must be static
+    void *rt = grt(m); if (!rt || gIL2.type_get_type(rt) != 0x12) return NO;   // must return a class
+    void *rk = cft(rt); if (!rk) return NO;
+    void *it = NULL, *f;
+    while ((f = gIL2.class_get_fields(rk, &it))) { const char *n = gIL2.field_get_name(f); if (n && !strcmp(n, "actorID")) return YES; }
+    return NO;
+}
+static int PhGetterActor(NSString *name) {
+    if (!name.length || !gPhKCls.length) return 0;
+    static NSMutableDictionary *ok;   // name -> NSValue(method) when verified, NSNull when rejected
+    if (!ok) ok = [NSMutableDictionary dictionary];
+    id c = ok[name]; void *m = NULL;
+    if ([c isKindOfClass:NSNull.class]) return 0;
+    if (c) m = [(NSValue *)c pointerValue];
+    else {
+        void *img = IL2Image("Assembly-CSharp");
+        void *k = img ? gIL2.class_from_name(img, "", gPhKCls.UTF8String) : NULL;
+        void *mm = k ? IL2FindMethod(k, name.UTF8String, 0) : NULL;
+        if (mm && PhRetHasActor(mm)) { ok[name] = [NSValue valueWithPointer:mm]; m = mm; } else { ok[name] = NSNull.null; return 0; }
+    }
+    void *exc = NULL, *p = gIL2.runtime_invoke(m, NULL, NULL, &exc); int a = 0;
+    if (exc || !PhValid(p) || !PhIntExact(p, "actorID", &a)) return 0;
+    return a > 0 ? a : 0;
+}
+static int PhHostActor(void) { return (IL2Ready() && PhMetaFind()) ? PhGetterActor(gPhHostM) : 0; }
+static int PhMyActor(void)   { return (IL2Ready() && PhMetaFind()) ? PhGetterActor(gPhMe) : 0; }
+
 // ---------- KICK (Photon's own CloseConnection; the game/Photon only honours the Master Client) ----------
 static NSString *PhKick(NSString *sx) {
-    if (!IL2Ready()) return @"Kick unavailable: IL2CPP reflection is not ready";
+    if (gVer != 656 || !IL2Ready()) return @"Kick unavailable: needs the 6.5.6 build with il2cpp reflection";
     NSString *room = nil, *why = nil; NSDictionary *t = nil;
     for (NSDictionary *d in PhPlayersNow(&room, &why)) if ([d[@"id"] isEqual:sx]) t = d;
     if (!t) return @"Kick unavailable: that player is no longer in the room";

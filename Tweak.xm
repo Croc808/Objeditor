@@ -1,13 +1,14 @@
-// ObjEditor v29 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
+// ObjEditor v28.12 merged single file (weapon icons: 165 in kWkIco; bombs, door + player bot are treated as always having a PhotonView)
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
+#import <sys/mman.h>
 #import <string.h>
 #import <strings.h>
 #import <dlfcn.h>
 #import <stdlib.h>
-#define OE_VERSION "29"   // login-screen version: change ONLY this when you bump the version
+#define OE_VERSION "28.12"   // login-screen version: change ONLY this when you bump the version
 #import "oe_btn.h"
 #import <Metal/Metal.h>   // v23.1
 typedef struct { const char *wid, *name, *sprite, *b64; } WkIco;
@@ -587,6 +588,63 @@ FMod a = { L.pTC, 1, { L.jetAcc, 0, 0 }, NO, 1, { 0, 0, 0 } };
 gMod[0] = s; gMod[1] = j; gMod[2] = a;
 }
 static void *G(uintptr_t a) { return (void *)(a + gSlide); }
+
+// v28.13: "always host" toggle. Game binary only (dfxm), addresses are fixed file offsets + gSlide, matching the il2cpp
+// method tables elsewhere in this file. Patched at rest inside controllerConnectGame::ConnectToRoom's room-join call,
+// which is what the real match flow uses (the stock PUN "random join" tutorial script this game ships is never
+// instantiated by any scene, so hooking it has no effect - this hooks the function scenes actually call).
+#define OFF_HOST_FLAG 0x100233bdcULL   // a 4-byte flag inside now-dead tail bytes of PhotonNetwork.JoinRandomRoom
+static void PokeHostFlag(BOOL on) {
+void *p = G(OFF_HOST_FLAG); if (!p || !gSlide) return;
+uintptr_t page = (uintptr_t)p & ~(uintptr_t)(getpagesize() - 1);
+if (mprotect((void *)page, getpagesize() * 2, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return;   // __TEXT is r-x by default; this page also holds our own injected stub, already present from the build
+*(volatile int32_t *)p = on ? 1 : 0;
+}
+
+// v28.13: the real Photon operation. Patches above make the LOCAL client always show/believe it's master; this asks
+// the server itself to transfer master to the local player, which only the server can actually grant. PUN allows this
+// call from any client (it's a compare-and-swap against the room's current master on the server side, not restricted
+// to the current master) - whether the server approves still depends on its own rules. Safe to call repeatedly: it is
+// a no-op once you already are master. Uses the same IL2CPP reflection style as the rest of this file (IL2XReady,
+// gIL2.class_from_name, gIL2.runtime_invoke), not a binary patch, since it needs to pass a live PhotonPlayer object.
+static void *PN_Klass(void) {
+static void *k; if (k) return k;
+if (!IL2XReady()) return NULL;
+void *a = IL2Image("Assembly-CSharp-firstpass"); void *b = IL2Image("Assembly-CSharp");
+static const char *names[] = { "PhotonNetwork", "PhotonNetworkClass", "PN", NULL };
+for (int i = 0; i < 2; i++) { void *img = i ? b : a; if (!img) continue;
+for (int j = 0; names[j]; j++) { void *kk = gIL2.class_from_name(img, "", names[j]); if (kk) { k = kk; return k; } } }
+return NULL;
+}
+static void *PN_Method(const char *name, int argc) {
+void *k = PN_Klass(); if (!k) return NULL;
+void *it = NULL, *mm;
+while ((mm = gIL2.class_get_methods(k, &it))) { const char *n = gIL2.method_get_name(mm); if (n && !strcmp(n, name) && gIL2.method_get_param_count(mm) == argc) return mm; }
+return NULL;
+}
+static NSString *PN_SetMasterClient(void) {
+void *getPlayer = PN_Method("get_player", 0), *setMaster = PN_Method("SetMasterClient", 1);
+if (!getPlayer || !setMaster) return @"SetMasterClient: PhotonNetwork reflection not ready yet (try again once a match has loaded)";
+void *exc = NULL; void *player = gIL2.runtime_invoke(getPlayer, NULL, NULL, &exc);
+if (exc || !player) return @"SetMasterClient: no local player yet (not in a room)";
+void *args[1] = { player }; exc = NULL;
+gIL2.runtime_invoke(setMaster, NULL, args, &exc);
+return exc ? @"SetMasterClient: the call threw (the server likely refused it)" : @"SetMasterClient: requested - the server decides whether to grant it";
+}
+static BOOL gPNWasInRoom;
+static void PN_PollOnce(void) {
+void *inRoomM = PN_Method("get_inRoom", 0); if (!inRoomM) return;
+void *exc = NULL; void *r = gIL2.runtime_invoke(inRoomM, NULL, NULL, &exc); if (exc || !r) return;
+BOOL inRoom = NO; SafeRead((char *)r + 0x10, &inRoom, 1);   // boxed bool, value at +0x10 as elsewhere in this file
+if (inRoom && !gPNWasInRoom) PN_SetMasterClient();   // just joined/created a room: ask once
+gPNWasInRoom = inRoom;
+}
+static BOOL gAlwaysHostRoom;
+static void SetAlwaysHostRoom(BOOL on) {
+gAlwaysHostRoom = on; [NSUserDefaults.standardUserDefaults setBool:on forKey:@"oe_alwaysHostRoom"];
+PokeHostFlag(on);
+}
+
 static const int kIdx[2][5] = { { 1, 27, 2171, 4722, 4740 }, { 1, 64, 3602, 21821, 4682 } };
 static void **gTT; static int gTTmode; static CFAbsoluteTime gTTlast;
 static void FindTT(void) {
@@ -1004,8 +1062,19 @@ float dx = pp.x - cp.x, dy = pp.y - cp.y, dz = pp.z - cp.z;
 if (dx*dx + dy*dy + dz*dz > CAR_DOOR_RANGE * CAR_DOOR_RANGE) return;   // only near the car, like the game's own trigger
 ShowGetInCarButton();
 }
-static void StealSeatsTick(void); static void StealSeatsRestore(void);
-static void StealTick(void) { StealSeatsTick(); }   // v28.14: Steal cars = every seat counts as free + enabled (SitPoint.free / SitPoint.enabled)
+static void StealTick(void) {
+static CFAbsoluteTime last;
+if (!gSteal || gVer != 656) return;
+void *p = MyPlayer(); if (!p) return;
+void *cur = NULL; if (!SafeRead((char *)p + L.carJumpBase, &cur, 8) || cur) return;   // already driving
+CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+if (now - last < 0.25) return; last = now;   // scan 4x/second, not every tick
+void *nc = FindNearestCar(); if (!nc) return;
+*(void **)((char *)p + OFF_NEARCAR) = nc;
+*(void **)((char *)p + OFF_WANTCAR) = nc;
+StealPrepCar(nc);          // v19.7: make the car look like yours (ownership/lock flags by name)
+ShowGetInCarButtonNear(nc);   // v23.5: the door button only within 3.5 m of the car (was: forced whenever a car was within 12 m)
+}
 static NSString *EnterNearestCar(void) {
 if (gVer != 656) return @"Steal cars is 6.5.6 only";
 if (!gGetInCarAddr) return @"GetInCar address isn't verified for this build yet";
@@ -1264,6 +1333,17 @@ if (n && !strcmp(n, name) && (paramCount < 0 || (int)gIL2.method_get_param_count
 }
 return NULL;
 }
+static void TxPrepare(void *tex, int w, int h) {   // v28.13: Didy 6.5.5 keeps most textures PVRTC-compressed, and LoadImage cannot decode into those (Unity answers with the red "?" picture). Turn the texture into plain RGBA32 first.
+if (!tex || w <= 0 || h <= 0 || !IL2Ready()) return;
+void *tk = gIL2.object_get_class(tex); if (!tk) return;
+void *gf = IL2FindMethod(tk, "get_format", 0), *rs = IL2FindMethod(tk, "Resize", 4);
+if (!gf || !rs) return;
+void *exc = NULL, *r = gIL2.runtime_invoke(gf, tex, NULL, &exc); int fmt = 0;
+if (exc || !r || !SafeRead((char *)r + 0x10, &fmt, 4)) return;
+if (fmt == 3 || fmt == 4 || fmt == 5 || fmt == 14) return;   // RGB24 / RGBA32 / ARGB32 / BGRA32 already take LoadImage fine (this is what the Software X build ships)
+int f = 4; BOOL mip = NO; void *ra[4] = { &w, &h, &f, &mip }; exc = NULL;
+gIL2.runtime_invoke(rs, tex, ra, &exc);
+}
 static void SetAllRenderers(void *p, BOOL vis) {
 static void *m, *rt; static BOOL tried;
 ICALL(sf, "UnityEngine.Renderer::set_enabled"); if (!sf || !p || !IL2Ready()) return;
@@ -1504,126 +1584,6 @@ if (v < 0) continue;
 unsigned char *p = (unsigned char *)r + [f[2] intValue], cur = 9;
 if (SafeRead(p, &cur, 1) && cur <= 1) *p = (unsigned char)v;
 }
-}
-static long long CompsInChildren(void *comp, const char *asmName, const char *ns, const char *cn, void **arr);
-// ===== v28.14 Steal cars: SitPoint override =====
-// The game's SitPoint has free = (inObject == null) and enabled = _enabled. For the cars around you (while you are on foot) the seats are made
-// free and enabled, so the normal door button works on occupied cars too; the real values are put back when you leave, sit down, or switch it off.
-static NSMutableDictionary *gSitSaved;   // @(SitPoint) -> @[orig inObject, orig enabled, offInObject, offEnabled, class]
-#define STEAL_RANGE 25.f
-static int StealSits(void *holder, void **out, int cur, int max) {
-for (NSArray *f in FieldList(holder)) {
-int ty = [f[1] intValue]; if (ty != 18 && ty != 21 && ty != 29) continue;
-void *v = NULL; if (!SafeRead((char *)holder + [f[2] intValue], &v, 8) || (uintptr_t)v < 0x100000000ULL) continue;
-char n[16]; ClassName(v, n);
-if (!strcmp(n, "SitPoint")) { if (cur < max) out[cur++] = v; continue; }
-void *items = NULL; long long cnt = 0;
-if (ty == 29) { items = v; SafeRead((char *)v + 0x18, &cnt, 8); }          // SitPoint[]
-else if (ty == 21) { int sz = 0; SafeRead((char *)v + 0x10, &items, 8); SafeRead((char *)v + 0x18, &sz, 4); cnt = sz; }   // List<SitPoint>
-if (!items || (uintptr_t)items < 0x100000000ULL || cnt <= 0 || cnt > 32) continue;
-for (long long i = 0; i < cnt && cur < max; i++) {
-void *e = ArrAt(items, i); if (!e || (uintptr_t)e < 0x100000000ULL) continue;
-char en[16]; ClassName(e, en); if (!strcmp(en, "SitPoint")) out[cur++] = e;
-}
-}
-return cur;
-}
-static void StealSitEnabled(void *sp, int offEn, BOOL on) {   // through the game's own setter (it also switches the exit points), else the field
-void *k = gIL2.object_get_class(sp), *m = k ? IL2FindMethod(k, "set_enabled", 1) : NULL;
-if (m) { BOOL v = on; void *a[1] = { &v }, *exc = NULL; gIL2.runtime_invoke(m, sp, a, &exc); if (!exc) return; }
-if (offEn >= 0) *(unsigned char *)((char *)sp + offEn) = on ? 1 : 0;
-}
-static void StealRestoreOne(NSNumber *key) {
-NSArray *e = gSitSaved[key]; [gSitSaved removeObjectForKey:key]; if (!e) return;
-void *sp = (void *)(uintptr_t)key.unsignedLongLongValue, *k0 = NULL;
-if (!SafeRead(sp, &k0, 8) || k0 != (void *)(uintptr_t)[e[4] unsignedLongLongValue]) return;   // freed / reused: leave it
-int offIn = [e[2] intValue], offEn = [e[3] intValue]; void *orig = (void *)(uintptr_t)[e[0] unsignedLongLongValue], *now = (void *)1;
-if (orig && offIn >= 0 && SafeRead((char *)sp + offIn, &now, 8) && now == NULL) *(void **)((char *)sp + offIn) = orig;
-if (![e[1] boolValue] && offEn >= 0) StealSitEnabled(sp, offEn, NO);
-}
-static void StealSeatsRestore(void) { for (NSNumber *k in [gSitSaved allKeys]) StealRestoreOne(k); }
-static void StealOverride(void *sp, NSMutableSet *seen) {
-NSNumber *key = @((unsigned long long)(uintptr_t)sp); [seen addObject:key];
-int offIn = -1, offEn = -1;
-for (NSArray *f in FieldList(sp)) {
-const char *n = [f[0] UTF8String];
-if (!strcmp(n, "_inObject")) offIn = [f[2] intValue]; else if (!strcmp(n, "_enabled") && [f[1] intValue] == 2) offEn = [f[2] intValue];
-}
-if (offIn < 0) return;
-void *in = NULL; if (!SafeRead((char *)sp + offIn, &in, 8)) return;
-NSArray *e = gSitSaved[key];
-if (e && in) { [gSitSaved removeObjectForKey:key]; return; }   // the game seated somebody (maybe you): leave it exactly as the game has it
-unsigned char en = 1; if (offEn >= 0) SafeRead((char *)sp + offEn, &en, 1);
-if (!e && (in || !en)) { void *k0 = NULL; SafeRead(sp, &k0, 8);
-if (!gSitSaved) gSitSaved = [NSMutableDictionary dictionary];
-gSitSaved[key] = @[@((unsigned long long)(uintptr_t)in), @(en != 0), @(offIn), @(offEn), @((unsigned long long)(uintptr_t)k0)]; }
-if (in) *(void **)((char *)sp + offIn) = NULL;        // free  => true
-if (!en) StealSitEnabled(sp, offEn, YES);              // enabled => true
-}
-static void StealSeatsTick(void) {
-static CFAbsoluteTime last; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-if (now - last < 0.25) return; last = now;
-if (!gSteal || gVer != 656 || !IL2Ready()) { if (gSitSaved.count) StealSeatsRestore(); return; }
-void *p = MyPlayer(); if (!p) return;
-void *cur = NULL; if (SafeRead((char *)p + L.carJumpBase, &cur, 8) && cur) { if (gSitSaved.count) StealSeatsRestore(); return; }   // in a car: seats are left alone
-void *pt = GetTransform(p); if (!pt) return; V3 pp = GetPos(pt);
-void *arr = NULL; long long n = LiveActive(&arr); NSMutableSet *seen = [NSMutableSet set];
-for (long long i = 0; i < n && arr; i++) {
-void *o = ArrAt(arr, i); if (!o || !KindOf(o, "CarBehavior")) continue;
-void *t = GetTransform(o); if (!t) continue;
-V3 q = GetPos(t); float dx = q.x - pp.x, dy = q.y - pp.y, dz = q.z - pp.z;
-if (dx*dx + dy*dy + dz*dz > STEAL_RANGE * STEAL_RANGE) continue;
-void *sits[16]; int ns = StealSits(o, sits, 0, 16);
-void *carr = NULL; long long cn = CompsInChildren(t, "UnityEngine", "UnityEngine", "MonoBehaviour", &carr);
-for (long long j = 0; j < cn && carr && ns < 16; j++) { void *c = ArrAt(carr, j); if (c && c != o) ns = StealSits(c, sits, ns, 16); }
-for (int j = 0; j < ns; j++) StealOverride(sits[j], seen);
-}
-for (NSNumber *k in [gSitSaved allKeys]) if (![seen containsObject:k]) StealRestoreOne(k);   // car out of range
-}
-// ===== v28.14 chat broadcast: "Software X is Superior" =====
-static float gChatSoxEvery = 0.5f;   // seconds between messages, set by the slider (0.1 - 60)
-static BOOL gChatSox; static CFAbsoluteTime gChatSoxAt; static void *gChatCtl, *gChatCtlK;
-static const char *kSoxMsg = "[i][b][c][FF0000]S[FF3A00]o[FF7300]f[FFAD00]t[FFE700]w[DDFF00]a[A4FF00]r[6AFF00]e [00FF0A]X [00FF7D]i[00FFB7]s [00D4FF]S[009AFF]u[0060FF]p[0027FF]e[1300FF]r[4D00FF]i[8600FF]o[C000FF]r[FA00FF]![-]";
-static int64_t ChatEnumVal(const char *cls, const char *ns, const char *field, int64_t dflt) {   // value of an enum member, read from the game
-if (!IL2XReady()) return dflt;
-static const char *asms[] = { "Assembly-CSharp", "Assembly-CSharp-firstpass" };
-for (int a = 0; a < 2; a++) {
-void *img = IL2Image(asms[a]); if (!img || !gX.image_get_class_count) continue;
-unsigned long cnt = gX.image_get_class_count(img);
-for (unsigned long ci = 0; ci < cnt; ci++) {
-void *k = gX.image_get_class(img, ci); if (!k) continue;
-const char *cn = gIL2.class_get_name(k); if (!cn || strcmp(cn, cls)) continue;
-if (ns) { const char *kn = gX.class_get_namespace ? gX.class_get_namespace(k) : ""; if (!kn || strcmp(kn, ns)) continue; }
-void *it = NULL, *f;
-while ((f = gIL2.class_get_fields(k, &it))) {
-const char *fn = gIL2.field_get_name(f); if (!fn || strcmp(fn, field) || !(gIL2.field_get_flags(f) & 0x10)) continue;
-int64_t v = 0; gX.field_static_get_value(f, &v); return v;
-}
-}
-}
-return dflt;
-}
-static NSString *ChatSoxSend(void) {
-if (gVer != 656 || !IL2Ready()) return @"Chat broadcast needs the 6.5.6 build";
-void *k0 = NULL; if (gChatCtl && (!UAlive(gChatCtl) || !SafeRead(gChatCtl, &k0, 8) || k0 != gChatCtlK)) gChatCtl = NULL;
-if (!gChatCtl) {
-void *arr = NULL; long long n = LiveAll(&arr);
-for (long long i = 0; i < n && arr && !gChatCtl; i++) { void *o = ArrAt(arr, i); if (o && UAlive(o) && KindOf(o, "ChatController")) { gChatCtl = o; SafeRead(o, &gChatCtlK, 8); } }
-}
-if (!gChatCtl) return @"Chat not found yet - join a match first";
-void *k = gIL2.object_get_class(gChatCtl), *m = k ? IL2FindMethod(k, "postMessageToChat", 3) : NULL;
-if (!m) return @"postMessageToChat(string, team, chat type) not found";
-static int64_t team = -1, chat = -1;
-if (team < 0) team = ChatEnumVal("Team", "PunTeams", "none", 0);
-if (chat < 0) chat = ChatEnumVal("IdChatType", NULL, "general", 0);
-void *args[3] = { gIL2.string_new(kSoxMsg), &team, &chat }, *exc = NULL;
-gIL2.runtime_invoke(m, gChatCtl, args, &exc);
-return exc ? @"The chat call threw an error" : @"Posted to general chat";
-}
-static void ChatSoxTick(void) {
-if (!gChatSox) return;
-CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (now - gChatSoxAt < MAX(0.0, (double)gChatSoxEvery - 0.03)) return; gChatSoxAt = now;
-ChatSoxSend();
 }
 static void ShowGetInCarButton(void) {
 static void *holder, *holderK; static int off = -1; static CFAbsoluteTime t;
@@ -3401,9 +3361,8 @@ for (long long i = 0; i < n && arr; i++) { void *b = ArrAt(arr, i); if (b) Behav
 DevTrack(go, SP_NPC, 0);
 return @"Look-alike bot spawned - only you can see it";
 }
-typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; BOOL seen, dead; CFAbsoluteTime watchTry; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
+typedef struct { void *go, *k; int mode, act; float t, y; V3 off; Q4 q; unsigned fx; CFAbsoluteTime fxSent[3], fxTry[3]; void *fxGO[3], *fxK[3]; BOOL god; void *pb; CFAbsoluteTime godTry; BOOL guard; int hpBase, hpBig; } BotS;   // mode: 0 stay, 1 follow, 2 walk; act: -1 none, 0 turn, 1 hop, 2 dance
 #define BOT_MAX 48
-static void BotScheduleFix(void); static NSString *DevFixMyControls(void);
 static BotS gBots[BOT_MAX]; static int gBotN, gBotSel;   // gBotSel: 0..n-1 = that bot, -1 = ALL bots
 static UIButton *gBotSelBtn;   // really an OEBtn (that class is defined further down)
 static void *BotTOf(int i) {
@@ -3412,7 +3371,7 @@ return GOTransform(gBots[i].go);
 }
 static void BotPrune(void) {   // forget bots that were despawned
 void *selGo = (gBotSel >= 0 && gBotSel < gBotN) ? gBots[gBotSel].go : NULL; int j = 0;
-for (int i = 0; i < gBotN; i++) { if (BotTOf(i)) gBots[j++] = gBots[i]; else if (gBots[i].go) BotScheduleFix(); }
+for (int i = 0; i < gBotN; i++) if (BotTOf(i)) gBots[j++] = gBots[i];
 gBotN = j;
 if (gBotSel >= 0) { int f = -1; for (int i = 0; i < gBotN; i++) if (gBots[i].go == selGo) f = i; gBotSel = f >= 0 ? f : 0; }
 if (!gBotN) gBotSel = 0;
@@ -3433,28 +3392,30 @@ BotRefreshLabel();
 return gBotSel < 0 ? [NSString stringWithFormat:@"Now controlling ALL %d bots", gBotN] : [NSString stringWithFormat:@"Now controlling bot %d of %d", gBotSel + 1, gBotN];
 }
 static void *BotPlayerComp(BotS *b);
-static void *BotPlayerComp(BotS *b);
-static CFAbsoluteTime gFixAt[3], gFixWatch; static void *gFixMy;
-static void BotScheduleFix(void) {   // fix your controls a few times after a bot spawns, dies or disappears
-CFAbsoluteTime n = CFAbsoluteTimeGetCurrent(); gFixAt[0] = n + 0.3; gFixAt[1] = n + 1.2; gFixAt[2] = n + 3.0; gFixWatch = n + 20;
+// A bot that really dies runs the game's death code for the local player (you), because you own the bot.
+// So the bot gets a big health buffer, and when it has lost what a normal player would (90%) it is removed cleanly BEFORE it can die.
+static void BotGuardInit(BotS *b) {
+if (gVer == 441) return;
+void *p = BotPlayerComp(b); if (!p) return;
+int mh = 0, hp = 0; if (!SafeRead((char *)p + L.maxhp, &mh, 4) || !SafeRead((char *)p + L.hp, &hp, 4)) return;
+if (mh < 10 || mh > 50000 || hp <= 0) return;
+b->hpBase = mh; b->hpBig = mh * 20;
+*(int *)((char *)p + L.maxhp) = b->hpBig; *(int *)((char *)p + L.hp) = b->hpBig - (mh - hp); b->guard = YES;
 }
-static void BotAutoFixTick(void) {   // 20 ms
-if (gVer != 656) return;
-CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-void *my = MyPlayer();
-if (my && my != gFixMy) { if (gFixMy && (gBotN || now < gFixWatch)) BotScheduleFix(); gFixMy = my; }   // you respawned / got a new player object
-for (int k = 0; k < 3; k++) if (gFixAt[k] && now >= gFixAt[k]) { gFixAt[k] = 0; DevFixMyControls(); }
+static void BotSafeKill(int i) {   // remove the bot over Photon (it vanishes for everyone) instead of letting it die
+BotS *b = &gBots[i]; void *go = b->go, *gk = b->k; b->go = NULL;   // forget it first: BotTOf() is now NULL
+void *pd = DevPunDestroyM();
+if (pd) { void *args[1] = { go }; Inv(pd, NULL, args); } else ObjDestroy(go);
+dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+void *now = NULL; if (UAlive(go) && SafeRead(go, &now, 8) && now == gk) ObjDestroy(go); });
+dispatch_async(dispatch_get_main_queue(), ^{ BotRefreshLabel(); });
 }
-static void BotWatchBot(int i) {   // a bot that dies or vanishes runs the game's death code for you: repair your controls afterwards
-BotS *b = &gBots[i]; if (!b->go) return;
-if (!BotTOf(i)) { b->go = NULL; BotScheduleFix(); return; }
-if (b->dead) return;
-CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); void *p = NULL;
-if (b->pb && UAlive(b->pb)) p = b->pb;
-else if (now - b->watchTry >= 2) { b->watchTry = now; p = BotPlayerComp(b); }
-if (!p) return;
-int hp = 0; if (!SafeRead((char *)p + L.hp, &hp, 4)) return;
-if (hp > 0) b->seen = YES; else if (b->seen) { b->dead = YES; BotScheduleFix(); }
+static void BotGuardTick(int i) {   // 20 ms
+BotS *b = &gBots[i]; if (!b->guard || !b->go) return;
+void *p = (b->pb && UAlive(b->pb)) ? b->pb : BotPlayerComp(b); if (!p) return;
+int mh = 0, hp = 0; if (!SafeRead((char *)p + L.maxhp, &mh, 4) || !SafeRead((char *)p + L.hp, &hp, 4)) return;
+if (mh == b->hpBig) { if (hp <= mh - (b->hpBase * 9) / 10) BotSafeKill(i); }
+else if (mh == b->hpBase) { *(int *)((char *)p + L.maxhp) = b->hpBig; *(int *)((char *)p + L.hp) = hp + (b->hpBig - b->hpBase); }   // the game reset the max: put the buffer back
 }
 static NSString *DevSpawnPlayerBot(void) {   // real Player prefab over Photon, for testing in a private match with one friend
 if (gVer != 656 || !IL2Ready()) return @"Bot needs the 6.5.6 build";
@@ -3479,7 +3440,7 @@ if (MyPlayer() != p) { DevDespawn(SP_NPC); return @"The copy took over as your p
 BotS *nb = &gBots[gBotN++]; memset(nb, 0, sizeof *nb); nb->go = go; SafeRead(go, &nb->k, 8); nb->act = -1;
 void *nt = GOTransform(go); if (nt) { nb->q = GetRot(nt); nb->y = GetPos(nt).y; } else nb->q = (Q4){0,0,0,1};
 }
-BotScheduleFix();
+BotGuardInit(nb);
 BotRefreshLabel();
 return [NSString stringWithFormat:@"Player bot %d spawned (%d out) - others should see it too", gBotN, gBotN];
 }
@@ -3527,11 +3488,10 @@ void *pl = DevResLoad("Player");
 return [NSString stringWithFormat:@"Detected WITH PhotonView (%d): %@ | not detected (%d): %@ | Player bot prefab: %s", nw, nw ? with : @"(none)", no, no ? without : @"(none)", pl && SafeObj(pl) ? (DevHasPV(pl) ? "HAS PhotonView" : "no PhotonView") : "not found"];
 }
 static void BotTick(void) {   // 20 ms: every bot keeps doing its own thing
-BotAutoFixTick();
 if (!gBotN) return;
 void *p = MyPlayer(), *pt = p ? GetTransform(p) : NULL;
 for (int i = 0; i < gBotN; i++) {
-BotWatchBot(i);
+BotGuardTick(i);
 BotS *b = &gBots[i]; if (b->mode == 0 && b->act < 0) continue;
 void *t = BotTOf(i); if (!t) continue;
 V3 v = GetPos(t);
@@ -5286,6 +5246,7 @@ void *bk = gIL2.class_from_name(gX.get_corlib(), "System", "Byte"), *arr = bk ? 
 if (!arr) [why appendString:@"byte[] not created; "];
 else {
 memcpy((char *)arr + 0x20, png.bytes, png.length);
+TxPrepare(tex, pw, ph);
 void *exc = NULL, *r = NULL; BOOL nr = NO; void *a2[2] = { arr, &nr }, *a1[1] = { arr };
 r = gIL2.runtime_invoke(li ? li : li2, tex, li ? a1 : a2, &exc);
 unsigned char ok = 0; BOOL ran = !exc && r && SafeRead((char *)r + 0x10, &ok, 1) && ok;
@@ -5455,7 +5416,7 @@ InvisTick();
 FOVTick();
 AxTick();   // v24: aspect ratio / stretched look
 AntiFireTick(); WkTick(); OgTick();   // v25: anti-fire + Weapon Lab
-StealTick(); ChatSoxTick();
+StealTick();
 tick++;
 if (tick % 3 == 0) EnemyScaleTick();
 InfRangeTick();   // v21.5
@@ -6870,6 +6831,7 @@ void *li = IL2FindMethod(tk, "LoadImage", 1), *li2 = li ? NULL : IL2FindMethod(t
 void *bk = gIL2.class_from_name(gX.get_corlib(), "System", "Byte"), *arr = bk ? gX.array_new(bk, (unsigned long)png.length) : NULL;
 if (!(li || li2) || !arr) return NO;
 memcpy((char *)arr + 0x20, png.bytes, png.length);
+if (png.length > 24) { const unsigned char *hb = (const unsigned char *)png.bytes; TxPrepare(tex, (hb[16] << 24) | (hb[17] << 16) | (hb[18] << 8) | hb[19], (hb[20] << 24) | (hb[21] << 16) | (hb[22] << 8) | hb[23]); }
 BOOL nr = NO; void *a2[2] = { arr, &nr }, *a1[1] = { arr }, *exc = NULL;
 void *r = gIL2.runtime_invoke(li ? li : li2, tex, li ? a1 : a2, &exc); unsigned char ok = 0;
 return !exc && r && SafeRead((char *)r + 0x10, &ok, 1) && ok;
@@ -7227,6 +7189,27 @@ _cy[i] = 8;
 [self buildTextures];
 [self buildWeaponLab];          // v25 (page 12, its own "Weapons" tab)
 [self buildPhotonPage];
+{   // v28.13: "always host" row + "try to become master now" row, appended under whatever buildPhotonPage already
+    // drew (oe_photon_ui.inc isn't part of this bundle, so these are added here instead of in that file)
+int pg = 7;   // "Photon" tab (names[7] in the tab strip above)
+__unsafe_unretained OEPanel *me2 = self;
+CGFloat y = _cy[pg], h = 40;
+NSString *onT = @"Room join: ALWAYS HOST (tap for normal)", *offT = @"Room join: normal (tap to always host)";
+OEBtn *btn = OgButton(_scrolls[pg], CGRectMake(0, y, _cw, h), gAlwaysHostRoom ? onT : offT, 0x1d1d1d, gAlwaysHostRoom ? 0x16a34a : 0x3a3a3a, ^{
+BOOL on = !gAlwaysHostRoom; SetAlwaysHostRoom(on);
+[(UIButton *)[me2->_scrolls[7] viewWithTag:90210] setTitle:(on ? onT : offT) forState:UIControlStateNormal];
+});
+btn.tag = 90210;
+y += h + 8;
+OEBtn *btn2 = OgButton(_scrolls[pg], CGRectMake(0, y, _cw, h), @"Ask the server to make me master now", 0x1d1d1d, 0x2563eb, ^{
+NSString *r = PN_SetMasterClient();
+[me2 setInfo:r];
+});
+(void)btn2;
+y += h + 8;
+_cy[pg] = y;
+((UIScrollView *)_scrolls[pg]).contentSize = CGSizeMake(_cw, _cy[pg] + 8);
+}
 [self applyTheme];
 { int sp = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_page"]; [self showPage:(sp == 1 || sp == 3 || sp == 4 || sp == 5 || sp == 6 || sp == 8 || sp == 9 || sp == 10 || sp == 11 || sp == 12) ? sp : 0]; }
 return self;
@@ -7375,24 +7358,6 @@ __unsafe_unretained OEPanel *me = self;
 [self tile:@"Broadcast name to others (repeats every 3 s in a match)" label:@"Broadcast name" icon:@"dot.radiowaves.left.and.right" pg:0 on:NO span:1 act:^(BOOL on) {
 gBroadcast = on; gBroadcastAt = CFAbsoluteTimeGetCurrent();
 [me setInfo:on ? IL2BroadcastName() : @"Broadcast OFF"]; }];
-[self tile:@"Post the rainbow 'Software X is Superior' message to general chat (speed set by the slider)" label:@"Software X is Superior" icon:@"megaphone.fill" pg:0 on:NO span:1 act:^(BOOL on) {
-gChatSox = on; gChatSoxAt = CFAbsoluteTimeGetCurrent(); [me setInfo:on ? ChatSoxSend() : @"Chat broadcast OFF"]; }];
-{   // interval slider: fills the other two cells of this row (same width as "SoftwareX tag" + "Broadcast name"), 0.1 s .. 60 s, log scale
-    NSString *skey = @"Chat message interval (s)";
-    OESldRow *rc = [[OESldRow alloc] initWithFrame:[self gridCell:0 span:2] min:0.1f max:60.f def:0.5f tmax:60.f log:YES act:nil];
-    __unsafe_unretained OESldRow *wrc = rc;
-    rc.act = ^(float v) {
-        gChatSoxEvery = v;
-        wrc.titleLab.text = v < 1.f ? [NSString stringWithFormat:@"Speed: %.3g msgs / s", 1.f / v]
-                          : v < 1.5f ? @"Speed: 1 msg / s"
-                          : v < 60.f ? [NSString stringWithFormat:@"Speed: 1 msg / %.3g s", v] : @"Speed: 1 msg / min";
-    };
-    [_scrolls[0] addSubview:rc]; [_sliders addObject:rc]; [_texts addObject:rc.titleLab];
-    NSNumber *sv0 = _ps[skey];
-    if (sv0 && sv0.floatValue == sv0.floatValue && sv0.floatValue >= 0.1f && sv0.floatValue <= 60.f && fabsf(sv0.floatValue - 0.5f) > 1e-6f) { [rc setV:sv0.floatValue fire:NO]; [_pendingS addObject:rc]; }
-    rc.persist = ^(float v) { me->_ps[skey] = @(v); [me queueSave]; };
-    gChatSoxEvery = rc.cur; rc.act(rc.cur);
-}
 [self gridEnd:0];
 [self header:@"PLAYER" pg:0];
 OESldRow *rs = [self slider:@"Player speed (x multiplier)" pg:0 min:0.1f max:100.f def:1.f tmax:100.f log:YES act:^(float v) { [me setMod:0 value:v]; }];
@@ -7499,8 +7464,8 @@ __unsafe_unretained OEPanel *me = self;
 [self header:@"GARAGE CONTROLS" pg:1];
 [self gridBegin:1 cols:2 h:72];
 [self tile:@"Anti-bulldoze (immune to being run over by cars)" label:@"Anti-bulldoze" icon:@"shield.fill" pg:1 on:NO span:1 act:^(BOOL on) { [me setAntiBulldoze:on]; }];
-[self tile:@"Steal cars (every seat of the cars around you counts as free, so the door button works on other players' cars)" label:@"Steal cars" icon:@"key.fill" pg:1 on:NO span:1 act:^(BOOL on) {
-gSteal = on; if (!on) StealSeatsRestore(); [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to any car and use the normal door button" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF (seats back to normal)"]; }];
+[self tile:@"Steal cars (door button targets the nearest car within 12 m, even other players')" label:@"Steal cars" icon:@"key.fill" pg:1 on:NO span:1 act:^(BOOL on) {
+gSteal = on; [me setInfo:on ? (gVer == 656 ? @"Steal cars ON - walk up to a car and press the door button. If it refuses, use 'Enter nearest car'" : @"Steal cars is 6.5.6 only") : @"Steal cars OFF"]; }];
 [self tile:@"Remove car spawn cooldown (instant respawn of your car)" label:@"No car cooldown" icon:@"timer" pg:1 on:NO span:1 act:^(BOOL on) {
 gNoCarCD = on; [me setInfo:on ? (gVer == 656 ? @"Car cooldown removal ON - run 'Cooldown diag' if the wait is still there" : @"Car cooldown removal is 6.5.6 only") : @"Car cooldown removal OFF (original timers restored)"]; }];
 [self tile:@"Infinite nitro (nitro fuel locked at full while boosting)" label:@"Infinite nitro" icon:@"flame.fill" pg:1 on:NO span:1 act:^(BOOL on) {
@@ -7809,6 +7774,7 @@ for (int i = 0; i < 8; i++) { int c = i; [self tact:@(kCmd[i]) icon:nil pg:9 spa
 [self tact:@"Effects off" icon:nil pg:9 span:1 act:^{ [me setInfo:BotFxOff()]; }];
 [self gridEnd:9];
 [self gridBegin:9 cols:1 h:44];
+[self tact:@"Fix my controls (if weapons/car are stuck)" icon:@"wrench.and.screwdriver.fill" pg:9 span:1 act:^{ [me setInfo:DevFixMyControls()]; }];
 [self tact:@"Give bot god mode (toggle)" icon:@"shield.lefthalf.filled" pg:9 span:1 act:^{ [me setInfo:BotGodToggle()]; }];
 [self gridEnd:9];
 [self header:@"BOMBS & OBJECTS (OTHERS SEE)" pg:9];
@@ -9791,6 +9757,8 @@ lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
 if (isDidy) gSub = 2;
 }
 InitLayout();
+SetAlwaysHostRoom([NSUserDefaults.standardUserDefaults boolForKey:@"oe_alwaysHostRoom"]);   // re-apply every launch: the flag lives in process memory and resets with the app
+[NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) { PN_PollOnce(); }];   // v28.13: try SetMasterClient once per room join
 gTheme = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_theme"]; // 0 (Dark) if never set
 if (gTheme < 0 || gTheme >= NTHEMES) gTheme = 0;
 unsigned int savedHex = (unsigned int)[NSUserDefaults.standardUserDefaults integerForKey:@"oe_customhex"];
